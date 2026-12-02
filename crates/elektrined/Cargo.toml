@@ -1,0 +1,43 @@
+[package]
+name = "elektrined"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local bridge daemon for Elektrine Mail, CalDAV, CardDAV, and WebDAV"
+
+[lib]
+name = "elektrined"
+path = "src/lib.rs"
+
+[[bin]]
+name = "elektrined"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+blake3 = { workspace = true, features = ["std"] }
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+elektrine-core = { workspace = true, features = ["std"] }
+getrandom.workspace = true
+hkdf.workspace = true
+httparse.workspace = true
+ml-dsa.workspace = true
+num-bigint.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, features = ["alloc", "zeroize"] }
+subtle.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

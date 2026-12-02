@@ -1,0 +1,118 @@
+# syntax=docker/dockerfile:1.7
+# Multi-OS / Multi-CPU cross-compiler for `elektrined`:
+# Linux x86_64/ARM64 (static musl), macOS ARM64/x86_64, Windows x64/ARM64,
+# plus `version.json` and `SHA256SUMS`.
+# Build from repository root:
+#   DOCKER_BUILDKIT=1 docker build -f elektrine-suite/Dockerfile.releases --target artifacts --output type=local,dest=/tmp/elektrined-releases .
+FROM ghcr.io/rust-cross/cargo-zigbuild:0.24.1@sha256:3abe26afb5537ea225c223c6790c1bf056271ef51ea52d2c4e343c569c8f129a AS builder
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+WORKDIR /work
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      mingw-w64 \
+      openssl \
+      pkg-config \
+      tar \
+      xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+
+# Pin explicit Rust toolchain version (matching elektrine-mta/Dockerfile) and install all 6 targets.
+ARG RUST_TOOLCHAIN=1.99.1
+RUN rustup toolchain install ${RUST_TOOLCHAIN} --profile minimal \
+ && rustup default ${RUST_TOOLCHAIN} \
+ && rustup target add \
+      x86_64-unknown-linux-musl \
+      aarch64-unknown-linux-musl \
+      aarch64-apple-darwin \
+      x86_64-apple-darwin \
+      x86_64-pc-windows-gnu \
+      aarch64-pc-windows-gnullvm
+
+COPY elektrine-suite/Cargo.toml elektrine-suite/Cargo.lock /work/elektrine-suite/
+COPY elektrine-suite/crates/elektrined/Cargo.toml /work/elektrine-suite/crates/elektrined/Cargo.toml
+COPY elektrine-suite/crates/elektrine-wasm/Cargo.toml /work/elektrine-suite/crates/elektrine-wasm/Cargo.toml
+COPY elektrine-suite/crates/kt-witness/Cargo.toml /work/elektrine-suite/crates/kt-witness/Cargo.toml
+COPY elektrine-mta/crates/elektrine-core /work/elektrine-mta/crates/elektrine-core
+
+RUN mkdir -p /work/elektrine-suite/crates/elektrined/src /work/elektrine-suite/crates/elektrine-wasm/src /work/elektrine-suite/crates/kt-witness/src \
+ && printf 'fn main() {}\n' > /work/elektrine-suite/crates/elektrined/src/main.rs \
+ && printf 'pub fn stub() {}\n' > /work/elektrine-suite/crates/elektrined/src/lib.rs \
+ && printf 'pub fn stub() {}\n' > /work/elektrine-suite/crates/elektrine-wasm/src/lib.rs \
+ && printf 'fn main() {}\n' > /work/elektrine-suite/crates/kt-witness/src/main.rs \
+ && printf 'pub fn stub() {}\n' > /work/elektrine-suite/crates/kt-witness/src/lib.rs \
+ && cd /work/elektrine-suite \
+ && cargo fetch --locked
+
+COPY elektrine-suite/crates /work/elektrine-suite/crates
+
+WORKDIR /work/elektrine-suite
+
+# Run unit + integration tests once before cross-compiling release artifacts.
+RUN CARGO_BUILD_JOBS=2 cargo test --locked -p elektrined
+
+# Compile sequentially with bounded parallelism so an 8 GB CI runner never OOMs during fat LTO.
+ARG ELEKTRINED_BUILD_ID=""
+ENV CARGO_BUILD_JOBS=2
+ENV ELEKTRINED_BUILD_ID=${ELEKTRINED_BUILD_ID}
+
+RUN mkdir -p /releases \
+ && cargo zigbuild --locked --profile shunt -p elektrined --target x86_64-unknown-linux-musl \
+ && cp target/x86_64-unknown-linux-musl/shunt/elektrined /releases/elektrined-linux-x86_64 \
+ && rm -rf target/x86_64-unknown-linux-musl
+
+RUN cargo zigbuild --locked --profile shunt -p elektrined --target aarch64-unknown-linux-musl \
+ && cp target/aarch64-unknown-linux-musl/shunt/elektrined /releases/elektrined-linux-arm64 \
+ && rm -rf target/aarch64-unknown-linux-musl
+
+RUN cargo zigbuild --locked --profile shunt -p elektrined --target aarch64-apple-darwin \
+ && cp target/aarch64-apple-darwin/shunt/elektrined /releases/elektrined-macos-arm64 \
+ && rm -rf target/aarch64-apple-darwin
+
+RUN cargo zigbuild --locked --profile shunt -p elektrined --target x86_64-apple-darwin \
+ && cp target/x86_64-apple-darwin/shunt/elektrined /releases/elektrined-macos-x86_64 \
+ && rm -rf target/x86_64-apple-darwin
+
+RUN cargo zigbuild --locked --profile shunt -p elektrined --target x86_64-pc-windows-gnu \
+ && cp target/x86_64-pc-windows-gnu/shunt/elektrined.exe /releases/elektrined-windows-x86_64.exe \
+ && rm -rf target/x86_64-pc-windows-gnu
+
+# `aarch64-pc-windows-gnullvm` requires LLVM's SEH libunwind (`_Unwind_GetDataRelBase`),
+# provided by llvm-mingw rather than `zig cc`.
+RUN case "$(uname -m)" in \
+      x86_64) \
+        llvm_arch=x86_64; \
+        llvm_sha256=919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926 ;; \
+      aarch64|arm64) \
+        llvm_arch=aarch64; \
+        llvm_sha256=595e95bdffabfc62559fe26e30bdfbccf277cbaed4902793555015ee47306b94 ;; \
+      *) \
+        echo "Unsupported build host arch: $(uname -m)" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL --retry 5 \
+      "https://github.com/mstorsjo/llvm-mingw/releases/download/20261104/llvm-mingw-20261104-ucrt-ubuntu-22.04-${llvm_arch}.tar.xz" \
+      -o /tmp/llvm-mingw.tar.xz \
+ && echo "${llvm_sha256}  /tmp/llvm-mingw.tar.xz" | sha256sum -c - \
+ && mkdir -p /opt/llvm-mingw \
+ && tar -xJf /tmp/llvm-mingw.tar.xz --strip-components=1 -C /opt/llvm-mingw \
+ && rm -f /tmp/llvm-mingw.tar.xz \
+ && PATH="/opt/llvm-mingw/bin:${PATH}" \
+    cargo build --locked --profile shunt -p elektrined --target aarch64-pc-windows-gnullvm \
+ && cp target/aarch64-pc-windows-gnullvm/shunt/elektrined.exe /releases/elektrined-windows-arm64.exe \
+ && rm -rf target/aarch64-pc-windows-gnullvm /opt/llvm-mingw
+
+# Generate version.json and SHA256SUMS for the compiled platform binaries.
+RUN chmod 755 /releases/elektrined-* \
+ && pkg_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' /work/elektrine-suite/Cargo.toml | head -n1)" \
+ && if [ -n "${ELEKTRINED_BUILD_ID}" ]; then \
+      printf '{"version":"%s","build":"%s"}\n' "${pkg_ver:-0.1.0}" "${ELEKTRINED_BUILD_ID}" > /releases/version.json; \
+    else \
+      printf '{"version":"%s","build":null}\n' "${pkg_ver:-0.1.0}" > /releases/version.json; \
+    fi \
+ && (cd /releases && sha256sum elektrined-* > SHA256SUMS && cat SHA256SUMS)
+
+FROM scratch AS artifacts
+COPY --from=builder /releases/ /

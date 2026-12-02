@@ -1,0 +1,313 @@
+use core::fmt;
+use elektrine_core::{
+    CoreError, KeyEpoch, MLKEM768_EK_LEN, Zeroizing, seal_mailbox_hybrid_v4,
+    unseal_mailbox_hybrid_v4_with_raw_keys, zeroize_with_fence,
+};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::*;
+
+pub mod crypto_bridge;
+pub mod fts5;
+pub mod openmls_engine;
+pub mod session;
+pub mod worker;
+
+pub use session::{EnclaveSession, EnclaveSessionState, UnlockedSession, WasmEnclaveSession};
+pub use worker::dispatch_enclave_rpc;
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn init_enclave() {}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn dispatch_enclave_rpc_wasm(request_json: &str) -> String {
+    worker::dispatch_enclave_rpc(request_json)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn seal_cas_chunk_binary_wasm(
+    epoch: u8,
+    mut cas_master_seed: Vec<u8>,
+    account_uuid: &[u8],
+    chunk_id: &[u8],
+    chunk_index: u32,
+    mut plaintext: Vec<u8>,
+) -> Vec<u8> {
+    if cas_master_seed.len() != 32 || account_uuid.len() != 16 || chunk_id.len() != 16 {
+        zeroize_with_fence(&mut cas_master_seed);
+        zeroize_with_fence(&mut plaintext);
+        let mut err = vec![0u8];
+        err.extend_from_slice(b"InvalidPayload");
+        return err;
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&cas_master_seed);
+    zeroize_with_fence(&mut cas_master_seed);
+    let mut acct = [0u8; 16];
+    acct.copy_from_slice(account_uuid);
+    let mut cid = [0u8; 16];
+    cid.copy_from_slice(chunk_id);
+
+    let res =
+        crypto_bridge::seal_cas_chunk_binary(epoch, &seed, &acct, &cid, chunk_index, &plaintext);
+    zeroize_with_fence(&mut plaintext);
+
+    match res {
+        Ok((chunk_bytes, blake3_hash)) => {
+            let mut out = Vec::with_capacity(1 + 32 + chunk_bytes.len());
+            out.push(1u8);
+            out.extend_from_slice(&blake3_hash);
+            out.extend_from_slice(&chunk_bytes);
+            out
+        }
+        Err(e) => {
+            let mut err = vec![0u8];
+            err.extend_from_slice(e.error_code().as_bytes());
+            err
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn unseal_cas_chunk_binary_wasm(
+    mut cas_master_seed: Vec<u8>,
+    account_uuid: &[u8],
+    chunk_id: &[u8],
+    chunk_index: u32,
+    chunk_bytes: &[u8],
+) -> Vec<u8> {
+    if cas_master_seed.len() != 32 || account_uuid.len() != 16 || chunk_id.len() != 16 {
+        zeroize_with_fence(&mut cas_master_seed);
+        let mut err = vec![0u8];
+        err.extend_from_slice(b"InvalidPayload");
+        return err;
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&cas_master_seed);
+    zeroize_with_fence(&mut cas_master_seed);
+    let mut acct = [0u8; 16];
+    acct.copy_from_slice(account_uuid);
+    let mut cid = [0u8; 16];
+    cid.copy_from_slice(chunk_id);
+
+    match crypto_bridge::unseal_cas_chunk_binary(&seed, &acct, &cid, chunk_index, chunk_bytes) {
+        Ok(mut plain) => {
+            let mut out = Vec::with_capacity(1 + plain.len());
+            out.push(1u8);
+            out.extend_from_slice(&plain);
+            zeroize_with_fence(&mut *plain);
+            out
+        }
+        Err(e) => {
+            let mut err = vec![0u8];
+            err.extend_from_slice(e.error_code().as_bytes());
+            err
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn seal_mailbox_hybrid_v4_binary_wasm(
+    epoch: u8,
+    x25519_pk: &[u8],
+    mlkem768_ek: &[u8],
+    kind: &str,
+    floor: u32,
+    mut plaintext: Vec<u8>,
+) -> Vec<u8> {
+    if x25519_pk.len() != 32 || mlkem768_ek.len() != MLKEM768_EK_LEN {
+        zeroize_with_fence(&mut plaintext);
+        let mut err = vec![0u8];
+        err.extend_from_slice(b"InvalidPayload");
+        return err;
+    }
+    let key_epoch = match KeyEpoch::new(epoch) {
+        Ok(e) => e,
+        Err(e) => {
+            zeroize_with_fence(&mut plaintext);
+            let mut err = vec![0u8];
+            err.extend_from_slice(EnclaveError::from(e).error_code().as_bytes());
+            return err;
+        }
+    };
+    let mut x_arr = [0u8; 32];
+    x_arr.copy_from_slice(x25519_pk);
+    let mut m_arr = [0u8; MLKEM768_EK_LEN];
+    m_arr.copy_from_slice(mlkem768_ek);
+
+    let res = seal_mailbox_hybrid_v4(key_epoch, &x_arr, &m_arr, &plaintext, kind, floor as usize);
+    zeroize_with_fence(&mut plaintext);
+
+    match res {
+        Ok(sealed) => {
+            let mut out = Vec::with_capacity(1 + sealed.blob.len());
+            out.push(1u8);
+            out.extend_from_slice(&sealed.blob);
+            out
+        }
+        Err(e) => {
+            let mut err = vec![0u8];
+            err.extend_from_slice(EnclaveError::from(e).error_code().as_bytes());
+            err
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn unseal_mailbox_hybrid_v4_binary_wasm(
+    mut x25519_sk: Vec<u8>,
+    mut mlkem768_sk: Vec<u8>,
+    blob: &[u8],
+    kind: &str,
+) -> Vec<u8> {
+    let res = unseal_mailbox_hybrid_v4_with_raw_keys(&x25519_sk, &mlkem768_sk, blob, kind);
+    zeroize_with_fence(&mut x25519_sk);
+    zeroize_with_fence(&mut mlkem768_sk);
+
+    match res {
+        Ok(mut plain) => {
+            let mut out = Vec::with_capacity(1 + plain.len());
+            out.push(1u8);
+            out.extend_from_slice(&plain);
+            zeroize_with_fence(&mut *plain);
+            out
+        }
+        Err(e) => {
+            let mut err = vec![0u8];
+            err.extend_from_slice(EnclaveError::from(e).error_code().as_bytes());
+            err
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum EnclaveError {
+    EnclaveLocked,
+    AlreadyUnlocked,
+    AutoLockTimeout,
+    InvalidPayload(String),
+    InvalidJson(String),
+    UnknownCommand(String),
+    BlindingStateNotFound(String),
+    InternalError(String),
+    Core(CoreError),
+}
+
+impl fmt::Display for EnclaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EnclaveLocked => write!(f, "Enclave session is locked"),
+            Self::AlreadyUnlocked => write!(f, "Enclave session is already unlocked"),
+            Self::AutoLockTimeout => write!(f, "Enclave session locked due to inactivity timeout"),
+            Self::InvalidPayload(msg) => write!(f, "Invalid payload: {msg}"),
+            Self::InvalidJson(msg) => write!(f, "Invalid JSON: {msg}"),
+            Self::UnknownCommand(cmd) => write!(f, "Unknown enclave command: '{cmd}'"),
+            Self::BlindingStateNotFound(id) => write!(f, "Blinding state '{id}' not found"),
+            Self::InternalError(msg) => write!(f, "Internal error: {msg}"),
+            Self::Core(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for EnclaveError {}
+
+impl From<CoreError> for EnclaveError {
+    fn from(e: CoreError) -> Self {
+        Self::Core(e)
+    }
+}
+
+impl EnclaveError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::EnclaveLocked => "EnclaveLocked",
+            Self::AlreadyUnlocked => "AlreadyUnlocked",
+            Self::AutoLockTimeout => "AutoLockTimeout",
+            Self::InvalidPayload(_) => "InvalidPayload",
+            Self::InvalidJson(_) => "InvalidJson",
+            Self::UnknownCommand(_) => "UnknownCommand",
+            Self::BlindingStateNotFound(_) => "BlindingStateNotFound",
+            Self::InternalError(_) => "InternalError",
+            Self::Core(core) => match core {
+                CoreError::EntropyUnavailable => "EntropyUnavailable",
+                CoreError::InvalidKeyEpoch => "InvalidKeyEpoch",
+                CoreError::InvalidCustodyMode => "InvalidCustodyMode",
+                CoreError::InvalidRecoverySeedWordCount { .. } => "InvalidRecoverySeedWordCount",
+                CoreError::KmsCustodyForbiddenInSovereignMode => {
+                    "KmsCustodyForbiddenInSovereignMode"
+                }
+                CoreError::MissingRecoveryWrapForSovereignMode => {
+                    "MissingRecoveryWrapForSovereignMode"
+                }
+                CoreError::MissingKmsWrapInStandardMode => "MissingKmsWrapInStandardMode",
+                CoreError::KeyWrapFailed => "KeyWrapFailed",
+                CoreError::KeyUnwrapFailed => "KeyUnwrapFailed",
+                CoreError::Argon2DerivationFailed => "Argon2DerivationFailed",
+                CoreError::InvalidPublicKeyBundle => "InvalidPublicKeyBundle",
+                CoreError::PubkeyMerkleSignatureInvalid => "PubkeyMerkleSignatureInvalid",
+                CoreError::LowOrderSharedSecret => "LowOrderSharedSecret",
+                CoreError::PayloadTooLarge { .. } => "PayloadTooLarge",
+                CoreError::MalformedEnvelope => "MalformedEnvelope",
+                CoreError::EpochMismatch { .. } => "EpochMismatch",
+                CoreError::UnsupportedSuite { .. } => "UnsupportedSuite",
+                CoreError::AeadSealFailed => "AeadSealFailed",
+                CoreError::AeadOpenFailed => "AeadOpenFailed",
+                CoreError::InvalidCanonicalEmail => "InvalidCanonicalEmail",
+                CoreError::InvalidPublicHandle(_) => "InvalidPublicHandle",
+                CoreError::ReservedRouteCollision => "ReservedRouteCollision",
+                CoreError::BurnerAliasEncodingFailed => "BurnerAliasEncodingFailed",
+                CoreError::BurnerAliasInvalidToken => "BurnerAliasInvalidToken",
+                CoreError::BurnerAliasRevoked { .. } => "BurnerAliasRevoked",
+                CoreError::BlindSignatureMathError => "BlindSignatureMathError",
+                CoreError::PrivacyPassVerificationFailed => "PrivacyPassVerificationFailed",
+                CoreError::VoucherEpochMismatch { .. } => "VoucherEpochMismatch",
+                CoreError::VoucherPurposeMismatch => "VoucherPurposeMismatch",
+                CoreError::EmptySearchQuery => "InvalidPayload",
+                CoreError::SerializationError => "InternalError",
+                CoreError::InvalidVoprfElement | CoreError::InvalidVoprfScalar => "InvalidPayload",
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod p13_tests {
+    use super::*;
+    use elektrine_core::{BODY_BLOB_LEN, HybridSecretKeyBundle};
+
+    #[test]
+    fn p13_binary_mailbox_v4_seal_and_unseal_roundtrip_and_rejects_bad_keys() {
+        let epoch1 = KeyEpoch::new(1).unwrap();
+        let sk =
+            HybridSecretKeyBundle::from_raw_keys(epoch1, &[0x21u8; 32], &[0x31u8; 64]).unwrap();
+        let pt = b"{\"subject\":\"Binary FFI test\"}".to_vec();
+
+        let sealed_out = seal_mailbox_hybrid_v4_binary_wasm(
+            1,
+            sk.x25519_public_key(),
+            sk.mlkem768_encapsulation_key(),
+            "message",
+            BODY_BLOB_LEN as u32,
+            pt.clone(),
+        );
+        assert_eq!(sealed_out[0], 1u8);
+        let blob = &sealed_out[1..];
+
+        let unsealed_out = unseal_mailbox_hybrid_v4_binary_wasm(
+            vec![0x21u8; 32],
+            vec![0x31u8; 64],
+            blob,
+            "message",
+        );
+        assert_eq!(unsealed_out[0], 1u8);
+        assert_eq!(&unsealed_out[1..], pt.as_slice());
+
+        let bad_key =
+            seal_mailbox_hybrid_v4_binary_wasm(1, &[1u8; 31], &[0u8; 1184], "message", 2048, pt);
+        assert_eq!(bad_key[0], 0u8);
+        assert_eq!(&bad_key[1..], b"InvalidPayload");
+    }
+}

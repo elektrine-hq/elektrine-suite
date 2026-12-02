@@ -1,0 +1,650 @@
+use elektrined::config::{CliAction, Config};
+use elektrined::crypto::release_verify::verify_release_files_hybrid;
+use elektrined::http::derive_webdav_capability_token;
+use elektrined::imap::run_imap_server;
+use elektrined::keychain::{
+    DaemonRuntimeBinds, clear_daemon_runtime_binds, load_daemon_runtime_binds,
+    load_or_create_bridge_password, save_daemon_runtime_binds,
+};
+use elektrined::service::{
+    install_and_start_service_with_tor, mount_windows_webdav_drive, open_browser_url,
+    service_status, uninstall_service, unmount_windows_webdav_drive, wake_windows_webclient,
+};
+use elektrined::smtp::run_smtp_server;
+use elektrined::sync::{
+    DaemonSyncState, SrpLoginRequest, authenticate_remote_srp_bundle, run_autosync_loop,
+    sync_daemon_once, try_restore_saved_session_with_opts,
+};
+use elektrined::ui::{
+    discover_running_webdav_port, ensure_ui_auth_token_file, load_existing_ui_auth_token,
+    run_ui_server_with_state,
+};
+use elektrined::vault::VaultStore;
+use elektrined::webdav::run_webdav_server;
+use std::env;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+
+#[cfg(unix)]
+fn disable_core_dumps() {
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const RLIMIT_CORE: i32 = 4;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const RLIMIT_CORE: i32 = 4;
+
+    // SAFETY: Standard POSIX/Linux FFI declarations for `setrlimit` and `prctl`.
+    unsafe extern "C" {
+        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+        #[cfg(target_os = "linux")]
+        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    }
+    let lim = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is an initialized `Rlimit` struct and `RLIMIT_CORE`/`PR_SET_DUMPABLE` take integer/value arguments.
+    unsafe {
+        let _ = setrlimit(RLIMIT_CORE, &lim);
+        #[cfg(target_os = "linux")]
+        {
+            const PR_SET_DUMPABLE: i32 = 4;
+            let _ = prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    #[cfg(unix)]
+    disable_core_dumps();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut cfg = match Config::from_env_and_args(&args) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}\n\n{}", Config::help_text());
+            std::process::exit(1);
+        }
+    };
+    cfg.apply_persisted_network_settings();
+
+    match cfg.action {
+        CliAction::PrintHelp => {
+            print!("{}", Config::help_text());
+            return;
+        }
+        CliAction::PrintVersion => {
+            println!(
+                "elektrined {}",
+                elektrined::update::formatted_current_version()
+            );
+            return;
+        }
+        CliAction::ServiceInstall => {
+            let server_arg = Some(cfg.server_url.clone());
+            match install_and_start_service_with_tor(
+                server_arg.as_deref(),
+                cfg.tor_enabled,
+                Some(cfg.tor_proxy),
+            ) {
+                Ok(msg) => println!("{msg}"),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        CliAction::ServiceUninstall => {
+            match uninstall_service() {
+                Ok(msg) => println!("{msg}"),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        CliAction::ServiceStatus => {
+            println!("Service: {}", service_status());
+            return;
+        }
+        CliAction::DaemonStatus => {
+            run_status_probe(&cfg).await;
+            return;
+        }
+        CliAction::BridgePassword => {
+            let pw = if env::var("ELEKTRINE_BRIDGE_PASSWORD")
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                zeroize::Zeroizing::new(load_or_create_bridge_password(
+                    &cfg.vault_path,
+                    &cfg.bridge_password,
+                ))
+            } else {
+                cfg.bridge_password.clone()
+            };
+            println!("{}", *pw);
+            return;
+        }
+        CliAction::MountDrive | CliAction::UnmountDrive => {
+            let pw = if env::var("ELEKTRINE_BRIDGE_PASSWORD")
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                zeroize::Zeroizing::new(load_or_create_bridge_password(
+                    &cfg.vault_path,
+                    &cfg.bridge_password,
+                ))
+            } else {
+                cfg.bridge_password.clone()
+            };
+            let cap_token = derive_webdav_capability_token(&pw);
+            let port = detect_running_webdav_port(&cfg)
+                .await
+                .unwrap_or_else(|| cfg.webdav_bind.port());
+            let res = if cfg.action == CliAction::MountDrive {
+                mount_windows_webdav_drive(port, &cap_token)
+            } else {
+                unmount_windows_webdav_drive(port, &cap_token)
+            };
+            match res {
+                Ok(msg) => println!("{msg}"),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        CliAction::VerifyRelease {
+            ref sums,
+            ref sig,
+            ref file,
+            ref pubkey,
+            ref pq_sig,
+            ref pq_pubkey,
+        } => match verify_release_files_hybrid(
+            sums,
+            sig,
+            file.as_deref(),
+            pubkey.as_deref(),
+            pq_sig.as_deref(),
+            pq_pubkey.as_deref(),
+        ) {
+            Ok(verified) => {
+                let sig_kind = if verified.pq_verified {
+                    "Ed25519 + ML-DSA-65 signatures"
+                } else {
+                    "signature"
+                };
+                if let (Some(artifact), Some(sha256)) =
+                    (file.as_ref(), verified.verified_artifact_sha256.as_ref())
+                {
+                    println!(
+                        "OK: verified SHA256SUMS {sig_kind} ({} entries) and {} ({sha256})",
+                        verified.entries.len(),
+                        artifact.display()
+                    );
+                } else {
+                    println!(
+                        "OK: verified SHA256SUMS {sig_kind} ({} entries)",
+                        verified.entries.len()
+                    );
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::RunDaemon => {}
+    }
+
+    if env::var("ELEKTRINE_BRIDGE_PASSWORD")
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        cfg.bridge_password =
+            load_or_create_bridge_password(&cfg.vault_path, &cfg.bridge_password).into();
+    }
+
+    if !cfg.ui_bind_explicit && check_existing_elektrined(cfg.ui_bind).await {
+        let url = format!("http://{}", cfg.ui_bind);
+        println!("elektrined is already running at {url}");
+        if cfg.open_browser {
+            let launch_url = match ensure_ui_auth_token_file(&cfg.vault_path) {
+                Ok(tok) => match request_ui_bootstrap_nonce(cfg.ui_bind, &tok).await {
+                    Some(nonce) => format!("{url}/?ui_nonce={nonce}"),
+                    None => url,
+                },
+                Err(_) => url,
+            };
+            open_browser_url(&launch_url);
+        }
+        return;
+    }
+
+    let ui_listener = bind_ui_listener(&mut cfg).await.unwrap_or_else(|e| {
+        eprintln!("Failed to bind Web UI listener ({}): {e}", cfg.ui_bind);
+        std::process::exit(1);
+    });
+    let imap_listener = bind_protocol_listener(&mut cfg.imap_bind, "IMAP")
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to bind IMAP listener ({}): {e}", cfg.imap_bind);
+            std::process::exit(1);
+        });
+    let smtp_listener = bind_protocol_listener(&mut cfg.smtp_bind, "SMTP")
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to bind SMTP listener ({}): {e}", cfg.smtp_bind);
+            std::process::exit(1);
+        });
+    let webdav_listener = bind_protocol_listener(&mut cfg.webdav_bind, "WebDAV")
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to bind WebDAV listener ({}): {e}", cfg.webdav_bind);
+            std::process::exit(1);
+        });
+
+    let ui_addr = ui_listener.local_addr().expect("ui local_addr");
+    let imap_addr = imap_listener.local_addr().expect("imap local_addr");
+    let smtp_addr = smtp_listener.local_addr().expect("smtp local_addr");
+    let webdav_addr = webdav_listener.local_addr().expect("webdav local_addr");
+
+    cfg.ui_bind = ui_addr;
+    cfg.imap_bind = imap_addr;
+    cfg.smtp_bind = smtp_addr;
+    cfg.webdav_bind = webdav_addr;
+    let runtime_vault_path = cfg.vault_path.clone();
+    let _ = save_daemon_runtime_binds(
+        &runtime_vault_path,
+        &DaemonRuntimeBinds {
+            ui_bind: ui_addr,
+            imap_bind: imap_addr,
+            smtp_bind: smtp_addr,
+            webdav_bind: webdav_addr,
+        },
+    );
+
+    let mut initial_vault = VaultStore::new_locked();
+    initial_vault.set_bridge_password(cfg.bridge_password.clone());
+    let vault = Arc::new(RwLock::new(initial_vault));
+    let sync_interval_secs = cfg.sync_interval_secs;
+    let open_browser = cfg.open_browser;
+    let daemon_state = DaemonSyncState::new_shared(&cfg);
+    let config_arc = Arc::new(RwLock::new(cfg));
+
+    let mut companion_handles = Vec::new();
+    if ui_addr.ip().is_ipv4() && ui_addr.ip().is_loopback() {
+        let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ui_addr.port());
+        if let Ok(v6_ui) = TcpListener::bind(v6_addr).await {
+            let v = vault.clone();
+            let c = config_arc.clone();
+            let st = daemon_state.clone();
+            companion_handles.push(tokio::spawn(async move {
+                let _ = run_ui_server_with_state(v6_ui, v, c, st).await;
+            }));
+        }
+    }
+    if imap_addr.ip().is_ipv4() && imap_addr.ip().is_loopback() {
+        let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), imap_addr.port());
+        if let Ok(v6_imap) = TcpListener::bind(v6_addr).await {
+            let v = vault.clone();
+            companion_handles.push(tokio::spawn(async move {
+                let _ = run_imap_server(v6_imap, v).await;
+            }));
+        }
+    }
+    if smtp_addr.ip().is_ipv4() && smtp_addr.ip().is_loopback() {
+        let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), smtp_addr.port());
+        if let Ok(v6_smtp) = TcpListener::bind(v6_addr).await {
+            let v = vault.clone();
+            companion_handles.push(tokio::spawn(async move {
+                let _ = run_smtp_server(v6_smtp, v).await;
+            }));
+        }
+    }
+    if webdav_addr.ip().is_ipv4() && webdav_addr.ip().is_loopback() {
+        let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), webdav_addr.port());
+        if let Ok(v6_dav) = TcpListener::bind(v6_addr).await {
+            let v = vault.clone();
+            companion_handles.push(tokio::spawn(async move {
+                let _ = run_webdav_server(v6_dav, v).await;
+            }));
+        }
+    }
+
+    wake_windows_webclient();
+
+    let v_ui = vault.clone();
+    let c_ui = config_arc.clone();
+    let st_ui = daemon_state.clone();
+    let ui_handle = tokio::spawn(async move {
+        let _ = run_ui_server_with_state(ui_listener, v_ui, c_ui, st_ui).await;
+    });
+
+    let v_imap = vault.clone();
+    let imap_handle = tokio::spawn(async move {
+        let _ = run_imap_server(imap_listener, v_imap).await;
+    });
+
+    let v_smtp = vault.clone();
+    let smtp_handle = tokio::spawn(async move {
+        let _ = run_smtp_server(smtp_listener, v_smtp).await;
+    });
+
+    let v_webdav = vault.clone();
+    let webdav_handle = tokio::spawn(async move {
+        let _ = run_webdav_server(webdav_listener, v_webdav).await;
+    });
+
+    let ui_url = format!("http://{ui_addr}");
+    println!(
+        "elektrined v{} listening (ui={ui_url}, imap={imap_addr}, smtp={smtp_addr}, dav=http://{webdav_addr})",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    if open_browser {
+        let vp = config_arc.read().await.vault_path.clone();
+        let launch_url = match ensure_ui_auth_token_file(&vp) {
+            Ok(_) => {
+                let nonce = daemon_state.write().await.mint_ui_bootstrap_nonce();
+                format!("{ui_url}/?ui_nonce={nonce}")
+            }
+            Err(_) => ui_url,
+        };
+        open_browser_url(&launch_url);
+    }
+
+    let server_url_explicit = args.iter().any(|a| a == "--server-url")
+        || env::var("ELEKTRINE_SERVER_URL")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    let restored_from_keychain = try_restore_saved_session_with_opts(
+        &config_arc,
+        &vault,
+        &daemon_state,
+        server_url_explicit,
+    )
+    .await;
+
+    if !restored_from_keychain
+        && let Ok(mut pass) = env::var("ELEKTRINE_PASSWORD")
+        && !pass.is_empty()
+    {
+        let user_opt = config_arc.read().await.username.clone();
+        if let Some(user) = user_opt {
+            let _ = authenticate_remote_srp_bundle(
+                &config_arc,
+                &vault,
+                &daemon_state,
+                SrpLoginRequest {
+                    username: &user,
+                    password: &pass,
+                    persist_to_keychain: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        } else {
+            let mut v = vault.write().await;
+            if v.has_passphrase_verifier() {
+                let _ = v.unlock_with_passphrase(&pass);
+            } else {
+                let _ = v.initialize_with_passphrase(&pass);
+            }
+        }
+        zeroize::Zeroize::zeroize(&mut pass);
+    }
+
+    let has_initial_session =
+        restored_from_keychain || daemon_state.read().await.auth_token.is_some();
+    if has_initial_session && sync_interval_secs == 0 {
+        let v_init = vault.clone();
+        let c_init = config_arc.clone();
+        let s_init = daemon_state.clone();
+        tokio::spawn(async move {
+            let _ = sync_daemon_once(&v_init, &c_init, &s_init).await;
+        });
+    }
+
+    let sync_handle = if sync_interval_secs > 0 {
+        if has_initial_session {
+            vault.read().await.notify_sync();
+        }
+        let v_sync = vault.clone();
+        let c_sync = config_arc.clone();
+        let st_sync = daemon_state.clone();
+        Some(tokio::spawn(async move {
+            run_autosync_loop(v_sync, c_sync, st_sync, sync_interval_secs).await;
+        }))
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    {
+        let mut v = vault.write().await;
+        v.lock();
+    }
+    {
+        let mut st = daemon_state.write().await;
+        if let Some(mut tok) = st.auth_token.take() {
+            zeroize::Zeroize::zeroize(&mut tok);
+        }
+    }
+
+    ui_handle.abort();
+    imap_handle.abort();
+    smtp_handle.abort();
+    webdav_handle.abort();
+    for h in companion_handles {
+        h.abort();
+    }
+    if let Some(h) = sync_handle {
+        h.abort();
+    }
+    clear_daemon_runtime_binds(&runtime_vault_path);
+}
+
+async fn detect_running_webdav_port(cfg: &Config) -> Option<u16> {
+    discover_running_webdav_port(&cfg.vault_path, cfg.ui_bind).await
+}
+
+async fn bind_ui_listener(cfg: &mut Config) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(cfg.ui_bind).await {
+        Ok(l) => Ok(l),
+        Err(err) if !cfg.ui_bind_explicit && err.kind() == std::io::ErrorKind::AddrInUse => {
+            for port in 8082..=8099 {
+                let candidate = SocketAddr::new(cfg.ui_bind.ip(), port);
+                if let Ok(l) = TcpListener::bind(candidate).await {
+                    cfg.ui_bind = candidate;
+                    return Ok(l);
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn bind_protocol_listener(
+    addr: &mut SocketAddr,
+    label: &str,
+) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(*addr).await {
+        Ok(l) => Ok(l),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            let base = addr.port();
+            for offset in 1..=20 {
+                let candidate = SocketAddr::new(addr.ip(), base.saturating_add(offset));
+                if let Ok(l) = TcpListener::bind(candidate).await {
+                    eprintln!("{label} port {base} busy; bound {candidate}");
+                    *addr = candidate;
+                    return Ok(l);
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn check_existing_elektrined(ui_bind: SocketAddr) -> bool {
+    let url = format!("http://{ui_bind}/healthz");
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(400))
+        .build()
+    else {
+        return false;
+    };
+
+    let Ok(resp) = client.get(&url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    json["daemon"].as_str() == Some("elektrined")
+}
+
+async fn request_ui_bootstrap_nonce(ui_bind: SocketAddr, ui_token: &str) -> Option<String> {
+    let url = format!("http://{ui_bind}/ui-nonce");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .ok()?;
+    let resp = client
+        .post(&url)
+        .header("X-UI-Token", ui_token.trim())
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    json["ui_nonce"].as_str().map(str::to_string)
+}
+
+async fn run_status_probe(cfg: &Config) {
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    if let Some(binds) = load_daemon_runtime_binds(&cfg.vault_path)
+        && binds.ui_bind.ip().is_loopback()
+    {
+        candidates.push(binds.ui_bind);
+    }
+    if cfg.ui_bind.ip().is_loopback() && !candidates.contains(&cfg.ui_bind) {
+        candidates.push(cfg.ui_bind);
+    }
+
+    let ui_token = load_existing_ui_auth_token(&cfg.vault_path).map(zeroize::Zeroizing::new);
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .expect("http client");
+
+    for addr in candidates {
+        let url = format!("http://{addr}/status.json");
+        let mut req = client.get(&url);
+        if let Some(ref tok) = ui_token {
+            req = req.header("X-UI-Token", tok.as_str());
+        }
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+            && let Ok(bytes) = elektrined::client::read_bounded_bytes(resp, 64 * 1024).await
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && json["daemon"].as_str() == Some("elektrined")
+            && (ui_token.is_none() || json["authenticated"].as_bool() == Some(true))
+        {
+            println!(
+                "elektrined v{} is running at http://{addr}",
+                json["version"].as_str().unwrap_or("0.1.0")
+            );
+            println!(
+                "  Account : {}",
+                json["authenticated_user"]
+                    .as_str()
+                    .unwrap_or("(not signed in)")
+            );
+            println!(
+                "  Vault   : {} ({})",
+                if json["unlocked"].as_bool().unwrap_or(false) {
+                    "Unlocked"
+                } else {
+                    "Locked"
+                },
+                json["custody"].as_str().unwrap_or("unknown")
+            );
+            println!(
+                "  Sync    : {}",
+                json["last_sync_status"].as_str().unwrap_or("idle")
+            );
+            println!(
+                "  IMAP    : {}",
+                json["imap_bind"].as_str().unwrap_or("127.0.0.1:1143")
+            );
+            println!(
+                "  SMTP    : {}",
+                json["smtp_bind"].as_str().unwrap_or("127.0.0.1:1025")
+            );
+            println!(
+                "  WebDAV  : http://{}",
+                json["webdav_bind"].as_str().unwrap_or("127.0.0.1:8081")
+            );
+            println!("  Service : {}", service_status());
+            return;
+        }
+    }
+
+    println!("elektrined is not currently running.");
+    println!("  Service : {}", service_status());
+    std::process::exit(1);
+}

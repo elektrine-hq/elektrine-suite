@@ -1,0 +1,701 @@
+use super::*;
+use crate::crypto::kdf::derive_feature_subkey;
+use crate::vault::VaultStore;
+
+#[test]
+fn engram_envelope_v3_roundtrip_and_tamper_rejection() {
+    let mdk = [0x42u8; 32];
+    let engram_key = derive_feature_subkey(&mdk, "engram");
+    let tags = vec!["rust".to_string(), "zk".to_string()];
+
+    let sealed = engram_seal_note_envelope(
+        &engram_key,
+        "Local WebDAV Note",
+        "# Heading\n\n- [ ] Task item",
+        &tags,
+    )
+    .expect("seal should succeed");
+
+    assert_eq!(sealed.get("version").and_then(|v| v.as_u64()), Some(3));
+    assert_eq!(sealed.get("label").and_then(|v| v.as_str()), Some("engram"));
+
+    let (title, body, dec_tags) =
+        engram_open_note_envelope(&engram_key, &sealed, Some(7), Some("101"))
+            .expect("decrypt should succeed");
+    assert_eq!(title, "Local WebDAV Note");
+    assert_eq!(body, "# Heading\n\n- [ ] Task item");
+    assert_eq!(dec_tags, tags);
+
+    let wrong_key = derive_feature_subkey(&[0x99u8; 32], "engram");
+    assert!(engram_open_note_envelope(&wrong_key, &sealed, Some(7), Some("101")).is_none());
+}
+
+#[test]
+fn engram_markdown_frontmatter_roundtrip() {
+    let md = engram_format_md_with_frontmatter(
+        "Architecture Plan",
+        &["design".to_string(), "engram".to_string()],
+        "Body line 1\n\n[[Linked Note]]",
+    );
+    let (title, tags, body) = engram_parse_md_frontmatter(&md, "fallback");
+    assert_eq!(title, "Architecture Plan");
+    assert_eq!(tags, vec!["design".to_string(), "engram".to_string()]);
+    assert!(body.contains("[[Linked Note]]"));
+}
+
+#[test]
+fn engram_open_project_name_decrypts_phoenix_string_id_aad() {
+    let mdk = [0x33u8; 32];
+    let engram_key = derive_feature_subkey(&mdk, "engram");
+    let hex_pub_id = uuid::Uuid::new_v4().simple().to_string();
+    assert_eq!(hex_pub_id.len(), 32);
+
+    let plain = serde_json::to_vec(&serde_json::json!({ "name": "Research Vault" })).unwrap();
+    let aad = serde_json::json!({
+        "field": "project",
+        "purpose": "engram",
+        "rid": hex_pub_id,
+        "uid": 99,
+        "v": 3
+    });
+    let env = envelope_v3_encrypt(&engram_key, &plain, &aad, Some(512)).unwrap();
+    let proj_json = serde_json::json!({
+        "id": hex_pub_id,
+        "name": "Encrypted project",
+        "encrypted_envelope": env
+    });
+    assert_eq!(
+        engram_open_project_name(&engram_key, &proj_json, Some(99)),
+        Some("Research Vault".to_string())
+    );
+}
+
+#[test]
+fn caldav_attendees_and_alarms_parse_seal_and_roundtrip() {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+        UID:att-alarm-1\r\nDTSTART:20260701T140000Z\r\nDTEND:20260701T150000Z\r\n\
+        SUMMARY:Design Review\r\n\
+        ATTENDEE;CN=\"Alice Smith\";PARTSTAT=ACCEPTED;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:alice@elektrine.com\r\n\
+        BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Heads up\r\nEND:VALARM\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    let parsed = parse_ical_vevent(ics, "fallback");
+    assert_eq!(parsed.attendees.len(), 1);
+    assert_eq!(parsed.attendees[0]["email"], "alice@elektrine.com");
+    assert_eq!(parsed.attendees[0]["cn"], "Alice Smith");
+    assert_eq!(parsed.attendees[0]["partstat"], "ACCEPTED");
+    assert_eq!(parsed.attendees[0]["rsvp"], true);
+    assert_eq!(parsed.alarms.len(), 1);
+    assert_eq!(parsed.alarms[0]["action"], "DISPLAY");
+    assert_eq!(parsed.alarms[0]["trigger"], "-PT15M");
+    assert_eq!(parsed.alarms[0]["description"], "Heads up");
+
+    let mdk = [0x44u8; 32];
+    let cal_key = derive_feature_subkey(&mdk, "calendar");
+    let sealed = seal_zk_calendar_event(&cal_key, 7, &parsed, ics, "srv-uid-1").unwrap();
+    let env = parse_envelope_v3_value(&sealed["encrypted_envelope"]).unwrap();
+    let plain_str = decrypt_calendar_envelope(&cal_key, &env, 7, &["srv-uid-1"]).unwrap();
+    let plain_val: serde_json::Value = serde_json::from_str(&plain_str).unwrap();
+    assert_eq!(plain_val["attendees"][0]["email"], "alice@elektrine.com");
+    assert_eq!(plain_val["alarms"][0]["trigger"], "-PT15M");
+
+    let rebuilt = json_event_to_ical(&plain_val, "att-alarm-1");
+    assert!(rebuilt.contains("ATTENDEE;CN=\"Alice Smith\";PARTSTAT=ACCEPTED;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:alice@elektrine.com"));
+    assert!(rebuilt.contains(
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Heads up\r\nEND:VALARM"
+    ));
+}
+
+#[test]
+fn soma_chunked_roundtrip_and_browser_meta_aad_compat() {
+    let mdk = [0x55u8; 32];
+    let subkeys = crate::vault::FeatureSubkeys::from_mdk(&mdk);
+    let file_id = uuid::Uuid::new_v4().to_string();
+    let plain: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    let chunk_size = 64 * 1024;
+    let total_chunks = plain.len().div_ceil(chunk_size);
+
+    let mut assembled = Vec::new();
+    for idx in 0..total_chunks {
+        let start = idx * chunk_size;
+        let end = plain.len().min(start + chunk_size);
+        let frame = seal_soma_chunk_frame(
+            &subkeys.soma_key,
+            &file_id,
+            idx,
+            total_chunks,
+            &plain[start..end],
+        )
+        .unwrap();
+        assembled.extend_from_slice(&frame);
+    }
+
+    let meta_plain = serde_json::to_vec(&serde_json::json!({
+        "filename": "archive.bin",
+        "content_type": "application/octet-stream",
+        "file_id": file_id,
+        "chunked": true,
+        "chunk_size": chunk_size,
+        "chunk_count": total_chunks,
+        "total_size": plain.len(),
+    }))
+    .unwrap();
+    let browser_aad = serde_json::json!({
+        "kind": "file",
+        "purpose": "elektrine-soma-meta",
+        "uid": "42",
+    });
+    let meta_env = envelope_v3_encrypt(&subkeys.soma_key, &meta_plain, &browser_aad, None).unwrap();
+    let meta_val = serde_json::to_value(&meta_env).unwrap();
+
+    let (name, ct, opened) = decrypt_zk_soma_download(
+        &assembled,
+        Some(&meta_val),
+        Some(&subkeys),
+        Some(42),
+        "enc-fallback.bin",
+    )
+    .expect("chunked Soma blob must decrypt cleanly");
+    assert_eq!(name, "archive.bin");
+    assert_eq!(ct, "application/octet-stream");
+    assert_eq!(opened, plain);
+
+    let mut tampered = assembled.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0xFF;
+    assert!(
+        decrypt_zk_soma_download(
+            &tampered,
+            Some(&meta_val),
+            Some(&subkeys),
+            Some(42),
+            "enc-fallback.bin",
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn w4_14_corrupt_recipient_pins_surfaces_error_instead_of_silent_default() {
+    let dir = std::env::temp_dir().join(format!("elektrine-w414-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("recipient_pins.json"), b"{corrupt json").unwrap();
+
+    let cfg = Config {
+        vault_path: dir.clone(),
+        ..Config::default()
+    };
+    let state = DaemonSyncState::new(&cfg);
+    let err = state
+        .last_sync_error
+        .as_deref()
+        .expect("corrupt recipient_pins.json must surface error in DaemonSyncState");
+    assert!(err.contains("recipient"), "unexpected error message: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn w4_14_engram_write_failure_preserves_old_path_and_cursor() {
+    let mut store = VaultStore::new_locked();
+    store.initialize_with_passphrase("EngramW414Pass!").unwrap();
+    let old_path = "/engram/Inbox/old.md".to_string();
+    store
+        .store_webdav_item(WebDavItem {
+            path: old_path.clone(),
+            content_type: "text/markdown; charset=utf-8".to_string(),
+            etag: "\"e1\"".to_string(),
+            modified_at: "2026-01-01".to_string(),
+            data: b"old note".to_vec(),
+            body_blob: None,
+        })
+        .unwrap();
+    store.lock();
+    let vault = Arc::new(RwLock::new(store));
+    let state = Arc::new(RwLock::new(DaemonSyncState::default()));
+    {
+        let mut st = state.write().await;
+        st.synced_engram_revisions
+            .insert("10".to_string(), ("v1".to_string(), old_path.clone()));
+        st.engram_path_to_source_id
+            .insert(old_path.clone(), "10".to_string());
+    }
+
+    let res = persist_engram_note_atomically(
+        &vault,
+        &state,
+        "10",
+        "v2",
+        "/engram/Inbox/renamed.md",
+        Some(&old_path),
+        WebDavItem {
+            path: "/engram/Inbox/renamed.md".to_string(),
+            content_type: "text/markdown; charset=utf-8".to_string(),
+            etag: "\"e2\"".to_string(),
+            modified_at: "2026-01-02".to_string(),
+            data: b"new note".to_vec(),
+            body_blob: None,
+        },
+    )
+    .await;
+    assert!(res.is_err(), "locked vault write must propagate Err");
+    assert!(
+        vault.read().await.webdav_items.contains_key(&old_path),
+        "old_p must NOT be deleted when store_webdav_item fails"
+    );
+    let st = state.read().await;
+    assert_eq!(
+        st.synced_engram_revisions.get("10"),
+        Some(&("v1".to_string(), old_path)),
+        "sync revision cursor must NOT advance on write failure"
+    );
+}
+
+#[test]
+fn sec58_split_eksoma01_container_handles_u32_max_without_overflow() {
+    for meta_len in [u32::MAX, u32::MAX - 12, u32::MAX - 24] {
+        let mut buf = Vec::from(&b"EKSOMA01"[..]);
+        buf.extend_from_slice(&meta_len.to_be_bytes());
+        buf.extend_from_slice(b"{}extra-bytes-here");
+        assert!(split_eksoma01_container(&buf).is_none());
+    }
+}
+
+async fn spawn_mock_api_server(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+#[tokio::test]
+async fn r3_w1_08_engram_same_day_quantized_edit_updates_vault() {
+    use axum::{Json, Router, extract::State, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mdk = [0x42u8; 32];
+    let subkeys = crate::vault::FeatureSubkeys::from_mdk(&mdk);
+    let sealed_v1 = engram_seal_note_envelope(
+        &subkeys.engram_key,
+        "EncNote",
+        "secret v1",
+        &["enc".to_string()],
+    )
+    .unwrap();
+    let sealed_v2 = engram_seal_note_envelope(
+        &subkeys.engram_key,
+        "EncNote",
+        "secret v2",
+        &["enc".to_string()],
+    )
+    .unwrap();
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/api/engram/projects",
+            get(|| async { Json(serde_json::json!({ "projects": [] })) }),
+        )
+        .route(
+            "/api/engram/sources",
+            get({
+                let sealed_v1 = sealed_v1.clone();
+                let sealed_v2 = sealed_v2.clone();
+                move |State(st): State<Arc<AtomicUsize>>| {
+                    let v = st.load(Ordering::SeqCst);
+                    let (plain_body, enc_env) = if v == 0 {
+                        ("draft v1", sealed_v1.clone())
+                    } else {
+                        ("draft v2", sealed_v2.clone())
+                    };
+                    async move {
+                        Json(serde_json::json!({
+                            "sources": [
+                                {
+                                    "id": 42,
+                                    "source_type": "markdown",
+                                    "encrypted": false,
+                                    "title": "Note",
+                                    "content": plain_body,
+                                    "tags": ["a"],
+                                    "updated_at": "2026-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": 43,
+                                    "source_type": "markdown",
+                                    "encrypted": true,
+                                    "encrypted_content": enc_env,
+                                    "updated_at": "2026-01-01T00:00:00Z"
+                                }
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .with_state(step.clone());
+
+    let base_url = spawn_mock_api_server(app).await;
+    let api_client = ElektrineApiClient::new(&base_url);
+
+    let mut store = VaultStore::new_locked();
+    store
+        .initialize_with_passphrase("EngramMonarchPass!")
+        .unwrap();
+    let vault = Arc::new(RwLock::new(store));
+    let state = Arc::new(RwLock::new(DaemonSyncState::default()));
+    let empty = HashSet::new();
+
+    let ctx_zk = InboundSyncContext {
+        api_client: &api_client,
+        vault: &vault,
+        state: &state,
+        token: "tok",
+        username: "alice",
+        subkeys: Some(&subkeys),
+        user_id: Some(7),
+        now_date: "2026-01-01",
+    };
+    let ctx_plain = InboundSyncContext {
+        api_client: &api_client,
+        vault: &vault,
+        state: &state,
+        token: "tok",
+        username: "alice",
+        subkeys: None,
+        user_id: Some(7),
+        now_date: "2026-01-01",
+    };
+
+    assert!(sync_engram_via_api(&ctx_zk, &empty).await);
+    assert!(sync_engram_via_api(&ctx_plain, &empty).await);
+    {
+        let v = vault.read().await;
+        let plain_md =
+            String::from_utf8(v.webdav_items["/engram/Inbox/Note.md"].data.clone()).unwrap();
+        let enc_md =
+            String::from_utf8(v.webdav_items["/engram/Inbox/EncNote.md"].data.clone()).unwrap();
+        assert!(plain_md.contains("draft v1"));
+        assert!(enc_md.contains("secret v1"));
+    }
+
+    step.store(1, Ordering::SeqCst);
+    assert!(sync_engram_via_api(&ctx_zk, &empty).await);
+    assert!(sync_engram_via_api(&ctx_plain, &empty).await);
+    {
+        let v = vault.read().await;
+        let plain_md =
+            String::from_utf8(v.webdav_items["/engram/Inbox/Note.md"].data.clone()).unwrap();
+        let enc_md =
+            String::from_utf8(v.webdav_items["/engram/Inbox/EncNote.md"].data.clone()).unwrap();
+        assert!(
+            plain_md.contains("draft v2"),
+            "expected same-day plaintext Engram edit to update vault, got: {plain_md}"
+        );
+        assert!(
+            enc_md.contains("secret v2"),
+            "expected same-day encrypted Engram edit to update vault, got: {enc_md}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r3_w1_08_draft_email_same_day_quantized_edit_updates_vault() {
+    use axum::{Json, Router, extract::State, http::Uri, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let make_draft = |ver: usize| {
+        let body = if ver == 0 {
+            "draft body v1"
+        } else {
+            "draft body v2"
+        };
+        serde_json::json!({
+            "id": "draft-1",
+            "from": "alice@elektrine.test",
+            "to": "bob@example.com",
+            "subject": if ver == 0 { "Draft Subj v1" } else { "Draft Subj v2" },
+            "text_body": body,
+            "status": "draft",
+            "read": true,
+            "updated_at": "2026-01-01T00:00:00Z"
+        })
+    };
+
+    let app = Router::new()
+        .route(
+            "/api/mailbox",
+            get(|| async {
+                Json(serde_json::json!({"keys": [], "primary_domain": "elektrine.test"}))
+            }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async {
+                Json(serde_json::json!({"username": "alice", "primary_domain": "elektrine.test"}))
+            }),
+        )
+        .route(
+            "/api/sync/changes",
+            get(|| async { Json(serde_json::json!({"version": 1})) }),
+        )
+        .route(
+            "/api/email-folders",
+            get(|| async { Json(serde_json::json!({"folders": [], "categories": []})) }),
+        )
+        .route(
+            "/api/emails",
+            get(move |State(st): State<Arc<AtomicUsize>>, uri: Uri| {
+                let ver = st.load(Ordering::SeqCst);
+                let folder = uri
+                    .query()
+                    .unwrap_or("")
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("folder="))
+                    .unwrap_or("")
+                    .to_string();
+                let emails = if folder == "drafts" {
+                    vec![make_draft(ver)]
+                } else {
+                    vec![]
+                };
+                async move {
+                    Json(serde_json::json!({
+                        "emails": emails,
+                        "page": 1,
+                        "limit": 100,
+                        "total_count": emails.len(),
+                        "total_pages": 1,
+                        "has_next": false,
+                        "has_prev": false,
+                        "folder": folder
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/emails/{id}",
+            get({
+                move |State(st): State<Arc<AtomicUsize>>| {
+                    let ver = st.load(Ordering::SeqCst);
+                    let draft = make_draft(ver);
+                    async move { Json(serde_json::json!({ "email": draft })) }
+                }
+            }),
+        )
+        .with_state(step.clone());
+
+    let base_url = spawn_mock_api_server(app).await;
+    let dir = std::env::temp_dir().join(format!("elektrine-r3w108-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg = Config {
+        server_url: base_url,
+        tor_enabled: false,
+        trusted_kt_pubkey_b64: None,
+        vault_path: dir.clone(),
+        ..Config::default()
+    };
+    let config = Arc::new(RwLock::new(cfg.clone()));
+
+    let mut store = VaultStore::new_locked();
+    store
+        .initialize_with_passphrase("DraftMonarchPass!")
+        .unwrap();
+    let vault = Arc::new(RwLock::new(store));
+
+    let mut daemon_state = DaemonSyncState::new(&cfg);
+    daemon_state.auth_token = Some("tok".to_string());
+    daemon_state.authenticated_user = Some("alice".to_string());
+    daemon_state.authenticated_user_id = Some(7);
+    let state = Arc::new(RwLock::new(daemon_state));
+
+    sync_daemon_once(&vault, &config, &state).await.unwrap();
+    {
+        let v = vault.read().await;
+        let mail = v
+            .get_mail("Drafts", "draft-1")
+            .expect("initial draft synced");
+        assert_eq!(mail.subject, "Draft Subj v1");
+        assert!(mail.body_plaintext.contains("draft body v1"));
+    }
+
+    step.store(1, Ordering::SeqCst);
+    sync_daemon_once(&vault, &config, &state).await.unwrap();
+    {
+        let v = vault.read().await;
+        let mail = v
+            .get_mail("Drafts", "draft-1")
+            .expect("updated draft still in Drafts");
+        assert_eq!(
+            mail.subject, "Draft Subj v2",
+            "expected draft subject update under quantized timestamp"
+        );
+        assert!(
+            mail.body_plaintext.contains("draft body v2"),
+            "expected draft body update under quantized timestamp, got: {}",
+            mail.body_plaintext
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn r3_w3_08_sovereign_zk_engram_rejects_plaintext_notes_and_unauthenticated_projects() {
+    use axum::{Json, Router, routing::get};
+
+    let mdk = [0x51u8; 32];
+    let subkeys = crate::vault::FeatureSubkeys::from_mdk(&mdk);
+    let sealed_note = engram_seal_note_envelope(
+        &subkeys.engram_key,
+        "SealedNote",
+        "trusted secret body",
+        &[],
+    )
+    .unwrap();
+
+    let proj_aad = serde_json::json!({
+        "field": "project",
+        "purpose": "engram",
+        "rid": "proj-1",
+        "uid": 7,
+        "v": 3
+    });
+    let proj_plain = serde_json::to_vec(&serde_json::json!({ "name": "RealProj" })).unwrap();
+    let proj_env = crate::crypto::envelope::envelope_v3_encrypt(
+        &subkeys.engram_key,
+        &proj_plain,
+        &proj_aad,
+        Some(512),
+    )
+    .unwrap();
+
+    let app = Router::new()
+        .route(
+            "/api/engram/projects",
+            get({
+                let proj_env = proj_env.clone();
+                move || async move {
+                    Json(serde_json::json!({
+                        "projects": [
+                            {
+                                "id": 10,
+                                "public_id": "proj-1",
+                                "encrypted_envelope": proj_env
+                            },
+                            {
+                                "id": 11,
+                                "public_id": "proj-evil",
+                                "name": "InjectedPlainProj"
+                            }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/engram/sources",
+            get({
+                let sealed_note = sealed_note.clone();
+                move || async move {
+                    Json(serde_json::json!({
+                        "sources": [
+                            {
+                                "id": 100,
+                                "source_type": "markdown",
+                                "encrypted": false,
+                                "title": "InjectedPlainNote",
+                                "content": "server injected",
+                                "project_id": 11,
+                                "updated_at": "2026-01-01T00:00:00Z"
+                            },
+                            {
+                                "id": 101,
+                                "source_type": "markdown",
+                                "encrypted": true,
+                                "encrypted_content": sealed_note,
+                                "project_id": 10,
+                                "updated_at": "2026-01-01T00:00:00Z"
+                            }
+                        ]
+                    }))
+                }
+            }),
+        );
+
+    let base_url = spawn_mock_api_server(app).await;
+    let api_client = ElektrineApiClient::new(&base_url);
+    let mut store = VaultStore::new_locked();
+    store.initialize_with_passphrase("ZkEngramPass!").unwrap();
+    let vault = Arc::new(RwLock::new(store));
+    let state = Arc::new(RwLock::new(DaemonSyncState::default()));
+    let empty = HashSet::new();
+
+    let ctx = InboundSyncContext {
+        api_client: &api_client,
+        vault: &vault,
+        state: &state,
+        token: "tok",
+        username: "alice",
+        subkeys: Some(&subkeys),
+        user_id: Some(7),
+        now_date: "2026-01-01",
+    };
+
+    assert!(sync_engram_via_api(&ctx, &empty).await);
+    let v = vault.read().await;
+    assert!(
+        !v.webdav_items.keys().any(|k| k.contains("InjectedPlain")),
+        "Sovereign ZK mode must reject plaintext Engram notes and unauthenticated project names: {:?}",
+        v.webdav_items.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !v.webdav_collections
+            .iter()
+            .any(|c| c.contains("InjectedPlainProj")),
+        "Sovereign ZK mode must not register unauthenticated project collections"
+    );
+    assert!(
+        v.webdav_items
+            .contains_key("/engram/RealProj/SealedNote.md")
+    );
+}
+
+#[tokio::test]
+async fn r3_w3_08_kt_witness_quorum_fails_closed_without_trusted_kt_pubkey() {
+    let dir = std::env::temp_dir().join(format!("elektrine-r3w308-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        server_url: "http://127.0.0.1:9".to_string(),
+        tor_enabled: false,
+        trusted_kt_pubkey_b64: None,
+        kt_witness_quorum: 1,
+        vault_path: dir.clone(),
+        ..Config::default()
+    };
+    let config = Arc::new(RwLock::new(cfg.clone()));
+
+    let mut store = VaultStore::new_locked();
+    store.initialize_with_passphrase("KtQuorumPass!").unwrap();
+    let vault = Arc::new(RwLock::new(store));
+
+    let mut daemon_state = DaemonSyncState::new(&cfg);
+    daemon_state.auth_token = Some("tok".to_string());
+    daemon_state.authenticated_user = Some("alice".to_string());
+    daemon_state.authenticated_user_id = Some(7);
+    let state = Arc::new(RwLock::new(daemon_state));
+
+    let err = sync_daemon_once(&vault, &config, &state)
+        .await
+        .expect_err("kt_witness_quorum > 0 without trusted_kt_pubkey_b64 must fail closed");
+    assert!(
+        err.contains("kt_witness_quorum_requires_trusted_kt_pubkey"),
+        "unexpected error: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

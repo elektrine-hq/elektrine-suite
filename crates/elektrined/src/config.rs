@@ -1,0 +1,823 @@
+use crate::crypto::b64::*;
+use crate::crypto::kt::TrustedWitness;
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use zeroize::{Zeroize, Zeroizing};
+
+pub const DEFAULT_KT_ORIGIN: &str = "elektrine.com/kt/v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedWitnessConfig {
+    pub name: String,
+    #[serde(alias = "public_key")]
+    pub pubkey_b64: String,
+}
+
+impl TrustedWitnessConfig {
+    pub fn to_trusted_witness(&self) -> Result<TrustedWitness, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("trusted KT witness name must not be empty".to_string());
+        }
+        let public_key = decode_witness_pubkey(&self.pubkey_b64)
+            .map_err(|e| format!("invalid public key for KT witness '{name}': {e}"))?;
+        Ok(TrustedWitness {
+            name: name.to_string(),
+            public_key,
+        })
+    }
+
+    pub fn resolve_all(configs: &[Self]) -> Result<Vec<TrustedWitness>, String> {
+        configs.iter().map(Self::to_trusted_witness).collect()
+    }
+}
+
+pub fn decode_witness_pubkey(encoded: &str) -> Result<[u8; 32], String> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err("empty witness public key".to_string());
+    }
+
+    let b64_part = if trimmed.contains('+') && trimmed.split('+').count() >= 3 {
+        trimmed.rsplit('+').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+
+    let decoded = BASE64_STANDARD
+        .decode(b64_part)
+        .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(b64_part))
+        .map_err(|_| "invalid base64 witness public key".to_string())?;
+
+    let mut out = [0u8; 32];
+    match decoded.len() {
+        32 => {
+            out.copy_from_slice(&decoded);
+            Ok(out)
+        }
+        33 => {
+            out.copy_from_slice(&decoded[1..33]);
+            Ok(out)
+        }
+        other => Err(format!("expected 32-byte Ed25519 key, got {other} bytes")),
+    }
+}
+
+pub fn parse_trusted_witnesses_spec(raw: &str) -> Result<Vec<TrustedWitnessConfig>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if trimmed.starts_with('[') {
+        let parsed: Vec<TrustedWitnessConfig> = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid trusted KT witnesses JSON: {e}"))?;
+        for w in &parsed {
+            let _ = w.to_trusted_witness()?;
+        }
+        return Ok(parsed);
+    }
+
+    let mut out = Vec::new();
+    for entry in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parts = entry.splitn(3, '|');
+        let name = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("invalid witness spec '{entry}': expected name|pubkey_b64"))?;
+        let pubkey_b64 = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("invalid witness spec '{entry}': expected name|pubkey_b64"))?;
+        let cfg = TrustedWitnessConfig {
+            name: name.to_string(),
+            pubkey_b64: pubkey_b64.to_string(),
+        };
+        let _ = cfg.to_trusted_witness()?;
+        out.push(cfg);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    RunDaemon,
+    ServiceInstall,
+    ServiceUninstall,
+    ServiceStatus,
+    DaemonStatus,
+    BridgePassword,
+    MountDrive,
+    UnmountDrive,
+    VerifyRelease {
+        sums: PathBuf,
+        sig: PathBuf,
+        file: Option<PathBuf>,
+        pubkey: Option<String>,
+        pq_sig: Option<PathBuf>,
+        pq_pubkey: Option<String>,
+    },
+    PrintHelp,
+    PrintVersion,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub action: CliAction,
+    pub ui_bind: SocketAddr,
+    pub ui_bind_explicit: bool,
+    pub allow_non_loopback_ui: bool,
+    pub imap_bind: SocketAddr,
+    pub smtp_bind: SocketAddr,
+    pub webdav_bind: SocketAddr,
+    pub tor_proxy: SocketAddr,
+    pub tor_enabled: bool,
+    pub tor_explicit: bool,
+    pub tor_proxy_explicit: bool,
+    pub open_browser: bool,
+    pub bridge_password: Zeroizing<String>,
+    pub vault_path: PathBuf,
+    pub server_url: String,
+    pub username: Option<String>,
+    pub trusted_kt_pubkey_b64: Option<String>,
+    pub trusted_kt_origin: String,
+    pub kt_pubkey_explicit: bool,
+    pub kt_origin_explicit: bool,
+    pub trusted_kt_witnesses: Vec<TrustedWitnessConfig>,
+    pub kt_witness_quorum: usize,
+    pub sync_interval_secs: u64,
+    pub check_updates: bool,
+    pub check_updates_explicit: bool,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("action", &self.action)
+            .field("ui_bind", &self.ui_bind)
+            .field("ui_bind_explicit", &self.ui_bind_explicit)
+            .field("allow_non_loopback_ui", &self.allow_non_loopback_ui)
+            .field("imap_bind", &self.imap_bind)
+            .field("smtp_bind", &self.smtp_bind)
+            .field("webdav_bind", &self.webdav_bind)
+            .field("tor_proxy", &self.tor_proxy)
+            .field("tor_enabled", &self.tor_enabled)
+            .field("tor_explicit", &self.tor_explicit)
+            .field("tor_proxy_explicit", &self.tor_proxy_explicit)
+            .field("open_browser", &self.open_browser)
+            .field("bridge_password", &"[REDACTED]")
+            .field("vault_path", &self.vault_path)
+            .field("server_url", &self.server_url)
+            .field("username", &self.username)
+            .field("trusted_kt_pubkey_b64", &self.trusted_kt_pubkey_b64)
+            .field("trusted_kt_origin", &self.trusted_kt_origin)
+            .field("kt_pubkey_explicit", &self.kt_pubkey_explicit)
+            .field("kt_origin_explicit", &self.kt_origin_explicit)
+            .field("trusted_kt_witnesses", &self.trusted_kt_witnesses)
+            .field("kt_witness_quorum", &self.kt_witness_quorum)
+            .field("sync_interval_secs", &self.sync_interval_secs)
+            .field("check_updates", &self.check_updates)
+            .field("check_updates_explicit", &self.check_updates_explicit)
+            .finish()
+    }
+}
+
+fn generate_bridge_password() -> String {
+    let mut bytes = Zeroizing::new([0u8; 16]);
+    crate::crypto::b64::fill_csprng(&mut *bytes);
+    data_encoding::HEXLOWER.encode(&*bytes)
+}
+
+impl Config {
+    pub fn zeroize_secrets(&mut self) {
+        self.bridge_password.zeroize();
+    }
+}
+
+pub type DaemonConfig = Config;
+
+impl Default for Config {
+    fn default() -> Self {
+        let vault_path = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".elektrine")
+            .join("vault");
+
+        let bridge_password = Zeroizing::new(
+            env::var("ELEKTRINE_BRIDGE_PASSWORD")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(generate_bridge_password),
+        );
+
+        Self {
+            action: CliAction::RunDaemon,
+            ui_bind: "127.0.0.1:8080".parse().expect("valid loopback addr"),
+            ui_bind_explicit: false,
+            allow_non_loopback_ui: false,
+            imap_bind: "127.0.0.1:1143".parse().expect("valid loopback addr"),
+            smtp_bind: "127.0.0.1:1025".parse().expect("valid loopback addr"),
+            webdav_bind: "127.0.0.1:8081".parse().expect("valid loopback addr"),
+            tor_proxy: "127.0.0.1:9050".parse().expect("valid loopback addr"),
+            tor_enabled: false,
+            tor_explicit: false,
+            tor_proxy_explicit: false,
+            open_browser: true,
+            bridge_password,
+            vault_path,
+            server_url: "https://elektrine.com".to_string(),
+            username: None,
+            trusted_kt_pubkey_b64: None,
+            trusted_kt_origin: DEFAULT_KT_ORIGIN.to_string(),
+            kt_pubkey_explicit: false,
+            kt_origin_explicit: false,
+            trusted_kt_witnesses: Vec::new(),
+            kt_witness_quorum: 0,
+            sync_interval_secs: 30,
+            check_updates: true,
+            check_updates_explicit: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn from_env_and_args(args: &[String]) -> Result<Self, String> {
+        if args.first().map(String::as_str) == Some("verify-release") {
+            return Self::parse_verify_release_subcommand(&args[1..]);
+        }
+
+        let mut cfg = Self::default();
+        let mut tor_explicit = false;
+        let mut tor_proxy_set = false;
+        let mut vault_path_explicit = false;
+
+        if let Ok(val) = env::var("ELEKTRINE_UI_BIND") {
+            cfg.ui_bind = val
+                .parse()
+                .map_err(|e| format!("Invalid ELEKTRINE_UI_BIND: {e}"))?;
+            cfg.ui_bind_explicit = true;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_UI_ALLOW_REMOTE") {
+            cfg.allow_non_loopback_ui = matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Ok(val) = env::var("ELEKTRINE_IMAP_BIND") {
+            let addr: SocketAddr = val
+                .parse()
+                .map_err(|e| format!("Invalid ELEKTRINE_IMAP_BIND: {e}"))?;
+            if !addr.ip().is_loopback() {
+                return Err("ELEKTRINE_IMAP_BIND must be a loopback address".into());
+            }
+            cfg.imap_bind = addr;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_SMTP_BIND") {
+            let addr: SocketAddr = val
+                .parse()
+                .map_err(|e| format!("Invalid ELEKTRINE_SMTP_BIND: {e}"))?;
+            if !addr.ip().is_loopback() {
+                return Err("ELEKTRINE_SMTP_BIND must be a loopback address".into());
+            }
+            cfg.smtp_bind = addr;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_WEBDAV_BIND") {
+            let addr: SocketAddr = val
+                .parse()
+                .map_err(|e| format!("Invalid ELEKTRINE_WEBDAV_BIND: {e}"))?;
+            if !addr.ip().is_loopback() {
+                return Err("ELEKTRINE_WEBDAV_BIND must be a loopback address".into());
+            }
+            cfg.webdav_bind = addr;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_TOR_PROXY") {
+            cfg.tor_proxy = val
+                .parse()
+                .map_err(|e| format!("Invalid ELEKTRINE_TOR_PROXY: {e}"))?;
+            tor_proxy_set = true;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_TOR_ENABLED") {
+            cfg.tor_enabled = !matches!(val.to_lowercase().as_str(), "0" | "false" | "no" | "off");
+            tor_explicit = true;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_OPEN_BROWSER") {
+            cfg.open_browser = !matches!(val.to_lowercase().as_str(), "0" | "false" | "no" | "off");
+        }
+        if let Ok(val) = env::var("ELEKTRINE_BRIDGE_PASSWORD") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.bridge_password = Zeroizing::new(trimmed.to_string());
+            }
+        }
+        if let Ok(val) = env::var("ELEKTRINE_VAULT_PATH") {
+            cfg.vault_path = PathBuf::from(val);
+            vault_path_explicit = true;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_SERVER_URL") {
+            cfg.server_url = val.trim_end_matches('/').to_string();
+        }
+        if let Ok(val) = env::var("ELEKTRINE_USERNAME") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.username = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(val) = env::var("ELEKTRINE_KT_PUBKEY") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.trusted_kt_pubkey_b64 = Some(trimmed.to_string());
+                cfg.kt_pubkey_explicit = true;
+            }
+        }
+        if let Ok(val) = env::var("ELEKTRINE_KT_ORIGIN") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.trusted_kt_origin = trimmed.to_string();
+                cfg.kt_origin_explicit = true;
+            }
+        }
+        if let Ok(val) = env::var("ELEKTRINE_KT_WITNESSES") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.trusted_kt_witnesses = parse_trusted_witnesses_spec(trimmed)?;
+            }
+        }
+        if let Ok(val) = env::var("ELEKTRINE_KT_WITNESS_QUORUM") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.kt_witness_quorum = trimmed
+                    .parse::<usize>()
+                    .map_err(|e| format!("Invalid ELEKTRINE_KT_WITNESS_QUORUM: {e}"))?;
+            }
+        }
+        if let Ok(val) = env::var("ELEKTRINE_SYNC_INTERVAL") {
+            cfg.sync_interval_secs = val
+                .parse::<u64>()
+                .map_err(|e| format!("Invalid ELEKTRINE_SYNC_INTERVAL: {e}"))?;
+        }
+        if let Ok(val) = env::var("ELEKTRINE_CHECK_UPDATES") {
+            cfg.check_updates = !matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            );
+            cfg.check_updates_explicit = true;
+        }
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-h" | "--help" | "help" => {
+                    cfg.action = CliAction::PrintHelp;
+                    return Ok(cfg);
+                }
+                "-V" | "--version" | "version" => {
+                    cfg.action = CliAction::PrintVersion;
+                    return Ok(cfg);
+                }
+                "status" => {
+                    cfg.action = CliAction::DaemonStatus;
+                }
+                "bridge-password" => {
+                    cfg.action = CliAction::BridgePassword;
+                }
+                "mount-drive" | "mount" => {
+                    cfg.action = CliAction::MountDrive;
+                }
+                "unmount-drive" | "unmount" => {
+                    cfg.action = CliAction::UnmountDrive;
+                }
+                "service" => {
+                    i += 1;
+                    match args.get(i).map(|s| s.as_str()) {
+                        Some("install") => cfg.action = CliAction::ServiceInstall,
+                        Some("uninstall" | "remove") => cfg.action = CliAction::ServiceUninstall,
+                        Some("status") | None => cfg.action = CliAction::ServiceStatus,
+                        Some(other) => {
+                            return Err(format!(
+                                "Unknown service subcommand '{other}'. Expected install, uninstall, or status."
+                            ));
+                        }
+                    }
+                }
+                "--ui-port" => {
+                    i += 1;
+                    let port_str = args.get(i).ok_or("--ui-port requires a value")?;
+                    let port: u16 = port_str
+                        .parse()
+                        .map_err(|_| format!("Invalid --ui-port: {port_str}"))?;
+                    cfg.ui_bind.set_port(port);
+                    cfg.ui_bind_explicit = true;
+                }
+                "--ui-bind" => {
+                    i += 1;
+                    let addr_str = args.get(i).ok_or("--ui-bind requires a value")?;
+                    cfg.ui_bind = addr_str
+                        .parse()
+                        .map_err(|e| format!("Invalid --ui-bind: {e}"))?;
+                    cfg.ui_bind_explicit = true;
+                }
+                "--allow-remote-ui" => {
+                    cfg.allow_non_loopback_ui = true;
+                }
+                "--imap-port" => {
+                    i += 1;
+                    let port_str = args.get(i).ok_or("--imap-port requires a value")?;
+                    let port: u16 = port_str
+                        .parse()
+                        .map_err(|_| format!("Invalid --imap-port: {port_str}"))?;
+                    cfg.imap_bind.set_port(port);
+                }
+                "--imap-bind" => {
+                    i += 1;
+                    let addr_str = args.get(i).ok_or("--imap-bind requires a value")?;
+                    let addr: SocketAddr = addr_str
+                        .parse()
+                        .map_err(|e| format!("Invalid --imap-bind: {e}"))?;
+                    if !addr.ip().is_loopback() {
+                        return Err("--imap-bind must be a loopback address".into());
+                    }
+                    cfg.imap_bind = addr;
+                }
+                "--smtp-port" => {
+                    i += 1;
+                    let port_str = args.get(i).ok_or("--smtp-port requires a value")?;
+                    let port: u16 = port_str
+                        .parse()
+                        .map_err(|_| format!("Invalid --smtp-port: {port_str}"))?;
+                    cfg.smtp_bind.set_port(port);
+                }
+                "--smtp-bind" => {
+                    i += 1;
+                    let addr_str = args.get(i).ok_or("--smtp-bind requires a value")?;
+                    let addr: SocketAddr = addr_str
+                        .parse()
+                        .map_err(|e| format!("Invalid --smtp-bind: {e}"))?;
+                    if !addr.ip().is_loopback() {
+                        return Err("--smtp-bind must be a loopback address".into());
+                    }
+                    cfg.smtp_bind = addr;
+                }
+                "--webdav-port" => {
+                    i += 1;
+                    let port_str = args.get(i).ok_or("--webdav-port requires a value")?;
+                    let port: u16 = port_str
+                        .parse()
+                        .map_err(|_| format!("Invalid --webdav-port: {port_str}"))?;
+                    cfg.webdav_bind.set_port(port);
+                }
+                "--webdav-bind" => {
+                    i += 1;
+                    let addr_str = args.get(i).ok_or("--webdav-bind requires a value")?;
+                    let addr: SocketAddr = addr_str
+                        .parse()
+                        .map_err(|e| format!("Invalid --webdav-bind: {e}"))?;
+                    if !addr.ip().is_loopback() {
+                        return Err("--webdav-bind must be a loopback address".into());
+                    }
+                    cfg.webdav_bind = addr;
+                }
+                "--tor-proxy" => {
+                    i += 1;
+                    let addr_str = args.get(i).ok_or("--tor-proxy requires a value")?;
+                    cfg.tor_proxy = addr_str
+                        .parse()
+                        .map_err(|e| format!("Invalid --tor-proxy: {e}"))?;
+                    tor_proxy_set = true;
+                }
+                "--tor" => {
+                    cfg.tor_enabled = true;
+                    tor_explicit = true;
+                }
+                "--no-tor" => {
+                    cfg.tor_enabled = false;
+                    tor_explicit = true;
+                }
+                "--no-open" => {
+                    cfg.open_browser = false;
+                }
+                "--no-update-check" => {
+                    cfg.check_updates = false;
+                    cfg.check_updates_explicit = true;
+                }
+                "--check-updates" => {
+                    cfg.check_updates = true;
+                    cfg.check_updates_explicit = true;
+                }
+                "--vault-path" => {
+                    i += 1;
+                    let path_str = args.get(i).ok_or("--vault-path requires a value")?;
+                    cfg.vault_path = PathBuf::from(path_str);
+                    vault_path_explicit = true;
+                }
+                "--server-url" => {
+                    i += 1;
+                    let url_str = args.get(i).ok_or("--server-url requires a value")?;
+                    cfg.server_url = url_str.trim_end_matches('/').to_string();
+                }
+                "--username" => {
+                    i += 1;
+                    let user_str = args.get(i).ok_or("--username requires a value")?;
+                    cfg.username = Some(user_str.trim().to_string());
+                }
+                "--kt-public-key" => {
+                    i += 1;
+                    let pk_str = args.get(i).ok_or("--kt-public-key requires a value")?;
+                    cfg.trusted_kt_pubkey_b64 = Some(pk_str.trim().to_string());
+                    cfg.kt_pubkey_explicit = true;
+                }
+                "--kt-origin" => {
+                    i += 1;
+                    let orig_str = args.get(i).ok_or("--kt-origin requires a value")?;
+                    cfg.trusted_kt_origin = orig_str.trim().to_string();
+                    cfg.kt_origin_explicit = true;
+                }
+                "--kt-witness" => {
+                    i += 1;
+                    let w_str = args.get(i).ok_or("--kt-witness requires a value")?;
+                    cfg.trusted_kt_witnesses
+                        .extend(parse_trusted_witnesses_spec(w_str)?);
+                }
+                "--kt-witness-quorum" => {
+                    i += 1;
+                    let q_str = args.get(i).ok_or("--kt-witness-quorum requires a value")?;
+                    cfg.kt_witness_quorum = q_str
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid --kt-witness-quorum: {q_str}"))?;
+                }
+                "--sync-interval" => {
+                    i += 1;
+                    let sec_str = args.get(i).ok_or("--sync-interval requires a value")?;
+                    cfg.sync_interval_secs = sec_str
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid --sync-interval: {sec_str}"))?;
+                }
+                other => {
+                    if let Some((flag, val)) = other.split_once('=') {
+                        match flag {
+                            "--server-url" => {
+                                cfg.server_url = val.trim_end_matches('/').to_string()
+                            }
+                            "--username" => cfg.username = Some(val.trim().to_string()),
+                            "--kt-public-key" => {
+                                cfg.trusted_kt_pubkey_b64 = Some(val.trim().to_string());
+                                cfg.kt_pubkey_explicit = true;
+                            }
+                            "--kt-origin" => {
+                                cfg.trusted_kt_origin = val.trim().to_string();
+                                cfg.kt_origin_explicit = true;
+                            }
+                            "--kt-witness" => {
+                                cfg.trusted_kt_witnesses
+                                    .extend(parse_trusted_witnesses_spec(val)?);
+                            }
+                            "--kt-witness-quorum" => {
+                                cfg.kt_witness_quorum = val
+                                    .parse::<usize>()
+                                    .map_err(|_| format!("Invalid --kt-witness-quorum: {val}"))?;
+                            }
+                            "--ui-port" => {
+                                let port: u16 = val
+                                    .parse()
+                                    .map_err(|_| format!("Invalid --ui-port: {val}"))?;
+                                cfg.ui_bind.set_port(port);
+                                cfg.ui_bind_explicit = true;
+                            }
+                            "--tor-proxy" => {
+                                cfg.tor_proxy = val
+                                    .parse()
+                                    .map_err(|e| format!("Invalid --tor-proxy: {e}"))?;
+                                tor_proxy_set = true;
+                            }
+                            "--sync-interval" => {
+                                cfg.sync_interval_secs = val
+                                    .parse()
+                                    .map_err(|_| format!("Invalid --sync-interval: {val}"))?;
+                            }
+                            _ => return Err(format!("Unknown argument: {other}")),
+                        }
+                    } else {
+                        return Err(format!("Unknown argument: {other}"));
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        cfg.tor_explicit = tor_explicit;
+        cfg.tor_proxy_explicit = tor_proxy_set;
+
+        if !tor_explicit && (tor_proxy_set || url_uses_privacy_host(&cfg.server_url)) {
+            cfg.tor_enabled = true;
+        }
+
+        if !cfg.ui_bind.ip().is_loopback() && !cfg.allow_non_loopback_ui {
+            return Err(
+                "ui_bind must be a loopback address unless --allow-remote-ui or ELEKTRINE_UI_ALLOW_REMOTE=1 is set"
+                    .into(),
+            );
+        }
+
+        if vault_path_explicit {
+            cfg.apply_persisted_network_settings();
+        }
+
+        Ok(cfg)
+    }
+
+    pub fn apply_persisted_network_settings(&mut self) {
+        if let Some(net) = crate::keychain::load_daemon_network_settings(&self.vault_path) {
+            if !self.tor_proxy_explicit {
+                self.tor_proxy = net.tor_proxy;
+            }
+            if !self.tor_explicit {
+                self.tor_enabled = net.tor_enabled
+                    || self.tor_proxy_explicit
+                    || url_uses_privacy_host(&self.server_url);
+            }
+        }
+        if let Some(kt) = crate::keychain::load_daemon_kt_settings(&self.vault_path) {
+            if !self.kt_pubkey_explicit
+                && let Some(pk) = kt.kt_public_key.filter(|s| !s.trim().is_empty())
+            {
+                self.trusted_kt_pubkey_b64 = Some(pk);
+            }
+            if !self.kt_origin_explicit
+                && let Some(orig) = kt.kt_origin.filter(|s| !s.trim().is_empty())
+            {
+                self.trusted_kt_origin = orig;
+            }
+        }
+        if !self.check_updates_explicit
+            && let Some(upd) = crate::keychain::load_daemon_update_settings(&self.vault_path)
+        {
+            self.check_updates = upd.check_updates;
+        }
+    }
+
+    fn parse_verify_release_subcommand(sub_args: &[String]) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        let mut sums: Option<PathBuf> = None;
+        let mut sig: Option<PathBuf> = None;
+        let mut file: Option<PathBuf> = None;
+        let mut pubkey: Option<String> = None;
+        let mut pq_sig: Option<PathBuf> = None;
+        let mut pq_pubkey: Option<String> = None;
+
+        let mut i = 0;
+        while i < sub_args.len() {
+            match sub_args[i].as_str() {
+                "-h" | "--help" => {
+                    cfg.action = CliAction::PrintHelp;
+                    return Ok(cfg);
+                }
+                "--sums" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--sums requires a path")?;
+                    sums = Some(PathBuf::from(val));
+                }
+                "--sig" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--sig requires a path")?;
+                    sig = Some(PathBuf::from(val));
+                }
+                "--file" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--file requires a path")?;
+                    file = Some(PathBuf::from(val));
+                }
+                "--pubkey" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--pubkey requires a value")?;
+                    pubkey = Some(val.trim().to_string());
+                }
+                "--pq-sig" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--pq-sig requires a path")?;
+                    pq_sig = Some(PathBuf::from(val));
+                }
+                "--pq-pubkey" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--pq-pubkey requires a value")?;
+                    pq_pubkey = Some(val.trim().to_string());
+                }
+                other => {
+                    if let Some((flag, val)) = other.split_once('=') {
+                        match flag {
+                            "--sums" => sums = Some(PathBuf::from(val)),
+                            "--sig" => sig = Some(PathBuf::from(val)),
+                            "--file" => file = Some(PathBuf::from(val)),
+                            "--pubkey" => pubkey = Some(val.trim().to_string()),
+                            "--pq-sig" => pq_sig = Some(PathBuf::from(val)),
+                            "--pq-pubkey" => pq_pubkey = Some(val.trim().to_string()),
+                            _ => {
+                                return Err(format!("Unknown verify-release argument: {other}"));
+                            }
+                        }
+                    } else {
+                        return Err(format!("Unknown verify-release argument: {other}"));
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        let sums_path = sums.ok_or_else(|| {
+            "verify-release requires --sums <SHA256SUMS> and --sig <SHA256SUMS.sig>".to_string()
+        })?;
+        let sig_path = sig.ok_or_else(|| {
+            "verify-release requires --sums <SHA256SUMS> and --sig <SHA256SUMS.sig>".to_string()
+        })?;
+
+        cfg.action = CliAction::VerifyRelease {
+            sums: sums_path,
+            sig: sig_path,
+            file,
+            pubkey,
+            pq_sig,
+            pq_pubkey,
+        };
+        Ok(cfg)
+    }
+
+    pub fn help_text() -> &'static str {
+        concat!(
+            "elektrined ",
+            env!("CARGO_PKG_VERSION"),
+            " - Local IMAP, SMTP, CalDAV, CardDAV, and WebDAV daemon\n\n",
+            "USAGE:\n",
+            "  elektrined [OPTIONS]\n",
+            "  elektrined service <install|uninstall|status> [--server-url <URL>]\n",
+            "  elektrined status\n",
+            "  elektrined bridge-password\n",
+            "  elektrined mount-drive\n",
+            "  elektrined unmount-drive\n",
+            "  elektrined verify-release --sums <SHA256SUMS> --sig <SHA256SUMS.sig> [--pq-sig <SHA256SUMS.mldsa65.sig>] [--file <artifact>] [--pubkey <base64_ed25519_pub>] [--pq-pubkey <base64_mldsa65_pub>]\n\n",
+            "OPTIONS:\n",
+            "  --server-url <URL>          Remote Elektrine server URL (default: https://elektrine.com)\n",
+            "  --ui-port <PORT>            Loopback Web UI port (default: 8080, auto-falls back if busy)\n",
+            "  --imap-port <PORT>          Loopback IMAP4rev1 port (default: 1143)\n",
+            "  --smtp-port <PORT>          Loopback SMTP submission port (default: 1025)\n",
+            "  --webdav-port <PORT>        Loopback CalDAV/CardDAV/WebDAV port (default: 8081)\n",
+            "  --tor                       Route outbound server traffic through Tor SOCKS5\n",
+            "  --tor-proxy <HOST:PORT>     Tor SOCKS5 proxy address (default: 127.0.0.1:9050)\n",
+            "  --no-tor                    Connect directly over HTTPS instead of Tor SOCKS5 (default)\n",
+            "  --no-open                   Do not automatically open the Web UI in a browser\n",
+            "  --no-update-check           Disable automatic background update checks\n",
+            "  --kt-public-key <B64>       Pinned Ed25519 Key Transparency log public key\n",
+            "  --kt-witness <NAME|PUBKEY>  Trusted Key Transparency witness (repeatable)\n",
+            "  --kt-witness-quorum <N>     Minimum verified KT witness cosignatures required\n",
+            "  --sync-interval <SECS>      Background sync interval in seconds (default: 30)\n",
+            "  -h, --help                  Print help\n",
+            "  -V, --version               Print version\n"
+        )
+    }
+}
+
+pub fn url_uses_privacy_host(raw_url: &str) -> bool {
+    reqwest::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| {
+                let lower = h.to_ascii_lowercase();
+                lower.ends_with(".onion") || lower.ends_with(".i2p")
+            })
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r3_w3_08_config_zeroizes_bridge_password_on_drop() {
+        assert!(std::mem::needs_drop::<Config>());
+        let secret = "super_secret_bridge_pw_r3w308";
+        let mut cfg = Config {
+            bridge_password: Zeroizing::new(secret.to_string()),
+            ..Config::default()
+        };
+        let cap = cfg.bridge_password.capacity();
+        let len = cfg.bridge_password.len();
+        let ptr = cfg.bridge_password.as_ptr();
+        assert!(cap >= len && len == secret.len());
+
+        cfg.zeroize_secrets();
+        assert!(cfg.bridge_password.is_empty());
+
+        // SAFETY: `ptr` comes from `self.bridge_password.as_ptr()` and `len <= cap`,
+        // while `cfg` owns the backing allocation across the read.
+        let cleared = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(
+            cleared.iter().all(|&b| b == 0),
+            "expected bridge_password bytes to be zeroized, found: {cleared:?}"
+        );
+    }
+}

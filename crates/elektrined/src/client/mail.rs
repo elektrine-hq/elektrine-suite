@@ -1,0 +1,754 @@
+use super::*;
+
+impl ElektrineApiClient {
+    pub async fn get_remote_mailbox(&self, token: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/mailbox", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format_transport_error("mailbox_get_network_error", &e, self.tor_proxy))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("rate_limited:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("mailbox_get_http_{}", resp.status()));
+        }
+
+        self.capture_refreshed_token(resp.headers());
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_mailbox_json: {e}"))
+    }
+
+    pub async fn get_remote_me(&self, token: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/auth/me", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format_transport_error("auth_me_network_error", &e, self.tor_proxy))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("rate_limited:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("auth_me_http_{}", resp.status()));
+        }
+
+        self.capture_refreshed_token(resp.headers());
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_auth_me_json: {e}"))
+    }
+
+    pub async fn fetch_remote_emails(
+        &self,
+        token: &str,
+        folder: &str,
+        page: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<RemoteEmailListResponse, String> {
+        match self
+            .fetch_remote_emails_page(token, folder, page, limit, true)
+            .await
+        {
+            Ok(list) => Ok(list),
+            Err(err) if err.contains("safety limit") => {
+                self.fetch_remote_emails_page(token, folder, page, limit, false)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn fetch_remote_emails_page(
+        &self,
+        token: &str,
+        folder: &str,
+        page: Option<u32>,
+        limit: Option<u32>,
+        include_payload: bool,
+    ) -> Result<RemoteEmailListResponse, String> {
+        let url = format!("{}/api/emails", self.base_url);
+        let mut req = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .query(&[("folder", folder)]);
+
+        if include_payload {
+            req = req.query(&[("include_payload", "1")]);
+        }
+
+        if let Some(p) = page {
+            req = req.query(&[("page", p)]);
+        }
+        if let Some(l) = limit {
+            req = req.query(&[("limit", l)]);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format_transport_error("mail_fetch_network_error", &e, self.tor_proxy))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("rate_limited:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("mail_fetch_http_{}", resp.status()));
+        }
+
+        self.capture_refreshed_token(resp.headers());
+
+        read_bounded_json::<RemoteEmailListResponse>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_email_list_json: {e}"))
+    }
+
+    pub async fn get_remote_email(
+        &self,
+        token: &str,
+        email_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!(
+            "{}/api/emails/{}",
+            self.base_url,
+            encode_path_segment(email_id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("mail_get_network_error: {e}"))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("rate_limited:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("mail_get_http_{}", resp.status()));
+        }
+
+        self.capture_refreshed_token(resp.headers());
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_EMAIL_DETAIL_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_email_json: {e}"))
+    }
+
+    pub async fn get_remote_email_attachments(
+        &self,
+        token: &str,
+        email_id: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let url = format!(
+            "{}/api/emails/{}/attachments",
+            self.base_url,
+            encode_path_segment(email_id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("mail_attachments_network_error: {e}"))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("rate_limited:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("mail_attachments_http_{}", resp.status()));
+        }
+
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_attachments_json: {e}"))?;
+
+        Ok(val
+            .get("attachments")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn download_remote_email_attachment(
+        &self,
+        token: &str,
+        email_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        let url = format!(
+            "{}/api/emails/{}/attachments/{}/download",
+            self.base_url,
+            encode_path_segment(email_id),
+            encode_path_segment(attachment_id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("mail_attachment_download_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("mail_attachment_download_http_{}", resp.status()));
+        }
+
+        read_bounded_bytes(resp, MAX_API_BINARY_BODY_BYTES)
+            .await
+            .map_err(|e| format!("mail_attachment_download_read_error: {e}"))
+    }
+
+    pub async fn list_remote_email_folders(
+        &self,
+        token: &str,
+    ) -> Result<RemoteEmailFoldersResponse, String> {
+        let url = format!("{}/api/email-folders", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("email_folders_network_error: {e}"))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("rate_limited:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("email_folders_http_{}", resp.status().as_u16()));
+        }
+
+        self.capture_refreshed_token(resp.headers());
+
+        read_bounded_json::<RemoteEmailFoldersResponse>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_email_folders_json: {e}"))
+    }
+
+    pub async fn create_remote_email_folder(
+        &self,
+        token: &str,
+        name: &str,
+    ) -> Result<RemoteCustomFolder, String> {
+        let url = format!("{}/api/email-folders", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await
+            .map_err(|e| format!("email_folder_create_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "email_folder_create_http_{}",
+                resp.status().as_u16()
+            ));
+        }
+
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_email_folder_json: {e}"))?;
+        let folder_val = val.get("folder").cloned().unwrap_or(val);
+        serde_json::from_value(folder_val).map_err(|e| format!("invalid_email_folder_json: {e}"))
+    }
+
+    pub async fn rename_remote_email_folder(
+        &self,
+        token: &str,
+        folder_id: u64,
+        name: &str,
+    ) -> Result<RemoteCustomFolder, String> {
+        let url = format!("{}/api/email-folders/{folder_id}", self.base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await
+            .map_err(|e| format!("email_folder_rename_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "email_folder_rename_http_{}",
+                resp.status().as_u16()
+            ));
+        }
+
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_email_folder_json: {e}"))?;
+        let folder_val = val.get("folder").cloned().unwrap_or(val);
+        serde_json::from_value(folder_val).map_err(|e| format!("invalid_email_folder_json: {e}"))
+    }
+
+    pub async fn delete_remote_email_folder(
+        &self,
+        token: &str,
+        folder_id: u64,
+    ) -> Result<(), String> {
+        let url = format!("{}/api/email-folders/{folder_id}", self.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("email_folder_delete_network_error: {e}"))?;
+
+        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
+            return Err(format!(
+                "email_folder_delete_http_{}",
+                resp.status().as_u16()
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn save_remote_draft(
+        &self,
+        token: &str,
+        email_payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/emails/drafts", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "email": email_payload }))
+            .send()
+            .await
+            .map_err(|e| format!("mail_draft_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("mail_draft_http_{}", resp.status().as_u16()));
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_draft_json: {e}"))
+    }
+
+    pub async fn import_remote_email(
+        &self,
+        token: &str,
+        email_payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/emails/import", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "email": email_payload }))
+            .send()
+            .await
+            .map_err(|e| format!("mail_import_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("mail_import_http_{}", resp.status().as_u16()));
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_import_json: {e}"))
+    }
+
+    pub async fn update_remote_email(
+        &self,
+        token: &str,
+        email_id: &str,
+        patch: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!(
+            "{}/api/emails/{}",
+            self.base_url,
+            encode_path_segment(email_id)
+        );
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(token)
+            .json(patch)
+            .send()
+            .await
+            .map_err(|e| format!("mail_update_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("mail_update_http_{}", resp.status().as_u16()));
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_mail_update_json: {e}"))
+    }
+
+    pub async fn delete_remote_email(&self, token: &str, email_id: &str) -> Result<(), String> {
+        let url = format!(
+            "{}/api/emails/{}",
+            self.base_url,
+            encode_path_segment(email_id)
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("mail_delete_network_error: {e}"))?;
+
+        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
+            return Err(format!("mail_delete_http_{}", resp.status().as_u16()));
+        }
+        Ok(())
+    }
+
+    pub async fn list_soma_folder(
+        &self,
+        token: &str,
+        folder: &str,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/soma", self.base_url);
+        let mut req = self.http.get(&url).bearer_auth(token);
+        if !folder.is_empty() {
+            req = req.query(&[("folder", folder)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("soma_list_network_error: {e}"))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("rate_limited:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("soma_list_http_{}", resp.status()));
+        }
+
+        self.capture_refreshed_token(resp.headers());
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_soma_list_json: {e}"))
+    }
+
+    pub async fn download_soma_file(
+        &self,
+        token: &str,
+        public_id: &str,
+    ) -> Result<DownloadedSomaFile, String> {
+        let url = format!(
+            "{}/api/soma/{}/download",
+            self.base_url,
+            encode_path_segment(public_id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("zk_soma_get_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("zk_soma_get_http_{}", resp.status()));
+        }
+
+        let is_encrypted = resp
+            .headers()
+            .get("x-elektrine-soma-encrypted")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.trim() == "1");
+
+        let encrypted_meta = resp
+            .headers()
+            .get("x-elektrine-soma-meta")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|b64| BASE64_STANDARD.decode(b64.trim()).ok())
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let bytes = read_bounded_bytes(resp, MAX_API_BINARY_BODY_BYTES)
+            .await
+            .map_err(|e| format!("zk_soma_read_error: {e}"))?;
+
+        Ok(DownloadedSomaFile {
+            bytes,
+            encrypted_meta,
+            content_type,
+            is_encrypted,
+        })
+    }
+
+    pub async fn send_remote_email(
+        &self,
+        token: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/emails/send", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("mail_send_network_error: {e}"))?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_secs = parse_retry_after_header(resp.headers(), 60);
+            return Err(format!("mail_send_http_429:{retry_secs}"));
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .or_else(|| v.get("message"))
+                        .or_else(|| v.pointer("/errors/detail"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
+            return match detail {
+                Some(d) => Err(format!("mail_send_http_{}: {d}", status.as_u16())),
+                None => Err(format!("mail_send_http_{status}")),
+            };
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_send_json: {e}"))
+    }
+
+    pub async fn fetch_kt_inclusion_proof(
+        &self,
+        token: Option<&str>,
+        address: &str,
+        fingerprint: &str,
+        tree_size: u64,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/kt/proof", self.base_url);
+        let size_str = tree_size.to_string();
+        let mut req = self.http.get(&url).query(&[
+            ("address", address),
+            ("fingerprint", fingerprint),
+            ("size", size_str.as_str()),
+        ]);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format_transport_error("kt_proof_network_error", &e, self.tor_proxy))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("kt_proof_http_{}", resp.status()));
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_kt_proof_json: {e}"))
+    }
+
+    pub async fn lookup_recipient_public_keys(
+        &self,
+        token: &str,
+        addresses: &[String],
+    ) -> Result<serde_json::Value, String> {
+        if addresses.is_empty() {
+            return Ok(serde_json::json!({ "keys": {} }));
+        }
+        let url = format!("{}/api/emails/recipient-keys", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "addresses": addresses }))
+            .send()
+            .await
+            .map_err(|e| format!("recipient_keys_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("recipient_keys_http_{}", resp.status()));
+        }
+
+        let json_val = read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_recipient_keys_json: {e}"))?;
+
+        let mut verified_map = serde_json::Map::new();
+        let requested_set: std::collections::HashSet<String> = addresses
+            .iter()
+            .map(|r| {
+                let t = r.trim();
+                if let (Some(a), Some(b)) = (t.find('<'), t.rfind('>'))
+                    && a < b
+                {
+                    t[a + 1..b].trim().to_ascii_lowercase()
+                } else {
+                    t.to_ascii_lowercase()
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let keys_map_opt = extract_recipient_keys_map(&json_val);
+
+        if let Some(ref kt_pub_b64) = self.trusted_kt_pubkey_b64 {
+            let (tree_size, root_hash) = match self.verified_kt_checkpoint.clone() {
+                Some(cp) => cp,
+                None => {
+                    let cp = self
+                        .fetch_and_verify_kt_checkpoint(&self.trusted_kt_origin, kt_pub_b64)
+                        .await?;
+                    (cp.tree_size, cp.root_hash)
+                }
+            };
+
+            if let Some(keys_map) = keys_map_opt {
+                for (addr, entry) in keys_map {
+                    if entry.is_null() || entry.as_bool() == Some(false) {
+                        continue;
+                    }
+                    let norm_addr = addr.trim().to_ascii_lowercase();
+                    if !requested_set.is_empty() && !requested_set.contains(&norm_addr) {
+                        return Err(format!(
+                            "kt_recipient_key_verification_failed: unexpected recipient entry {addr}"
+                        ));
+                    }
+                    if verified_map.contains_key(&norm_addr) {
+                        return Err(format!(
+                            "kt_recipient_key_verification_failed: duplicate recipient entry {norm_addr}"
+                        ));
+                    }
+
+                    let parsed_key = parse_recipient_pubkey_entry(entry).ok_or_else(|| {
+                        format!(
+                            "kt_recipient_key_verification_failed: unsupported or malformed recipient key for {norm_addr}"
+                        )
+                    })?;
+                    let (expected_kind, expected_fp_bytes, fp_string) =
+                        kt_fingerprint_for_parsed_key(&parsed_key).ok_or_else(|| {
+                            format!(
+                                "kt_recipient_key_verification_failed: unsupported or malformed recipient key for {norm_addr}"
+                            )
+                        })?;
+
+                    let proof_val = if let Some(inline_proof) = entry
+                        .as_object()
+                        .and_then(|o| o.get("kt_proof").or_else(|| o.get("proof")))
+                        .filter(|v| !v.is_null())
+                    {
+                        inline_proof.clone()
+                    } else {
+                        self.fetch_kt_inclusion_proof(
+                            Some(token),
+                            &norm_addr,
+                            &fp_string,
+                            tree_size,
+                        )
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "kt_recipient_key_verification_failed: missing proof for {norm_addr}: {e}"
+                            )
+                        })?
+                    };
+
+                    verify_kt_proof_response(
+                        &proof_val,
+                        &norm_addr,
+                        expected_kind,
+                        &expected_fp_bytes,
+                        tree_size,
+                        &root_hash,
+                    )?;
+                    verified_map.insert(norm_addr, canonical_recipient_key_json(&parsed_key));
+                }
+            }
+            return Ok(serde_json::json!({ "keys": verified_map }));
+        }
+
+        if let Some(keys_map) = keys_map_opt {
+            for (addr, entry) in keys_map {
+                if entry.is_null() || entry.as_bool() == Some(false) {
+                    continue;
+                }
+                let norm_addr = addr.trim().to_ascii_lowercase();
+                if !requested_set.is_empty() && !requested_set.contains(&norm_addr) {
+                    continue;
+                }
+                if let Some(parsed_key) = parse_recipient_pubkey_entry(entry) {
+                    verified_map
+                        .entry(norm_addr)
+                        .or_insert_with(|| canonical_recipient_key_json(&parsed_key));
+                }
+            }
+        }
+
+        Ok(serde_json::json!({ "keys": verified_map }))
+    }
+
+    pub async fn jmap_call(
+        &self,
+        token: &str,
+        jmap_request: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/jmap/", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(token)
+            .json(jmap_request)
+            .send()
+            .await
+            .map_err(|e| format!("jmap_network_error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("jmap_http_{}", resp.status()));
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_jmap_json: {e}"))
+    }
+}

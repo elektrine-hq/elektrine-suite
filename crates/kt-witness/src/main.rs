@@ -1,0 +1,231 @@
+use data_encoding::BASE64;
+use ed25519_dalek::SigningKey;
+use kt_witness::{
+    WitnessConfig, WitnessRuntime, c2sp_key_id, load_or_generate_key_file, parse_ed25519_seed_b64,
+    parse_pinned_logs_spec,
+};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+fn usage() -> ! {
+    eprintln!(
+        "kt-witness - Standalone C2SP tlog-witness cosigner for Elektrine Key Transparency\n\n\
+         Usage:\n  \
+           kt-witness keygen --name <witness.example.com> [--key-file <path>]\n  \
+           kt-witness serve [--listen 0.0.0.0:8090] [--name <witness.example.com>]\n                   \
+                            [--key-file <path>] [--state-file <path>]\n                   \
+                            [--log-origin <origin> --log-pubkey <b64> | --logs <origin|b64;...>]\n\n\
+         Env vars: KT_WITNESS_NAME, KT_WITNESS_LISTEN, KT_WITNESS_KEY_FILE,\n\
+                   KT_WITNESS_PRIVATE_KEY, KT_WITNESS_STATE_FILE,\n\
+                   KT_WITNESS_LOG_ORIGIN, KT_WITNESS_LOG_PUBKEY, KT_WITNESS_LOGS"
+    );
+    std::process::exit(2);
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find_map(|w| {
+        if w[0] == flag {
+            Some(w[1].clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn run_keygen(args: &[String]) -> Result<(), String> {
+    let name = arg_value(args, "--name")
+        .or_else(|| std::env::var("KT_WITNESS_NAME").ok())
+        .unwrap_or_else(|| "witness.example.com".to_string());
+    let key_file = arg_value(args, "--key-file")
+        .or_else(|| std::env::var("KT_WITNESS_KEY_FILE").ok())
+        .map(PathBuf::from);
+
+    let seed = Zeroizing::new(if let Some(ref path) = key_file {
+        load_or_generate_key_file(path)?
+    } else {
+        let mut s = [0u8; 32];
+        getrandom::fill(&mut s).map_err(|e| format!("CSPRNG error: {e}"))?;
+        s
+    });
+
+    let sk = SigningKey::from_bytes(&seed);
+    let pk = sk.verifying_key();
+    let pk_b64 = BASE64.encode(pk.as_bytes());
+    let kid = c2sp_key_id(&name, pk.as_bytes(), 0x04);
+    let mut verifier_raw = Vec::with_capacity(33);
+    verifier_raw.push(0x04);
+    verifier_raw.extend_from_slice(pk.as_bytes());
+
+    if let Some(ref path) = key_file {
+        println!("Saved witness signing key (0600): {}", path.display());
+    } else {
+        let encoded = Zeroizing::new(BASE64.encode(&*seed));
+        println!("KT_WITNESS_PRIVATE_KEY={}", encoded.as_str());
+    }
+    println!("Witness name:       {name}");
+    println!("Public key (b64):   {pk_b64}");
+    println!(
+        "C2SP verifier key:  {name}+{}+{}",
+        data_encoding::HEXLOWER.encode(&kid),
+        BASE64.encode(&verifier_raw)
+    );
+    println!("KT_WITNESSES entry: {name}|{pk_b64}|https://{name}");
+    println!("elektrined flag:    --kt-witness {name}|{pk_b64}");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("keygen") {
+        if let Err(err) = run_keygen(&args[1..]) {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--help")
+        || args.first().map(String::as_str) == Some("-h")
+    {
+        usage();
+    }
+
+    let serve_args = if args.first().map(String::as_str) == Some("serve") {
+        &args[1..]
+    } else {
+        &args[..]
+    };
+
+    let witness_name = arg_value(serve_args, "--name")
+        .or_else(|| std::env::var("KT_WITNESS_NAME").ok())
+        .unwrap_or_else(|| {
+            eprintln!("error: --name or KT_WITNESS_NAME is required");
+            std::process::exit(1);
+        });
+
+    let listen_str = arg_value(serve_args, "--listen")
+        .or_else(|| std::env::var("KT_WITNESS_LISTEN").ok())
+        .unwrap_or_else(|| "127.0.0.1:8090".to_string());
+    let listen_addr: SocketAddr = listen_str.parse().unwrap_or_else(|e| {
+        eprintln!("error: invalid listen address '{listen_str}': {e}");
+        std::process::exit(1);
+    });
+
+    let signing_seed = Zeroizing::new(
+        if let Some(raw_env) = std::env::var("KT_WITNESS_PRIVATE_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let raw_env = Zeroizing::new(raw_env);
+            parse_ed25519_seed_b64(&raw_env)
+        } else if let Some(path) = arg_value(serve_args, "--key-file")
+            .or_else(|| std::env::var("KT_WITNESS_KEY_FILE").ok())
+        {
+            load_or_generate_key_file(&PathBuf::from(path))
+        } else {
+            Err(
+                "either --key-file / KT_WITNESS_KEY_FILE or KT_WITNESS_PRIVATE_KEY is required"
+                    .into(),
+            )
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }),
+    );
+
+    let state_file = arg_value(serve_args, "--state-file")
+        .or_else(|| std::env::var("KT_WITNESS_STATE_FILE").ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let mut pinned_logs: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    if let Some(logs_spec) = arg_value(serve_args, "--logs")
+        .or_else(|| std::env::var("KT_WITNESS_LOGS").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        match parse_pinned_logs_spec(&logs_spec) {
+            Ok(m) => pinned_logs.extend(m),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let (Some(origin), Some(pubkey)) = (
+        arg_value(serve_args, "--log-origin")
+            .or_else(|| std::env::var("KT_WITNESS_LOG_ORIGIN").ok())
+            .filter(|s| !s.trim().is_empty()),
+        arg_value(serve_args, "--log-pubkey")
+            .or_else(|| std::env::var("KT_WITNESS_LOG_PUBKEY").ok())
+            .filter(|s| !s.trim().is_empty()),
+    ) {
+        let pk_bytes = BASE64.decode(pubkey.trim().as_bytes()).unwrap_or_else(|_| {
+            eprintln!("error: invalid base64 --log-pubkey");
+            std::process::exit(1);
+        });
+        let arr: [u8; 32] = pk_bytes.try_into().unwrap_or_else(|_| {
+            eprintln!("error: --log-pubkey must be 32 bytes");
+            std::process::exit(1);
+        });
+        pinned_logs.insert(origin, arr);
+    }
+
+    if pinned_logs.is_empty() {
+        eprintln!(
+            "error: pin at least one KT log via --log-origin/--log-pubkey or KT_WITNESS_LOGS"
+        );
+        std::process::exit(1);
+    }
+
+    let rt = WitnessRuntime::new(WitnessConfig {
+        witness_name: witness_name.clone(),
+        signing_seed: *signing_seed,
+        pinned_logs,
+        state_file,
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+
+    eprintln!(
+        "kt-witness '{}' listening on {} (pubkey={}, verifier={})",
+        rt.witness_name,
+        listen_addr,
+        rt.public_key_b64(),
+        rt.c2sp_verifier_key()
+    );
+
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to bind {listen_addr}: {e}");
+            std::process::exit(1);
+        });
+
+    kt_witness::serve_with_limits(listener, rt, shutdown_signal())
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("error: server failed: {e}");
+            std::process::exit(1);
+        });
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
