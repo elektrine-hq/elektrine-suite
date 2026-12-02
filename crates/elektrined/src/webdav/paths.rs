@@ -245,15 +245,11 @@ pub(super) fn is_syncable_dav_item_path(path: &str) -> bool {
         return false;
     }
     let leaf = path.rsplit('/').next().unwrap_or("");
-    if leaf.is_empty()
+    !(leaf.is_empty()
         || leaf == ".DS_Store"
         || leaf.starts_with("._")
         || leaf.eq_ignore_ascii_case("desktop.ini")
-        || leaf.eq_ignore_ascii_case("thumbs.db")
-    {
-        return false;
-    }
-    true
+        || leaf.eq_ignore_ascii_case("thumbs.db"))
 }
 
 pub(super) fn strip_any_dav_capability_prefix(raw: &str) -> String {
