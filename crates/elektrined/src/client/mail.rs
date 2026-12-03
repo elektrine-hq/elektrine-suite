@@ -694,13 +694,26 @@ impl ElektrineApiClient {
                         })?
                     };
 
-                    verify_kt_proof_response(
+                    let verified_proof = verify_kt_proof_response(
                         &proof_val,
                         &norm_addr,
                         expected_kind,
                         &expected_fp_bytes,
                         tree_size,
                         &root_hash,
+                    )?;
+                    let cur_key_epoch = match &parsed_key {
+                        ParsedRecipientPubKey::HybridPq { epoch, .. } => Some(epoch.as_u8() as u64),
+                        ParsedRecipientPubKey::RsaSpki(_) => None,
+                    };
+                    self.check_and_record_kt_recipient_high_water(
+                        kt_pub_b64,
+                        tree_size,
+                        &root_hash,
+                        &norm_addr,
+                        &fp_string,
+                        verified_proof,
+                        cur_key_epoch,
                     )?;
                     verified_map.insert(norm_addr, canonical_recipient_key_json(&parsed_key));
                 }
@@ -726,6 +739,110 @@ impl ElektrineApiClient {
         }
 
         Ok(serde_json::json!({ "keys": verified_map }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_and_record_kt_recipient_high_water(
+        &self,
+        kt_pub_b64: &str,
+        tree_size: u64,
+        root_hash: &str,
+        norm_addr: &str,
+        fp_string: &str,
+        verified_proof: VerifiedKtProof,
+        cur_key_epoch: Option<u64>,
+    ) -> Result<(), String> {
+        let validate_transition =
+            |prev: &crate::keychain::PersistedKtRecipientEntry| -> Result<(), String> {
+                if verified_proof.position < prev.tree_position {
+                    return Err(format!(
+                        "kt_recipient_key_rollback_detected: proof position {} for {norm_addr} is older than previously observed position {}",
+                        verified_proof.position, prev.tree_position
+                    ));
+                }
+                if verified_proof.leaf_timestamp_ms < prev.leaf_timestamp_ms {
+                    return Err(format!(
+                        "kt_recipient_key_rollback_detected: leaf timestamp {} for {norm_addr} is older than previously observed timestamp {}",
+                        verified_proof.leaf_timestamp_ms, prev.leaf_timestamp_ms
+                    ));
+                }
+                if let Some(prev_ep) = prev.key_epoch {
+                    match cur_key_epoch {
+                        None => {
+                            return Err(format!(
+                                "kt_recipient_epoch_rollback_detected: refusing PQ-to-RSA downgrade for {norm_addr} (previous PQ epoch {prev_ep})"
+                            ));
+                        }
+                        Some(cur_ep) if cur_ep < prev_ep => {
+                            return Err(format!(
+                                "kt_recipient_epoch_rollback_detected: key epoch {cur_ep} for {norm_addr} rolled back from previously observed epoch {prev_ep}"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if verified_proof.position == prev.tree_position && fp_string != prev.fingerprint {
+                    return Err(format!(
+                        "kt_recipient_key_equivocation_detected: conflicting fingerprint at position {} for {norm_addr}",
+                        verified_proof.position
+                    ));
+                }
+                Ok(())
+            };
+
+        let next_entry = crate::keychain::PersistedKtRecipientEntry {
+            fingerprint: fp_string.to_string(),
+            tree_position: verified_proof.position,
+            leaf_timestamp_ms: verified_proof.leaf_timestamp_ms,
+            key_epoch: cur_key_epoch,
+        };
+
+        if let Some(ref dir) = self.trust_state_dir {
+            let trimmed_pub = kt_pub_b64.trim();
+            let key = format!("{}|{norm_addr}", self.trusted_kt_origin);
+            let mut state = match crate::keychain::load_daemon_kt_state(dir)
+                .map_err(|e| format!("kt_state_load_failed: {e}"))?
+            {
+                Some(existing)
+                    if existing.origin == self.trusted_kt_origin
+                        && existing.log_key_b64.trim() == trimmed_pub =>
+                {
+                    existing
+                }
+                _ => crate::keychain::PersistedKtState {
+                    origin: self.trusted_kt_origin.clone(),
+                    log_key_b64: trimmed_pub.to_string(),
+                    tree_size,
+                    root_hash: root_hash.to_string(),
+                    witness_quorum: self.kt_witness_quorum,
+                    witness_keys: self
+                        .kt_witnesses
+                        .iter()
+                        .map(|w| format!("{}:{}", w.name, BASE64_STANDARD.encode(w.public_key)))
+                        .collect(),
+                    recipients: HashMap::new(),
+                },
+            };
+            if let Some(prev) = state.recipients.get(&key) {
+                validate_transition(prev)?;
+            }
+            if state.recipients.get(&key) != Some(&next_entry) {
+                state.recipients.insert(key, next_entry);
+                crate::keychain::save_daemon_kt_state(dir, &state)
+                    .map_err(|e| format!("kt_state_persist_failed: {e}"))?;
+            }
+            return Ok(());
+        }
+
+        let mem_key = format!("{}|{}|{norm_addr}", self.base_url, self.trusted_kt_origin);
+        let mut guard = observed_kt_recipients()
+            .lock()
+            .map_err(|_| "kt_recipient_cache_lock_poisoned".to_string())?;
+        if let Some(prev) = guard.get(&mem_key) {
+            validate_transition(prev)?;
+        }
+        guard.insert(mem_key, next_entry);
+        Ok(())
     }
 
     pub async fn jmap_call(

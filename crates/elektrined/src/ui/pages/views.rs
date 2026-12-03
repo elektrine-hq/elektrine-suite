@@ -277,7 +277,7 @@ pub async fn render_dav_status_with_auth(
     } else {
         0
     };
-    let bridge_pw = v.bridge_password().to_string();
+    let bridge_pw = zeroize::Zeroizing::new(v.bridge_password().to_string());
     let cap_token = crate::http::derive_webdav_capability_token(&bridge_pw);
     let dav_port = c.webdav_bind.port();
     let email_addr = if reveal_secrets {

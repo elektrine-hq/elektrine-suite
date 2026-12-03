@@ -437,7 +437,7 @@ async fn fresh_uninitialized_vault_unlock_post_initializes_offline_passphrase() 
     let short_resp = send_http_request(
         addr,
         &format!(
-            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{short_body}",
+            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{short_body}",
             short_body.len()
         ),
     )
@@ -449,7 +449,7 @@ async fn fresh_uninitialized_vault_unlock_post_initializes_offline_passphrase() 
     let ok_resp = send_http_request(
         addr,
         &format!(
-            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_body}",
+            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_body}",
             valid_body.len()
         ),
     )
@@ -463,7 +463,7 @@ async fn fresh_uninitialized_vault_unlock_post_initializes_offline_passphrase() 
     let lock_resp = send_http_request(
         addr,
         &format!(
-            "POST /vault/lock HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /vault/lock HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -474,7 +474,7 @@ async fn fresh_uninitialized_vault_unlock_post_initializes_offline_passphrase() 
     let wrong_resp = send_http_request(
         addr,
         &format!(
-            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wrong_body}",
+            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wrong_body}",
             wrong_body.len()
         ),
     )
@@ -485,7 +485,7 @@ async fn fresh_uninitialized_vault_unlock_post_initializes_offline_passphrase() 
     let relock_ok = send_http_request(
         addr,
         &format!(
-            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_body}",
+            "POST /vault/unlock HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Basic {basic}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_body}",
             valid_body.len()
         ),
     )
@@ -595,7 +595,7 @@ async fn eld04_06_08_10_13_tor_copy_only_pairing_remember_default_kt_unconfigure
 
     let dash = send_http_request(
         ui_addr,
-        &format!("GET / HTTP/1.1\r\nHost: {ui_addr}\r\nConnection: close\r\n\r\n"),
+        &format!("GET / HTTP/1.1\r\nHost: {ui_addr}\r\nX-UI-Token: {ui_token}\r\nConnection: close\r\n\r\n"),
     )
     .await;
     assert!(dash.contains("Not configured (set --kt-public-key)"));

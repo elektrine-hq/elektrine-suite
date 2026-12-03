@@ -699,3 +699,236 @@ async fn r3_w3_08_kt_witness_quorum_fails_closed_without_trusted_kt_pubkey() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn high13_cross_context_aead_substitution_blocked_across_engram_soma_dav_mail() {
+    use crate::crypto::envelope::{EnvelopeV3, envelope_v3_encrypt};
+    use crate::sync::caldav::{decrypt_calendar_envelope, json_event_to_ical};
+    use crate::sync::carddav::decrypt_contact_envelope;
+    use crate::sync::engram::engram_seal_note_envelope_with_context;
+    use crate::sync::loop_sync::try_decrypt_remote_mail_envelope;
+    use crate::sync::outbound_mail::strip_bcc_headers_from_raw_rfc822;
+    use crate::sync::soma::{
+        decrypt_soma_meta_envelope, decrypt_soma_packed_bytes, seal_soma_meta_envelope,
+    };
+
+    let key = [0x5Au8; 32];
+
+    let sealed_title = engram_seal_note_envelope_with_context(
+        &key,
+        "Secret Title",
+        "",
+        &[],
+        Some(42),
+        Some("101"),
+        "title",
+    )
+    .unwrap();
+    assert!(
+        engram_open_note_envelope(&key, &sealed_title, Some(42), Some("101")).is_none(),
+        "Engram title ciphertext must not decrypt as content"
+    );
+    let sealed_content = engram_seal_note_envelope_with_context(
+        &key,
+        "Note",
+        "Body",
+        &[],
+        Some(42),
+        Some("101"),
+        "content",
+    )
+    .unwrap();
+    assert!(engram_open_note_envelope(&key, &sealed_content, Some(42), Some("101")).is_some());
+    assert!(
+        engram_open_note_envelope(&key, &sealed_content, Some(42), Some("102")).is_none(),
+        "Row-bound Engram note must not decrypt under a different source_id"
+    );
+
+    let folder_meta = seal_soma_meta_envelope(
+        &key,
+        &serde_json::json!({"filename": "PrivateFolder"}),
+        Some(42),
+        "folder",
+    )
+    .unwrap();
+    assert!(decrypt_soma_meta_envelope(&key, &folder_meta, Some(42), "folder").is_some());
+    assert!(
+        decrypt_soma_meta_envelope(&key, &folder_meta, Some(42), "file").is_none(),
+        "Soma folder metadata must never decrypt when file metadata is expected"
+    );
+
+    let file_meta = seal_soma_meta_envelope(
+        &key,
+        &serde_json::json!({"filename": "secret.pdf", "file_id": "fid-1"}),
+        Some(42),
+        "file",
+    )
+    .unwrap();
+    assert!(decrypt_soma_meta_envelope(&key, &file_meta, Some(42), "file").is_some());
+    assert!(
+        decrypt_soma_meta_envelope(&key, &file_meta, Some(42), "folder").is_none(),
+        "Soma file metadata must never decrypt when folder metadata is expected"
+    );
+
+    {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        let iv = [0x11u8; 12];
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let ct = cipher
+            .encrypt(
+                &Nonce::from(iv),
+                Payload {
+                    msg: b"unbound-file-payload",
+                    aad: b"{\"purpose\":\"elektrine-soma-file\"}",
+                },
+            )
+            .unwrap();
+        let mut packed = iv.to_vec();
+        packed.extend_from_slice(&ct);
+        assert!(
+            decrypt_soma_packed_bytes(&key, &packed, Some("fid-1")).is_none(),
+            "Unbound file ciphertext must not decrypt when file_id is known"
+        );
+    }
+
+    let unbound_cal_env = envelope_v3_encrypt(
+        &key,
+        b"BEGIN:VCALENDAR\r\nEND:VCALENDAR",
+        &serde_json::json!({"purpose": "calendar-event", "uid": 42, "v": 3}),
+        None,
+    )
+    .unwrap();
+    assert!(
+        decrypt_calendar_envelope(&key, &unbound_cal_env, 42, &["evt-1"]).is_none(),
+        "Rid-less calendar envelope must not decrypt for a specific rid"
+    );
+    let unbound_card_env = envelope_v3_encrypt(
+        &key,
+        b"BEGIN:VCARD\r\nEND:VCARD",
+        &serde_json::json!({"purpose": "contacts", "uid": 42, "v": 3}),
+        None,
+    )
+    .unwrap();
+    assert!(
+        decrypt_contact_envelope(&key, &unbound_card_env, 42, &["cnt-1"]).is_none(),
+        "Rid-less contact envelope must not decrypt for a specific rid"
+    );
+
+    let mut store = VaultStore::new_locked();
+    store
+        .unlock_with_mdk(
+            [0x77u8; 32],
+            crate::vault::CustodyMode::SovereignZeroKnowledge,
+        )
+        .unwrap();
+    let subkeys = store.subkeys().unwrap().clone();
+    let vault = Arc::new(RwLock::new(store));
+    let mail_env: EnvelopeV3 = envelope_v3_encrypt(
+        &subkeys.email_key,
+        br#"{"subject":"Hi"}"#,
+        &serde_json::json!({"purpose": "email-headers", "rid": "msg-1", "uid": 42, "v": 3}),
+        None,
+    )
+    .unwrap();
+    let mail_env_val = serde_json::to_value(&mail_env).unwrap();
+    assert!(
+        try_decrypt_remote_mail_envelope(
+            &vault,
+            Some(&subkeys),
+            Some(42),
+            "msg-1",
+            &mail_env_val,
+            "message"
+        )
+        .await
+        .is_some()
+    );
+    assert!(
+        try_decrypt_remote_mail_envelope(
+            &vault,
+            Some(&subkeys),
+            None,
+            "msg-1",
+            &mail_env_val,
+            "message"
+        )
+        .await
+        .is_none(),
+        "Missing user_id must not default to uid=1"
+    );
+    assert!(
+        try_decrypt_remote_mail_envelope(
+            &vault,
+            Some(&subkeys),
+            Some(42),
+            "msg-1",
+            &mail_env_val,
+            "attachment"
+        )
+        .await
+        .is_none(),
+        "email-headers ciphertext must not decrypt as attachment"
+    );
+    assert!(
+        try_decrypt_remote_mail_envelope(
+            &vault,
+            Some(&subkeys),
+            Some(42),
+            "msg-1",
+            &mail_env_val,
+            "preview"
+        )
+        .await
+        .is_none(),
+        "email-headers ciphertext must not decrypt as preview"
+    );
+
+    let raw_with_bcc = concat!(
+        "From: alice@elektrine.com\r\n",
+        "To: external@example.net\r\n",
+        "Bcc: secret1@example.net,\r\n",
+        " secret2@example.net\r\n",
+        "Subject: Hello\r\n",
+        "\r\n",
+        "Body mentions Bcc: should remain intact.\r\n"
+    );
+    let scrubbed =
+        String::from_utf8(strip_bcc_headers_from_raw_rfc822(raw_with_bcc.as_bytes())).unwrap();
+    assert!(!scrubbed.contains("secret1@example.net"));
+    assert!(!scrubbed.contains("secret2@example.net"));
+    assert!(scrubbed.contains("From: alice@elektrine.com\r\n"));
+    assert!(scrubbed.contains("Body mentions Bcc: should remain intact."));
+
+    let evil_ical = json_event_to_ical(
+        &serde_json::json!({
+            "uid": "evt-99",
+            "summary": "Standup",
+            "attendees": [{
+                "email": "bob@example.com",
+                "partstat": "ACCEPTED\r\nSUMMARY:INJECTED",
+                "role": "CHAIR;X-EVIL=1\r\nLOCATION:HACKED"
+            }]
+        }),
+        "evt-99",
+    );
+    assert!(!evil_ical.contains("INJECTED"));
+    assert!(!evil_ical.contains("HACKED"));
+    assert!(!evil_ical.contains("X-EVIL"));
+    assert!(evil_ical.contains("PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT"));
+}
+
+#[test]
+fn med22_soma_chunked_download_clamps_huge_total_size_without_oom() {
+    use crate::sync::soma::decrypt_soma_chunked_bytes;
+
+    let key = [0x22u8; 32];
+    let tiny_packed = [0u8; 64];
+    assert!(
+        decrypt_soma_chunked_bytes(&key, &tiny_packed, "fid-oom", 1, Some(usize::MAX / 2))
+            .is_none()
+    );
+    assert!(
+        decrypt_soma_chunked_bytes(&key, &tiny_packed, "fid-chunks", 1_000_000, Some(64)).is_none()
+    );
+}

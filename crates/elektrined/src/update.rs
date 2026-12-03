@@ -192,19 +192,62 @@ pub fn compare_release(
     }
 }
 
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn powershell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub fn format_install_command_for_os(
+    server_url: &str,
+    tor_enabled: bool,
+    tor_proxy: SocketAddr,
+    windows: bool,
+) -> Result<String, String> {
+    let allow_privacy = tor_enabled || crate::config::url_uses_privacy_host(server_url);
+    let validated = crate::client::validate_server_url(server_url, allow_privacy)?;
+    let base = validated.as_str().trim_end_matches('/');
+    let require_tor = tor_enabled || crate::config::url_uses_privacy_host(base);
+    if require_tor {
+        if windows {
+            return Err(format!(
+                "Automatic PowerShell `irm | iex` cannot safely route through Tor SOCKS5h ({tor_proxy}); download the update manually via Tor Browser or `curl.exe --socks5-hostname {tor_proxy}`."
+            ));
+        }
+        let script_url = format!("{base}/elektrined/install.sh");
+        let quoted_proxy = posix_single_quote(&tor_proxy.to_string());
+        Ok(format!(
+            "curl --socks5-hostname {quoted_proxy} -fsSL {} | ELEKTRINE_TOR_PROXY={quoted_proxy} sh",
+            posix_single_quote(&script_url)
+        ))
+    } else if windows {
+        let script_url = format!("{base}/elektrined/install.ps1");
+        Ok(format!(
+            "irm {} | iex",
+            powershell_single_quote(&script_url)
+        ))
+    } else {
+        let script_url = format!("{base}/elektrined/install.sh");
+        Ok(format!(
+            "curl -fsSL {} | sh",
+            posix_single_quote(&script_url)
+        ))
+    }
+}
+
 pub fn format_install_command(
     server_url: &str,
     tor_enabled: bool,
     tor_proxy: SocketAddr,
-) -> String {
-    let base = server_url.trim_end_matches('/');
-    if cfg!(target_os = "windows") {
-        format!("irm {base}/elektrined/install.ps1 | iex")
-    } else if tor_enabled {
-        format!("curl --socks5-hostname {tor_proxy} -fsSL {base}/elektrined/install.sh | sh")
-    } else {
-        format!("curl -fsSL {base}/elektrined/install.sh | sh")
-    }
+) -> Result<String, String> {
+    format_install_command_for_os(
+        server_url,
+        tor_enabled,
+        tor_proxy,
+        cfg!(target_os = "windows"),
+    )
 }
 
 pub async fn check_for_updates(
@@ -347,5 +390,77 @@ mod tests {
             "now".to_string(),
         );
         assert!(matches!(status, UpdateStatus::UpToDate { .. }));
+    }
+
+    #[test]
+    fn high11_format_install_command_rejects_injection_and_quotes_valid_urls() {
+        let proxy: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+        for evil in [
+            "https://elektrine.com; id",
+            "https://elektrine.com$(whoami)",
+            "https://elektrine.com`id`",
+            "https://elektrine.com' | sh #",
+            "https://elektrine.com\" | sh",
+            "https://elektrine.com\nid",
+            "https://elektrine.com/foo?x=1",
+            "http://attacker.example.com",
+            "javascript:alert(1)",
+            "https://user:pass@elektrine.com",
+        ] {
+            assert!(
+                format_install_command_for_os(evil, false, proxy, false).is_err(),
+                "expected malicious server_url '{evil}' to be rejected"
+            );
+            assert!(
+                format_install_command_for_os(evil, false, proxy, true).is_err(),
+                "expected malicious server_url '{evil}' to be rejected on Windows"
+            );
+        }
+
+        let posix = format_install_command_for_os("https://elektrine.com/", false, proxy, false)
+            .expect("valid https url");
+        assert_eq!(
+            posix,
+            "curl -fsSL 'https://elektrine.com/elektrined/install.sh' | sh"
+        );
+
+        let posix_tor = format_install_command_for_os("https://elektrine.com", true, proxy, false)
+            .expect("valid tor url");
+        assert_eq!(
+            posix_tor,
+            "curl --socks5-hostname '127.0.0.1:9050' -fsSL 'https://elektrine.com/elektrined/install.sh' | ELEKTRINE_TOR_PROXY='127.0.0.1:9050' sh"
+        );
+
+        let win = format_install_command_for_os("https://elektrine.com", false, proxy, true)
+            .expect("valid windows url");
+        assert_eq!(
+            win,
+            "irm 'https://elektrine.com/elektrined/install.ps1' | iex"
+        );
+    }
+
+    #[test]
+    fn tor_update_install_command_never_bypasses_tor_on_windows_or_privacy_hosts() {
+        let proxy: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+        let v6_proxy: SocketAddr = "[::1]:9150".parse().unwrap();
+        let onion = "http://example56charv3onionaddressxxxxxxxxxxxxxxxxxxxxxxxxxx.onion";
+
+        let win_tor_err = format_install_command_for_os("https://elektrine.com", true, proxy, true)
+            .expect_err("Windows with tor_enabled must fail closed instead of emitting irm | iex");
+        assert!(win_tor_err.contains("SOCKS5h"));
+        assert!(win_tor_err.contains("Tor Browser") || win_tor_err.contains("curl.exe"));
+
+        let win_onion_err = format_install_command_for_os(onion, false, proxy, true)
+            .expect_err("Windows with .onion URL must fail closed even when tor_enabled=false");
+        assert!(win_onion_err.contains("SOCKS5h"));
+
+        let posix_onion = format_install_command_for_os(onion, false, v6_proxy, false)
+            .expect("POSIX with .onion URL must route through Tor proxy");
+        assert_eq!(
+            posix_onion,
+            format!(
+                "curl --socks5-hostname '[::1]:9150' -fsSL '{onion}/elektrined/install.sh' | ELEKTRINE_TOR_PROXY='[::1]:9150' sh"
+            )
+        );
     }
 }

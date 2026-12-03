@@ -384,7 +384,11 @@ pub async fn render_dashboard_with_auth(
         String::new()
     };
 
-    let svc = service_status();
+    let svc = if reveal_secrets {
+        service_status()
+    } else {
+        String::new()
+    };
     let displayed_bridge_pw = if reveal_secrets {
         c.bridge_password.as_str()
     } else {
@@ -408,23 +412,49 @@ pub async fn render_dashboard_with_auth(
                 .as_deref()
                 .map(|b| format!(" ({})", crate::update::short_build_id(b)))
                 .unwrap_or_default();
-            let install_cmd =
-                crate::update::format_install_command(&c.server_url, c.tor_enabled, c.tor_proxy);
-            let copy_html = render_copy_input("update-install-cmd", &html_escape(&install_cmd));
-            let dl_url = format!("{}/elektrined", c.server_url.trim_end_matches('/'));
+            let (copy_html, dl_link_html) = match crate::update::format_install_command(
+                &c.server_url,
+                c.tor_enabled,
+                c.tor_proxy,
+            ) {
+                Ok(install_cmd) => {
+                    let allow_privacy =
+                        c.tor_enabled || crate::config::url_uses_privacy_host(&c.server_url);
+                    let dl_html = crate::client::validate_server_url(&c.server_url, allow_privacy)
+                        .ok()
+                        .map(|u| {
+                            let dl_url = format!("{}/elektrined", u.as_str().trim_end_matches('/'));
+                            format!(
+                                " <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Download page</a>",
+                                html_escape(&dl_url)
+                            )
+                        })
+                        .unwrap_or_default();
+                    (
+                        render_copy_input("update-install-cmd", &html_escape(&install_cmd)),
+                        dl_html,
+                    )
+                }
+                Err(err) => (
+                    format!(
+                        "<p class=\"muted mt-sm\">Update command unavailable: {}</p>",
+                        html_escape(&err)
+                    ),
+                    String::new(),
+                ),
+            };
             format!(
                 "<div id=\"update-banner\" class=\"section section-warn\">\n\
                    <div class=\"row\">\n\
                      <div>\n\
                        <strong class=\"section-warn-title\">Update available: elektrined v{}{}</strong>\n\
-                       <p class=\"muted mt-sm\">Re-run the installer to update manually (elektrined never auto-executes downloads). <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Download page</a></p>\n\
+                       <p class=\"muted mt-sm\">Re-run the installer to update manually (elektrined never auto-executes downloads).{dl_link_html}</p>\n\
                      </div>\n\
                    </div>\n\
                    {copy_html}\n\
                  </div>",
                 html_escape(remote_version),
                 html_escape(&build_label),
-                html_escape(&dl_url),
             )
         } else {
             String::new()
@@ -477,6 +507,52 @@ pub async fn render_dashboard_with_auth(
         )
     };
 
+    let system_details_html = if reveal_secrets {
+        format!(
+            "<details class=\"standalone\">\n\
+               <summary>System details</summary>\n\
+               <div class=\"details-body\">\n\
+                 <dl class=\"kv\">\n\
+                   <dt>Version</dt><dd>{update_detail_html}</dd>\n\
+                   <dt>Web UI</dt><dd><code>http://{}</code></dd>\n\
+                   <dt>IMAP</dt><dd><code>{}</code></dd>\n\
+                   <dt>SMTP</dt><dd><code>{}</code></dd>\n\
+                   <dt>DAV</dt><dd><code>http://{}</code></dd>\n\
+                   <dt>Status</dt><dd>{vault_badge} <span class=\"muted\">({})</span></dd>\n\
+                   <dt>Network</dt><dd>{tor_badge} &middot; <a href=\"/tor\">Tor</a></dd>\n\
+                   <dt>Key check</dt><dd><span id=\"kt-detail-text\">{}</span> &middot; <a href=\"/kt\">Key Transparency</a></dd>\n\
+                   <dt>Bridge password</dt><dd><code>{}</code></dd>\n\
+                   <dt>Data path</dt><dd><code>{}</code></dd>\n\
+                   <dt>Service</dt><dd>{}</dd>\n\
+                 </dl>\n\
+               </div>\n\
+             </details>",
+            c.ui_bind,
+            c.imap_bind,
+            c.smtp_bind,
+            c.webdav_bind,
+            html_escape(custody_str),
+            html_escape(&kt_str),
+            html_escape(displayed_bridge_pw),
+            html_escape(&displayed_vault_path),
+            html_escape(&svc),
+        )
+    } else {
+        format!(
+            "<details class=\"standalone\">\n\
+               <summary>System details</summary>\n\
+               <div class=\"details-body\">\n\
+                 <dl class=\"kv\">\n\
+                   <dt>Bridge password</dt><dd><code>{}</code></dd>\n\
+                   <dt>Data path</dt><dd><code>{}</code></dd>\n\
+                 </dl>\n\
+               </div>\n\
+             </details>",
+            html_escape(displayed_bridge_pw),
+            html_escape(&displayed_vault_path),
+        )
+    };
+
     let body = format!(
         "<div class=\"page-head\">\n\
            <h1>Status</h1>\n\
@@ -485,33 +561,7 @@ pub async fn render_dashboard_with_auth(
          {banner}\n\
          {update_banner}\n\
          {main_cards}\n\
-         <details class=\"standalone\">\n\
-           <summary>System details</summary>\n\
-           <div class=\"details-body\">\n\
-             <dl class=\"kv\">\n\
-               <dt>Version</dt><dd>{update_detail_html}</dd>\n\
-               <dt>Web UI</dt><dd><code>http://{}</code></dd>\n\
-               <dt>IMAP</dt><dd><code>{}</code></dd>\n\
-               <dt>SMTP</dt><dd><code>{}</code></dd>\n\
-               <dt>DAV</dt><dd><code>http://{}</code></dd>\n\
-               <dt>Status</dt><dd>{vault_badge} <span class=\"muted\">({})</span></dd>\n\
-               <dt>Network</dt><dd>{tor_badge} &middot; <a href=\"/tor\">Tor</a></dd>\n\
-               <dt>Key check</dt><dd><span id=\"kt-detail-text\">{}</span> &middot; <a href=\"/kt\">Key Transparency</a></dd>\n\
-               <dt>Bridge password</dt><dd><code>{}</code></dd>\n\
-               <dt>Data path</dt><dd><code>{}</code></dd>\n\
-               <dt>Service</dt><dd>{}</dd>\n\
-             </dl>\n\
-           </div>\n\
-         </details>",
-        c.ui_bind,
-        c.imap_bind,
-        c.smtp_bind,
-        c.webdav_bind,
-        html_escape(custody_str),
-        html_escape(&kt_str),
-        html_escape(displayed_bridge_pw),
-        html_escape(&displayed_vault_path),
-        html_escape(&svc),
+         {system_details_html}"
     );
 
     let monarch_meta = monarch_meta_head(

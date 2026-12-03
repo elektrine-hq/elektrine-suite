@@ -87,11 +87,6 @@ pub(super) async fn sync_inbound_contact_item_returning_path(
         .unwrap_or_default();
     let inline_env = raw_env_val.and_then(parse_envelope_v3_value);
 
-    let uid_num = ctx
-        .user_id
-        .or_else(|| item.get("user_id").and_then(|v| v.as_u64()))
-        .unwrap_or(1);
-
     let external_rids: Vec<&str> = [&uid_field, &bare_id, &raw_id, rid_stem]
         .into_iter()
         .map(|s| s.trim())
@@ -106,8 +101,10 @@ pub(super) async fn sync_inbound_contact_item_returning_path(
     };
 
     let resolved_vcard = if let (Some(env), Some(sk)) = (inline_env, ctx.subkeys) {
-        decrypt_contact_envelope(&sk.contacts_key, &env, uid_num, &candidate_rids)
-            .map(|plain| ensure_vcard_payload(&plain, rid_stem))
+        ctx.user_id.and_then(|uid_num| {
+            decrypt_contact_envelope(&sk.contacts_key, &env, uid_num, &candidate_rids)
+                .map(|plain| ensure_vcard_payload(&plain, rid_stem))
+        })
     } else if ctx.subkeys.is_some() {
         None
     } else if let Some(vc) = inline_vcard {
@@ -764,16 +761,9 @@ pub(super) fn decrypt_contact_envelope(
             "v": 3
         }));
     }
-    aads.push(serde_json::json!({
-        "purpose": "contact",
-        "uid": uid_num,
-        "v": 3
-    }));
-    aads.push(serde_json::json!({
-        "purpose": "contacts",
-        "uid": uid_num,
-        "v": 3
-    }));
+    if aads.is_empty() {
+        return None;
+    }
 
     for aad in &aads {
         if let Ok(bytes) = envelope_v3_decrypt(contacts_key, env, aad)

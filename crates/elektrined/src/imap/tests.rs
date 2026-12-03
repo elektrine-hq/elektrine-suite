@@ -66,7 +66,8 @@ async fn login_locked_with_valid_bridge_password_resets_failure_counters() {
     }
     {
         let guard = imap_auth_failure_tracker().lock().unwrap();
-        assert_eq!(guard.0, MAX_IMAP_AUTH_FAILURES - 1);
+        let entry = guard.get("127.0.0.1").copied().unwrap_or((0, None));
+        assert_eq!(entry.0, MAX_IMAP_AUTH_FAILURES - 1);
     }
 
     write_half
@@ -82,11 +83,10 @@ async fn login_locked_with_valid_bridge_password_resets_failure_counters() {
     );
     {
         let guard = imap_auth_failure_tracker().lock().unwrap();
-        assert_eq!(
-            guard.0, 0,
-            "valid bridge password while [LOCKED] must reset global failure counter"
+        assert!(
+            !guard.contains_key("127.0.0.1"),
+            "valid bridge password while [LOCKED] must reset client failure counter"
         );
-        assert!(guard.1.is_none());
     }
 
     write_half
@@ -257,4 +257,61 @@ fn p11_metadata_fetch_skips_unseal_while_full_rfc822_builds_once() {
     assert!(content_resp.contains(&format!("BODY[TEXT] {{{}}}", expected_body.len())));
     assert!(content_resp.contains("secret_decrypted_body"));
     assert!(!content_resp.contains("stale_placeholder"));
+}
+
+#[tokio::test]
+async fn imap_auth_lockout_cannot_be_bypassed_by_rotating_usernames() {
+    let _test_guard = imap_test_mutex().lock().await;
+    reset_imap_auth_failures();
+
+    let mut store = VaultStore::new_locked();
+    store
+        .initialize_with_passphrase("ImapRotateLockoutPass2026!")
+        .unwrap();
+    let bridge_pw = store.bridge_password().to_string();
+    let vault = Arc::new(RwLock::new(store));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let v_clone = vault.clone();
+    tokio::spawn(async move {
+        let _ = run_imap_server(listener, v_clone).await;
+    });
+
+    let threshold = MAX_IMAP_AUTH_FAILURES.saturating_mul(2);
+    for idx in 0..threshold {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut greeting = String::new();
+        reader.read_line(&mut greeting).await.unwrap();
+        write_half
+            .write_all(format!("a{idx} LOGIN rotated_user_{idx} wrong-pw\r\n").as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert!(resp.contains("NO [AUTHENTICATIONFAILED]"));
+    }
+
+    // Even with a brand-new username AND the correct password, the IP must now be locked out.
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut greeting = String::new();
+    reader.read_line(&mut greeting).await.unwrap();
+    write_half
+        .write_all(format!("z1 LOGIN brand_new_user {bridge_pw}\r\n").as_bytes())
+        .await
+        .unwrap();
+    write_half.flush().await.unwrap();
+    let mut locked_resp = String::new();
+    reader.read_line(&mut locked_resp).await.unwrap();
+    assert!(
+        locked_resp.contains("Too many failed authentication attempts"),
+        "expected IP-scoped lockout after rotating usernames, got: {locked_resp:?}"
+    );
+
+    reset_imap_auth_failures();
 }

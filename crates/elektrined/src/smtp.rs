@@ -31,38 +31,56 @@ async fn write_smtp_bytes<W: AsyncWriteExt + Unpin>(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "smtp write timed out"))?
 }
 
-fn smtp_auth_failure_tracker() -> &'static std::sync::Mutex<(u32, Option<std::time::Instant>)> {
-    static TRACKER: std::sync::OnceLock<std::sync::Mutex<(u32, Option<std::time::Instant>)>> =
-        std::sync::OnceLock::new();
-    TRACKER.get_or_init(|| std::sync::Mutex::new((0, None)))
+const MAX_SMTP_AUTH_BUCKETS: usize = 256;
+
+type SmtpAuthTracker =
+    std::sync::Mutex<std::collections::HashMap<String, (u32, Option<std::time::Instant>)>>;
+
+fn smtp_auth_failure_tracker() -> &'static SmtpAuthTracker {
+    static TRACKER: std::sync::OnceLock<SmtpAuthTracker> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn smtp_auth_lockout_active() -> bool {
-    if let Ok(mut guard) = smtp_auth_failure_tracker().lock()
-        && let Some(until) = guard.1
+fn smtp_auth_bucket_key(peer_ip: std::net::IpAddr) -> String {
+    peer_ip.to_string()
+}
+
+fn smtp_auth_lockout_active_for(bucket: &str) -> bool {
+    if let Ok(mut map) = smtp_auth_failure_tracker().lock()
+        && let Some(entry) = map.get_mut(bucket)
+        && let Some(until) = entry.1
     {
         if std::time::Instant::now() < until {
             return true;
         }
-        guard.0 = 0;
-        guard.1 = None;
+        entry.0 = 0;
+        entry.1 = None;
     }
     false
 }
 
-fn record_smtp_auth_failure() {
-    if let Ok(mut guard) = smtp_auth_failure_tracker().lock() {
-        guard.0 = guard.0.saturating_add(1);
-        if guard.0 >= MAX_SMTP_AUTH_FAILURES.saturating_mul(2) {
-            guard.1 = Some(std::time::Instant::now() + Duration::from_secs(60));
+fn record_smtp_auth_failure_for(bucket: &str) {
+    if let Ok(mut map) = smtp_auth_failure_tracker().lock() {
+        let now = std::time::Instant::now();
+        if map.len() >= MAX_SMTP_AUTH_BUCKETS && !map.contains_key(bucket) {
+            map.retain(|_, (_, until)| until.is_some_and(|u| u > now));
+            if map.len() >= MAX_SMTP_AUTH_BUCKETS
+                && let Some(k) = map.keys().next().cloned()
+            {
+                map.remove(&k);
+            }
+        }
+        let entry = map.entry(bucket.to_string()).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_SMTP_AUTH_FAILURES.saturating_mul(2) {
+            entry.1 = Some(now + Duration::from_secs(60));
         }
     }
 }
 
-fn reset_smtp_auth_failures() {
-    if let Ok(mut guard) = smtp_auth_failure_tracker().lock() {
-        guard.0 = 0;
-        guard.1 = None;
+fn reset_smtp_auth_failures_for(bucket: &str) {
+    if let Ok(mut map) = smtp_auth_failure_tracker().lock() {
+        map.remove(bucket);
     }
 }
 
@@ -170,9 +188,13 @@ async fn handle_smtp_session(
     socket: TcpStream,
     vault: SharedVault,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let peer_ip = socket
+        .peer_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let (read_half, write_half) = socket.into_split();
     let reader = BufReader::new(read_half);
-    handle_smtp_io(reader, write_half, vault, SMTP_WRITE_TIMEOUT).await
+    handle_smtp_io(reader, write_half, vault, SMTP_WRITE_TIMEOUT, peer_ip).await
 }
 
 async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
@@ -180,6 +202,7 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     mut write_half: W,
     vault: SharedVault,
     write_timeout: Duration,
+    peer_ip: std::net::IpAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     write_smtp_bytes(
         &mut write_half,
@@ -491,24 +514,43 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                 };
 
                 let mut token_clean = token_b64;
-                let mut pw_opt =
-                    BASE64_STANDARD
-                        .decode(token_clean.trim())
-                        .ok()
-                        .and_then(|mut bytes| {
-                            let fields: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
-                            let res = if fields.len() >= 3 {
-                                String::from_utf8(fields[2].to_vec()).ok()
-                            } else if fields.len() == 2 {
-                                String::from_utf8(fields[1].to_vec()).ok()
-                            } else {
-                                None
-                            };
-                            bytes.zeroize();
-                            res
-                        });
+                let (_sasl_user, mut pw_opt) = BASE64_STANDARD
+                    .decode(token_clean.trim())
+                    .ok()
+                    .map(|mut bytes| {
+                        let fields: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+                        let res = if fields.len() >= 3 {
+                            (
+                                String::from_utf8(fields[1].to_vec()).ok(),
+                                String::from_utf8(fields[2].to_vec()).ok(),
+                            )
+                        } else if fields.len() == 2 {
+                            (
+                                String::from_utf8(fields[0].to_vec()).ok(),
+                                String::from_utf8(fields[1].to_vec()).ok(),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        bytes.zeroize();
+                        res
+                    })
+                    .unwrap_or((None, None));
                 token_clean.zeroize();
+                let auth_bucket = smtp_auth_bucket_key(peer_ip);
 
+                if smtp_auth_lockout_active_for(&auth_bucket) {
+                    if let Some(ref mut pw) = pw_opt {
+                        pw.zeroize();
+                    }
+                    write_smtp_bytes(
+                        &mut write_half,
+                        b"421 4.7.0 Too many failed authentication attempts; try again shortly\r\n",
+                        write_timeout,
+                    )
+                    .await?;
+                    break;
+                }
                 let auth_ok = {
                     let v = vault.read().await;
                     pw_opt
@@ -518,18 +560,9 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                 if let Some(ref mut pw) = pw_opt {
                     pw.zeroize();
                 }
-                if smtp_auth_lockout_active() {
-                    write_smtp_bytes(
-                        &mut write_half,
-                        b"421 4.7.0 Too many failed authentication attempts; try again shortly\r\n",
-                        write_timeout,
-                    )
-                    .await?;
-                    break;
-                }
                 if auth_ok {
                     failed_auth_attempts = 0;
-                    reset_smtp_auth_failures();
+                    reset_smtp_auth_failures_for(&auth_bucket);
                     authenticated = true;
                     write_smtp_bytes(
                         &mut write_half,
@@ -539,7 +572,7 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                     .await?;
                 } else {
                     failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                    record_smtp_auth_failure();
+                    record_smtp_auth_failure_for(&auth_bucket);
                     let backoff_ms =
                         (50u64 << failed_auth_attempts.min(4).saturating_sub(1)).min(800);
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -593,6 +626,7 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                     SmtpLineOutcome::Line(_) => {}
                 }
                 user_line.zeroize();
+                let auth_bucket = smtp_auth_bucket_key(peer_ip);
 
                 write_smtp_bytes(&mut write_half, b"334 UGFzc3dvcmQ6\r\n", write_timeout).await?;
                 let mut pass_line = String::new();
@@ -637,6 +671,18 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                     });
                 pass_line.zeroize();
 
+                if smtp_auth_lockout_active_for(&auth_bucket) {
+                    if let Some(ref mut pw) = pw_opt {
+                        pw.zeroize();
+                    }
+                    write_smtp_bytes(
+                        &mut write_half,
+                        b"421 4.7.0 Too many failed authentication attempts; try again shortly\r\n",
+                        write_timeout,
+                    )
+                    .await?;
+                    break;
+                }
                 let auth_ok = {
                     let v = vault.read().await;
                     pw_opt
@@ -646,18 +692,9 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                 if let Some(ref mut pw) = pw_opt {
                     pw.zeroize();
                 }
-                if smtp_auth_lockout_active() {
-                    write_smtp_bytes(
-                        &mut write_half,
-                        b"421 4.7.0 Too many failed authentication attempts; try again shortly\r\n",
-                        write_timeout,
-                    )
-                    .await?;
-                    break;
-                }
                 if auth_ok {
                     failed_auth_attempts = 0;
-                    reset_smtp_auth_failures();
+                    reset_smtp_auth_failures_for(&auth_bucket);
                     authenticated = true;
                     write_smtp_bytes(
                         &mut write_half,
@@ -667,7 +704,7 @@ async fn handle_smtp_io<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                     .await?;
                 } else {
                     failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                    record_smtp_auth_failure();
+                    record_smtp_auth_failure_for(&auth_bucket);
                     let backoff_ms =
                         (50u64 << failed_auth_attempts.min(4).saturating_sub(1)).min(800);
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -1112,6 +1149,7 @@ mod tests {
                 StalledWriter,
                 vault,
                 Duration::from_millis(50),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             )
             .await
         });
@@ -1125,5 +1163,60 @@ mod tests {
             sem.try_acquire_owned().is_ok(),
             "connection semaphore permit must be released after write timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn smtp_auth_lockout_cannot_be_bypassed_by_rotating_usernames() {
+        let mut store = VaultStore::new_locked();
+        store
+            .initialize_with_passphrase("SmtpRotateLockoutPass2026!")
+            .unwrap();
+        let bridge_pw = store.bridge_password().to_string();
+        let vault = Arc::new(RwLock::new(store));
+
+        // Use a dedicated loopback IP so this test never interferes with parallel 127.0.0.1 tests.
+        let test_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 42));
+        let bucket = smtp_auth_bucket_key(test_ip);
+        reset_smtp_auth_failures_for(&bucket);
+
+        let threshold = MAX_SMTP_AUTH_FAILURES.saturating_mul(2);
+        for idx in 0..threshold {
+            let b64 = BASE64_STANDARD.encode(format!("\0rotated_user_{idx}\0wrong-pw"));
+            let input = format!("EHLO localhost\r\nAUTH PLAIN {b64}\r\nQUIT\r\n");
+            let mut out = Vec::new();
+            let _ = handle_smtp_io(
+                BufReader::new(input.as_bytes()),
+                &mut out,
+                vault.clone(),
+                Duration::from_secs(2),
+                test_ip,
+            )
+            .await;
+            let resp = String::from_utf8_lossy(&out);
+            assert!(
+                resp.contains("535 5.7.8"),
+                "expected 535 on attempt {idx}, got: {resp:?}"
+            );
+        }
+
+        // Next attempt with a brand-new username and the valid password must still be locked out.
+        let b64_valid = BASE64_STANDARD.encode(format!("\0brand_new_user\0{bridge_pw}"));
+        let input = format!("EHLO localhost\r\nAUTH PLAIN {b64_valid}\r\nQUIT\r\n");
+        let mut out = Vec::new();
+        let _ = handle_smtp_io(
+            BufReader::new(input.as_bytes()),
+            &mut out,
+            vault.clone(),
+            Duration::from_secs(2),
+            test_ip,
+        )
+        .await;
+        let resp = String::from_utf8_lossy(&out);
+        assert!(
+            resp.contains("421 4.7.0 Too many failed authentication attempts"),
+            "expected IP-scoped lockout after rotating usernames, got: {resp:?}"
+        );
+
+        reset_smtp_auth_failures_for(&bucket);
     }
 }

@@ -5,8 +5,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 
+fn webdav_test_mutex() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test]
 async fn w4_18_webdav_unauthenticated_large_put_rejects_401_before_body_read() {
+    let _guard = webdav_test_mutex().lock().await;
     reset_webdav_auth_failures();
     let mut store = VaultStore::new_locked();
     store
@@ -50,6 +56,7 @@ async fn w4_18_webdav_unauthenticated_large_put_rejects_401_before_body_read() {
 
 #[tokio::test]
 async fn r3_w2_02_caldav_collection_delete_returns_405_and_preserves_events() {
+    let _guard = webdav_test_mutex().lock().await;
     reset_webdav_auth_failures();
     let mut store = VaultStore::new_locked();
     store
@@ -133,6 +140,7 @@ async fn r3_w2_02_caldav_collection_delete_returns_405_and_preserves_events() {
 
 #[tokio::test]
 async fn p11_webdav_head_returns_content_length_without_decrypting() {
+    let _guard = webdav_test_mutex().lock().await;
     reset_webdav_auth_failures();
     let mut store = VaultStore::new_locked();
     store
@@ -202,5 +210,71 @@ async fn p11_webdav_head_returns_content_length_without_decrypting() {
             .contains("content-length: 4096")
     );
     assert!(body_block.is_empty());
+    reset_webdav_auth_failures();
+}
+
+#[tokio::test]
+async fn webdav_auth_lockout_cannot_be_bypassed_by_rotating_usernames() {
+    let _guard = webdav_test_mutex().lock().await;
+    reset_webdav_auth_failures();
+
+    let mut store = VaultStore::new_locked();
+    store
+        .initialize_with_passphrase("WebdavRotateLockoutPass2026!")
+        .unwrap();
+    let bridge_pw = store.bridge_password().to_string();
+    let vault = Arc::new(RwLock::new(store));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let v_clone = vault.clone();
+    tokio::spawn(async move {
+        let _ = run_webdav_server(listener, v_clone).await;
+    });
+
+    let threshold = MAX_WEBDAV_AUTH_FAILURES.saturating_mul(2);
+    for idx in 0..threshold {
+        let creds = crate::crypto::b64::BASE64_STANDARD.encode(format!("rot_user_{idx}:wrong-pw"));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "PROPFIND /files/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic {creds}\r\nDepth: 1\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 401 "),
+            "expected 401 on attempt {idx}, got: {resp:?}"
+        );
+    }
+
+    // Even with a brand-new username and the valid password, the IP must now get 429 lockout.
+    let valid_creds =
+        crate::crypto::b64::BASE64_STANDARD.encode(format!("brand_new_user:{bridge_pw}"));
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "PROPFIND /files/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic {valid_creds}\r\nDepth: 1\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    let mut locked_resp = String::new();
+    client.read_to_string(&mut locked_resp).await.unwrap();
+    assert!(
+        locked_resp.starts_with("HTTP/1.1 429 "),
+        "expected 429 Too Many Requests after rotating usernames, got: {locked_resp:?}"
+    );
+
     reset_webdav_auth_failures();
 }

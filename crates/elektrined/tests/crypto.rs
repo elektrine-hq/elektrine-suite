@@ -473,15 +473,38 @@ fn offline_release_verify_and_shell_scripts_roundtrip() {
         .to_string();
     assert_eq!(BASE64_STANDARD.decode(&pub_b64).unwrap().len(), 32);
 
-    let verified =
-        verify_release_files(&sums_path, &sig_path, Some(&bin_path), Some(&pub_b64)).unwrap();
+    // HIGH-12: omitting SHA256SUMS.mldsa65.sig must fail closed by default!
+    let missing_pq_err =
+        verify_release_files(&sums_path, &sig_path, Some(&bin_path), Some(&pub_b64)).unwrap_err();
+    assert!(
+        matches!(
+            missing_pq_err,
+            ReleaseVerifyError::MissingPqSignature { .. }
+        ),
+        "expected MissingPqSignature when .mldsa65.sig is absent, got: {missing_pq_err:?}"
+    );
+
+    let verified = elektrined::crypto::release_verify::verify_release_files_with_policy(
+        &sums_path,
+        &sig_path,
+        Some(&bin_path),
+        Some(&pub_b64),
+        None,
+        None,
+        true,
+    )
+    .unwrap();
     assert_eq!(verified.entries.len(), 2);
     assert!(verified.verified_artifact_sha256.is_some());
-    verify_release_files(
+    assert!(!verified.pq_verified);
+    elektrined::crypto::release_verify::verify_release_files_with_policy(
         &sums_path,
         &sig_path,
         Some(&src_path),
         Some(pub_path.to_str().unwrap()),
+        None,
+        None,
+        true,
     )
     .unwrap();
 
@@ -508,8 +531,24 @@ fn offline_release_verify_and_shell_scripts_roundtrip() {
     assert!(sh_ok_file_key.status.success());
 
     let bin_exe = env!("CARGO_BIN_EXE_elektrined");
-    let cli_ok = Command::new(bin_exe)
+    let cli_missing_pq = Command::new(bin_exe)
         .args(["verify-release", "--sums"])
+        .arg(&sums_path)
+        .arg("--sig")
+        .arg(&sig_path)
+        .arg("--file")
+        .arg(&bin_path)
+        .arg("--pubkey")
+        .arg(&pub_b64)
+        .output()
+        .expect("run elektrined verify-release without PQ sig");
+    assert!(
+        !cli_missing_pq.status.success(),
+        "CLI verify-release must fail closed without ML-DSA-65 signature unless --allow-classical-only is passed"
+    );
+
+    let cli_ok = Command::new(bin_exe)
+        .args(["verify-release", "--allow-classical-only", "--sums"])
         .arg(&sums_path)
         .arg("--sig")
         .arg(&sig_path)
@@ -527,7 +566,7 @@ fn offline_release_verify_and_shell_scripts_roundtrip() {
 
     std::fs::write(&bin_path, b"corrupted-binary-payload").unwrap();
     let cli_tampered = Command::new(bin_exe)
-        .args(["verify-release", "--sums"])
+        .args(["verify-release", "--allow-classical-only", "--sums"])
         .arg(&sums_path)
         .arg("--sig")
         .arg(&sig_path)

@@ -2,7 +2,7 @@ use data_encoding::BASE64;
 use ed25519_dalek::SigningKey;
 use kt_witness::{
     WitnessConfig, WitnessRuntime, c2sp_key_id, load_or_generate_key_file, parse_ed25519_seed_b64,
-    parse_pinned_logs_spec,
+    parse_pinned_logs_spec, validate_c2sp_name,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -15,10 +15,10 @@ fn usage() -> ! {
          Usage:\n  \
            kt-witness keygen --name <witness.example.com> [--key-file <path>]\n  \
            kt-witness serve [--listen 0.0.0.0:8090] [--name <witness.example.com>]\n                   \
-                            [--key-file <path>] [--state-file <path>]\n                   \
+                            [--key-file <path>] [--state-file <path> | --ephemeral-state]\n                   \
                             [--log-origin <origin> --log-pubkey <b64> | --logs <origin|b64;...>]\n\n\
          Env vars: KT_WITNESS_NAME, KT_WITNESS_LISTEN, KT_WITNESS_KEY_FILE,\n\
-                   KT_WITNESS_PRIVATE_KEY, KT_WITNESS_STATE_FILE,\n\
+                   KT_WITNESS_PRIVATE_KEY, KT_WITNESS_STATE_FILE, KT_WITNESS_EPHEMERAL_STATE,\n\
                    KT_WITNESS_LOG_ORIGIN, KT_WITNESS_LOG_PUBKEY, KT_WITNESS_LOGS"
     );
     std::process::exit(2);
@@ -38,6 +38,7 @@ fn run_keygen(args: &[String]) -> Result<(), String> {
     let name = arg_value(args, "--name")
         .or_else(|| std::env::var("KT_WITNESS_NAME").ok())
         .unwrap_or_else(|| "witness.example.com".to_string());
+    validate_c2sp_name(&name).map_err(|e| format!("invalid witness name '{name}': {e}"))?;
     let key_file = arg_value(args, "--key-file")
         .or_else(|| std::env::var("KT_WITNESS_KEY_FILE").ok())
         .map(PathBuf::from);
@@ -140,6 +141,19 @@ async fn main() {
         .or_else(|| std::env::var("KT_WITNESS_STATE_FILE").ok())
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+
+    let ephemeral_state = serve_args.iter().any(|a| a == "--ephemeral-state")
+        || std::env::var("KT_WITNESS_EPHEMERAL_STATE")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
+    if state_file.is_none() && !ephemeral_state {
+        eprintln!(
+            "error: --state-file / KT_WITNESS_STATE_FILE is required to prevent split-view cosigning after restarts (pass --ephemeral-state to explicitly opt in to volatile in-memory state)"
+        );
+        std::process::exit(1);
+    }
 
     let mut pinned_logs: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     if let Some(logs_spec) = arg_value(serve_args, "--logs")

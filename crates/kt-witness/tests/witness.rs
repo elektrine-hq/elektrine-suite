@@ -260,3 +260,129 @@ async fn w4_17_checkpoint_semaphore_rejects_503_before_body_read() {
     assert!(n == 0 || String::from_utf8_lossy(&eof_buf[..n]).contains("408"));
     let _ = shutdown_tx.send(());
 }
+
+#[tokio::test]
+async fn high17_slowloris_1byte_drip_enforces_hard_deadline_and_slow_body_holds_no_commit_permit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = WitnessRuntime::new(WitnessConfig {
+        witness_name: "witness-high17.elektrine.com".to_string(),
+        signing_seed: [0x71u8; 32],
+        pinned_logs: BTreeMap::new(),
+        state_file: None,
+    })
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let rt_server = std::sync::Arc::clone(&rt);
+    tokio::spawn(async move {
+        let _ = kt_witness::serve_with_limits_and_timeouts(
+            listener,
+            rt_server,
+            8,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(240),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await;
+    });
+
+    // 1. Slow-body POST /add-checkpoint must NOT hold an add_checkpoint_semaphore permit while stalling
+    let initial_permits = rt.checkpoint_semaphore().available_permits();
+    let mut slow_body_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    slow_body_client
+        .write_all(
+            format!(
+                "POST /add-checkpoint HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 512\r\nConnection: close\r\n\r\nold 0\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    slow_body_client.flush().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert_eq!(
+        rt.checkpoint_semaphore().available_permits(),
+        initial_permits,
+        "slow-body /add-checkpoint must not acquire commit semaphore permit before body completes"
+    );
+    drop(slow_body_client);
+
+    // 2. 1-byte drip every 40ms (< io_timeout 120ms) must still be killed by overall deadline (240ms)
+    let mut drip_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    drip_client
+        .write_all(b"POST /add-checkpoint HTTP/1.1\r\nHost: localhost\r\nX-Drip: ")
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut closed = false;
+    for _ in 0..15 {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        if drip_client.write_all(b"a").await.is_err() {
+            closed = true;
+            break;
+        }
+        let mut probe = [0u8; 64];
+        if let Ok(Ok(n)) = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            drip_client.read(&mut probe),
+        )
+        .await
+            && (n == 0 || String::from_utf8_lossy(&probe[..n]).contains("408"))
+        {
+            closed = true;
+            break;
+        }
+    }
+    assert!(
+        closed,
+        "1-byte Slowloris dripper must be disconnected by overall connection deadline"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(600),
+        "Slowloris dripper stayed open too long: {:?}",
+        start.elapsed()
+    );
+    let _ = shutdown_tx.send(());
+}
+
+#[test]
+fn med19_serve_requires_state_file_or_explicit_ephemeral_state_flag() {
+    let bin = env!("CARGO_BIN_EXE_kt-witness");
+    let seed_b64 = BASE64.encode(&[0x55u8; 32]);
+    let log_pk_b64 = BASE64.encode(
+        &SigningKey::from_bytes(&[0x66u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--name",
+            "witness.test.example",
+            "--log-origin",
+            "elektrine.com/kt/v1",
+            "--log-pubkey",
+            &log_pk_b64,
+        ])
+        .env("KT_WITNESS_PRIVATE_KEY", &seed_b64)
+        .env_remove("KT_WITNESS_STATE_FILE")
+        .env_remove("KT_WITNESS_EPHEMERAL_STATE")
+        .output()
+        .expect("kt-witness serve should execute");
+
+    assert!(
+        !out.status.success(),
+        "kt-witness serve without --state-file or --ephemeral-state must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--ephemeral-state") && stderr.contains("--state-file"),
+        "stderr must explain --state-file / --ephemeral-state requirement, got: {stderr}"
+    );
+}

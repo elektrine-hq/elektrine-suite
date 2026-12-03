@@ -79,40 +79,66 @@ fn is_valid_imap_flag(flag: &str) -> bool {
     })
 }
 
-fn imap_auth_failure_tracker() -> &'static std::sync::Mutex<(u32, Option<std::time::Instant>)> {
-    static TRACKER: std::sync::OnceLock<std::sync::Mutex<(u32, Option<std::time::Instant>)>> =
-        std::sync::OnceLock::new();
-    TRACKER.get_or_init(|| std::sync::Mutex::new((0, None)))
+const MAX_IMAP_FETCH_BODY_SPECS: usize = 16;
+const MAX_IMAP_AUTH_BUCKETS: usize = 256;
+
+type ImapAuthTracker =
+    std::sync::Mutex<std::collections::HashMap<String, (u32, Option<std::time::Instant>)>>;
+
+fn imap_auth_failure_tracker() -> &'static ImapAuthTracker {
+    static TRACKER: std::sync::OnceLock<ImapAuthTracker> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn imap_auth_lockout_active() -> bool {
-    if let Ok(mut guard) = imap_auth_failure_tracker().lock()
-        && let Some(until) = guard.1
+fn imap_auth_bucket_key(peer_ip: std::net::IpAddr) -> String {
+    peer_ip.to_string()
+}
+
+fn imap_auth_lockout_active_for(bucket: &str) -> bool {
+    if let Ok(mut map) = imap_auth_failure_tracker().lock()
+        && let Some(entry) = map.get_mut(bucket)
+        && let Some(until) = entry.1
     {
         if std::time::Instant::now() < until {
             return true;
         }
-        guard.0 = 0;
-        guard.1 = None;
+        entry.0 = 0;
+        entry.1 = None;
     }
     false
 }
 
-fn record_imap_auth_failure() -> u32 {
-    if let Ok(mut guard) = imap_auth_failure_tracker().lock() {
-        guard.0 = guard.0.saturating_add(1);
-        if guard.0 >= MAX_IMAP_AUTH_FAILURES.saturating_mul(2) {
-            guard.1 = Some(std::time::Instant::now() + Duration::from_secs(60));
+fn record_imap_auth_failure_for(bucket: &str) -> u32 {
+    if let Ok(mut map) = imap_auth_failure_tracker().lock() {
+        let now = std::time::Instant::now();
+        if map.len() >= MAX_IMAP_AUTH_BUCKETS && !map.contains_key(bucket) {
+            map.retain(|_, (_, until)| until.is_some_and(|u| u > now));
+            if map.len() >= MAX_IMAP_AUTH_BUCKETS
+                && let Some(k) = map.keys().next().cloned()
+            {
+                map.remove(&k);
+            }
         }
-        return guard.0;
+        let entry = map.entry(bucket.to_string()).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_IMAP_AUTH_FAILURES.saturating_mul(2) {
+            entry.1 = Some(now + Duration::from_secs(60));
+        }
+        return entry.0;
     }
     1
 }
 
+fn reset_imap_auth_failures_for(bucket: &str) {
+    if let Ok(mut map) = imap_auth_failure_tracker().lock() {
+        map.remove(bucket);
+    }
+}
+
+#[cfg(test)]
 fn reset_imap_auth_failures() {
-    if let Ok(mut guard) = imap_auth_failure_tracker().lock() {
-        guard.0 = 0;
-        guard.1 = None;
+    if let Ok(mut map) = imap_auth_failure_tracker().lock() {
+        map.clear();
     }
 }
 
@@ -233,6 +259,10 @@ async fn handle_imap_session(
     socket: TcpStream,
     vault: SharedVault,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let peer_ip = socket
+        .peer_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let (read_half, raw_write_half) = socket.into_split();
     let mut reader = BufReader::new(read_half);
     let mut write_half =
@@ -371,74 +401,77 @@ async fn handle_imap_session(
                                 .as_bytes(),
                         )
                         .await?;
-                } else if imap_auth_lockout_active() {
-                    for t in &mut tokens {
-                        zeroize::Zeroize::zeroize(t);
-                    }
-                    write_half
-                        .write_all(
-                            format!("{tag} NO [AUTHENTICATIONFAILED] Too many failed authentication attempts; try again shortly\r\n")
-                                .as_bytes(),
-                        )
-                        .await?;
                 } else {
-                    let (bridge_ok, is_unlocked) = {
-                        let pass = &tokens[1];
-                        let v = vault.read().await;
-                        (v.verify_bridge_password(pass), v.is_unlocked())
-                    };
-                    for t in &mut tokens {
-                        zeroize::Zeroize::zeroize(t);
-                    }
-                    if bridge_ok && is_unlocked {
-                        failed_auth_attempts = 0;
-                        reset_imap_auth_failures();
-                        state = ImapState::Authenticated;
+                    let auth_bucket = imap_auth_bucket_key(peer_ip);
+                    if imap_auth_lockout_active_for(&auth_bucket) {
+                        for t in &mut tokens {
+                            zeroize::Zeroize::zeroize(t);
+                        }
                         write_half
                             .write_all(
-                                format!(
-                                    "{tag} OK [CAPABILITY IMAP4rev1 AUTH=PLAIN LOGIN CHILDREN UIDPLUS MOVE SPECIAL-USE IDLE ID NAMESPACE] LOGIN completed\r\n"
-                                )
-                                .as_bytes(),
-                            )
-                            .await?;
-                    } else if bridge_ok {
-                        failed_auth_attempts = 0;
-                        reset_imap_auth_failures();
-                        write_half
-                            .write_all(
-                                format!(
-                                    "{tag} NO [LOCKED] Vault is locked; unlock in the local Web UI first\r\n"
-                                )
-                                .as_bytes(),
+                                format!("{tag} NO [AUTHENTICATIONFAILED] Too many failed authentication attempts; try again shortly\r\n")
+                                    .as_bytes(),
                             )
                             .await?;
                     } else {
-                        failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                        let _ = record_imap_auth_failure();
-                        let backoff_ms =
-                            (50u64 << failed_auth_attempts.min(4).saturating_sub(1)).min(800);
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        if failed_auth_attempts >= MAX_IMAP_AUTH_FAILURES {
+                        let (bridge_ok, is_unlocked) = {
+                            let pass = &tokens[1];
+                            let v = vault.read().await;
+                            (v.verify_bridge_password(pass), v.is_unlocked())
+                        };
+                        for t in &mut tokens {
+                            zeroize::Zeroize::zeroize(t);
+                        }
+                        if bridge_ok && is_unlocked {
+                            failed_auth_attempts = 0;
+                            reset_imap_auth_failures_for(&auth_bucket);
+                            state = ImapState::Authenticated;
                             write_half
                                 .write_all(
                                     format!(
-                                        "{tag} NO [AUTHENTICATIONFAILED] Invalid local bridge password\r\n* BYE Too many failed authentication attempts\r\n"
+                                        "{tag} OK [CAPABILITY IMAP4rev1 AUTH=PLAIN LOGIN CHILDREN UIDPLUS MOVE SPECIAL-USE IDLE ID NAMESPACE] LOGIN completed\r\n"
                                     )
                                     .as_bytes(),
                                 )
                                 .await?;
-                            write_half.flush().await?;
-                            break;
-                        }
-                        write_half
-                            .write_all(
-                                format!(
-                                    "{tag} NO [AUTHENTICATIONFAILED] Invalid local bridge password\r\n"
+                        } else if bridge_ok {
+                            failed_auth_attempts = 0;
+                            reset_imap_auth_failures_for(&auth_bucket);
+                            write_half
+                                .write_all(
+                                    format!(
+                                        "{tag} NO [LOCKED] Vault is locked; unlock in the local Web UI first\r\n"
+                                    )
+                                    .as_bytes(),
                                 )
-                                .as_bytes(),
-                            )
-                            .await?;
+                                .await?;
+                        } else {
+                            failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                            let _ = record_imap_auth_failure_for(&auth_bucket);
+                            let backoff_ms =
+                                (50u64 << failed_auth_attempts.min(4).saturating_sub(1)).min(800);
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            if failed_auth_attempts >= MAX_IMAP_AUTH_FAILURES {
+                                write_half
+                                    .write_all(
+                                        format!(
+                                            "{tag} NO [AUTHENTICATIONFAILED] Invalid local bridge password\r\n* BYE Too many failed authentication attempts\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await?;
+                                write_half.flush().await?;
+                                break;
+                            }
+                            write_half
+                                .write_all(
+                                    format!(
+                                        "{tag} NO [AUTHENTICATIONFAILED] Invalid local bridge password\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await?;
+                        }
                     }
                 }
             }
@@ -513,7 +546,13 @@ async fn handle_imap_session(
                         continue;
                     }
 
-                    if imap_auth_lockout_active() {
+                    let (_sasl_user, mut pass) = decode_sasl_plain_user_and_password(&b64_resp);
+                    zeroize::Zeroize::zeroize(&mut b64_resp);
+                    let auth_bucket = imap_auth_bucket_key(peer_ip);
+                    if imap_auth_lockout_active_for(&auth_bucket) {
+                        if let Some(ref mut pw) = pass {
+                            zeroize::Zeroize::zeroize(pw);
+                        }
                         write_half
                             .write_all(
                                 format!(
@@ -525,8 +564,6 @@ async fn handle_imap_session(
                         write_half.flush().await?;
                         break;
                     }
-                    let mut pass = decode_sasl_plain_password(&b64_resp);
-                    zeroize::Zeroize::zeroize(&mut b64_resp);
                     let (bridge_ok, is_unlocked) = {
                         let v = vault.read().await;
                         let ok = pass
@@ -540,7 +577,7 @@ async fn handle_imap_session(
                     }
                     if bridge_ok && is_unlocked {
                         failed_auth_attempts = 0;
-                        reset_imap_auth_failures();
+                        reset_imap_auth_failures_for(&auth_bucket);
                         state = ImapState::Authenticated;
                         write_half
                             .write_all(
@@ -552,7 +589,7 @@ async fn handle_imap_session(
                             .await?;
                     } else if bridge_ok {
                         failed_auth_attempts = 0;
-                        reset_imap_auth_failures();
+                        reset_imap_auth_failures_for(&auth_bucket);
                         write_half
                             .write_all(
                                 format!(
@@ -563,12 +600,12 @@ async fn handle_imap_session(
                             .await?;
                     } else {
                         failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                        let _ = record_imap_auth_failure();
+                        let _ = record_imap_auth_failure_for(&auth_bucket);
                         let backoff_ms =
                             (50u64 << failed_auth_attempts.min(4).saturating_sub(1)).min(800);
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         if failed_auth_attempts >= MAX_IMAP_AUTH_FAILURES
-                            || imap_auth_lockout_active()
+                            || imap_auth_lockout_active_for(&auth_bucket)
                         {
                             write_half
                                 .write_all(
@@ -1264,13 +1301,24 @@ async fn handle_authenticated_cmd(
             };
 
             let (top_atoms, body_specs) = parse_fetch_items(items_str);
+            if body_specs.len() > MAX_IMAP_FETCH_BODY_SPECS {
+                writer
+                    .write_all(
+                        format!(
+                            "{tag} BAD Too many FETCH BODY sections (max {MAX_IMAP_FETCH_BODY_SPECS})\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                return Ok(());
+            }
             let marks_seen = !read_only
                 && (body_specs.iter().any(|s| !s.peek)
                     || top_atoms
                         .iter()
                         .any(|a| a == "RFC822" || a == "RFC822.TEXT"));
 
-            let mut out = Vec::new();
+            let mut out = zeroize::Zeroizing::new(Vec::new());
             if marks_seen {
                 let mut v = vault.write().await;
                 let folder_key = v.resolve_folder_name(&folder);
@@ -1307,7 +1355,12 @@ async fn handle_authenticated_cmd(
                 }
 
                 for m in &target_msgs {
-                    let fetch_bytes = build_fetch_response_parsed(m, &top_atoms, &body_specs, &v);
+                    let fetch_bytes = zeroize::Zeroizing::new(build_fetch_response_parsed(
+                        m,
+                        &top_atoms,
+                        &body_specs,
+                        &v,
+                    ));
                     out.extend_from_slice(&fetch_bytes);
                 }
             } else {
@@ -1322,8 +1375,12 @@ async fn handle_authenticated_cmd(
                 for m in msgs {
                     let target_num = if uid_mode { m.uid } else { m.sequence };
                     if matches_sequence_set(target_num, seq_set, max_val) {
-                        let fetch_bytes =
-                            build_fetch_response_parsed(m, &top_atoms, &body_specs, &v);
+                        let fetch_bytes = zeroize::Zeroizing::new(build_fetch_response_parsed(
+                            m,
+                            &top_atoms,
+                            &body_specs,
+                            &v,
+                        ));
                         out.extend_from_slice(&fetch_bytes);
                     }
                 }

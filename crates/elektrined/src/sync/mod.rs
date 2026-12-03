@@ -143,6 +143,7 @@ pub struct DaemonSyncState {
     cached_api_client: Option<(CachedApiClientKey, ElektrineApiClient)>,
     pub tor_isolation_token: String,
     pub ui_bootstrap_nonce: Option<(String, Instant)>,
+    pub ui_auth_challenges: std::collections::HashMap<String, Instant>,
     pub pinned_e2ee_recipients: std::collections::HashMap<String, String>,
     pub update_status: crate::update::UpdateStatus,
     pub last_update_check_at: Option<Instant>,
@@ -160,6 +161,7 @@ impl Drop for DaemonSyncState {
         if let Some((mut nonce, _)) = self.ui_bootstrap_nonce.take() {
             nonce.zeroize();
         }
+        self.ui_auth_challenges.clear();
         self.pending_pairing = None;
     }
 }
@@ -186,6 +188,28 @@ impl DaemonSyncState {
                     (std::collections::HashMap::new(), Some(err))
                 }
             };
+        let (persisted_kt_size, persisted_kt_root, kt_load_err) =
+            match crate::keychain::load_daemon_kt_state(&cfg.vault_path) {
+                Ok(Some(kt)) => {
+                    let origin_matches = kt.origin == cfg.trusted_kt_origin;
+                    let key_matches = cfg
+                        .trusted_kt_pubkey_b64
+                        .as_deref()
+                        .map(|pk| pk.trim() == kt.log_key_b64.trim())
+                        .unwrap_or(false);
+                    if origin_matches && key_matches && !kt.root_hash.trim().is_empty() {
+                        (Some(kt.tree_size), Some(kt.root_hash), None)
+                    } else {
+                        (None, None, None)
+                    }
+                }
+                Ok(None) => (None, None, None),
+                Err(err) => {
+                    eprintln!("elektrined warning: {err}");
+                    (None, None, Some(err))
+                }
+            };
+        let initial_sync_error = initial_pins_error.or(kt_load_err);
         Self {
             csrf_token: generate_csrf_token(),
             auth_token: None,
@@ -193,12 +217,12 @@ impl DaemonSyncState {
             authenticated_user_id: None,
             primary_domain: None,
             kt_verified: false,
-            kt_tree_size: None,
-            kt_root_hash: None,
+            kt_tree_size: persisted_kt_size,
+            kt_root_hash: persisted_kt_root,
             min_srp_version: 0,
             last_sync_version: 0,
             last_sync_status: "Idle (not yet synced)".to_string(),
-            last_sync_error: initial_pins_error,
+            last_sync_error: initial_sync_error,
             last_permanent_outbound_error: None,
             explicitly_locked: false,
             synced_email_ids: HashSet::new(),
@@ -247,6 +271,7 @@ impl DaemonSyncState {
             cached_api_client: None,
             tor_isolation_token: crate::tor::generate_tor_isolation_token(),
             ui_bootstrap_nonce: None,
+            ui_auth_challenges: std::collections::HashMap::new(),
             pinned_e2ee_recipients,
             update_status: crate::update::UpdateStatus::Unchecked,
             last_update_check_at: None,
@@ -280,6 +305,38 @@ impl DaemonSyncState {
             && bool::from(trimmed.as_bytes().ct_eq(stored.as_bytes()));
         stored.zeroize();
         fresh && matched
+    }
+
+    pub fn mint_ui_auth_challenge(&mut self) -> String {
+        const MAX_CHALLENGES: usize = 64;
+        const CHALLENGE_TTL: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        self.ui_auth_challenges
+            .retain(|_, issued_at| now.saturating_duration_since(*issued_at) <= CHALLENGE_TTL);
+        while self.ui_auth_challenges.len() >= MAX_CHALLENGES {
+            if let Some(oldest_key) = self
+                .ui_auth_challenges
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.ui_auth_challenges.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        let nonce = generate_csrf_token();
+        self.ui_auth_challenges.insert(nonce.clone(), now);
+        nonce
+    }
+
+    pub fn consume_ui_auth_challenge(&mut self, server_nonce: &str) -> bool {
+        const CHALLENGE_TTL: Duration = Duration::from_secs(30);
+        let trimmed = server_nonce.trim();
+        let Some(issued_at) = self.ui_auth_challenges.remove(trimmed) else {
+            return false;
+        };
+        issued_at.elapsed() <= CHALLENGE_TTL
     }
 
     pub fn rotate_tor_isolation_token(&mut self) {

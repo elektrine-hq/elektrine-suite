@@ -267,8 +267,19 @@ impl AccountTheme {
 
     pub fn action_text_color(hex: &str) -> &'static str {
         let (r, g, b) = parse_theme_rgb(hex).unwrap_or((12.0, 15.0, 20.0));
-        let luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
-        if luminance > 0.72 {
+        let linear = |v: f64| {
+            let c = v / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+        // Relative luminance of #101317 is ~0.0056; #ffffff is 1.0.
+        let contrast_dark = (lum + 0.05) / 0.0556;
+        let contrast_light = 1.05 / (lum + 0.05);
+        if contrast_dark >= contrast_light {
             "#101317"
         } else {
             "#ffffff"

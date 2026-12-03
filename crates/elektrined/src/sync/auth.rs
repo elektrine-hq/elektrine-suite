@@ -74,6 +74,7 @@ pub async fn authenticate_remote_srp_bundle(
         tor_proxy,
         Some(&login_iso_token),
     )?
+    .with_trust_state_dir(&vault_path)
     .with_kt_witness_configs(&cfg_kt_witnesses, cfg_kt_quorum)?;
     let effective_kt_pub = req
         .kt_pubkey_override
@@ -309,6 +310,7 @@ pub async fn start_browser_pairing(
         cfg_kt_origin,
         cfg_kt_witnesses,
         cfg_kt_quorum,
+        vault_path,
     ) = {
         let c = config.read().await;
         (
@@ -319,6 +321,7 @@ pub async fn start_browser_pairing(
             c.trusted_kt_origin.clone(),
             c.trusted_kt_witnesses.clone(),
             c.kt_witness_quorum,
+            c.vault_path.clone(),
         )
     };
 
@@ -360,6 +363,7 @@ pub async fn start_browser_pairing(
         tor_proxy,
         Some(&login_iso_token),
     )?
+    .with_trust_state_dir(&vault_path)
     .with_kt_witness_configs(&cfg_kt_witnesses, cfg_kt_quorum)?;
 
     let material = BrowserPairingMaterial::generate()?;
@@ -512,6 +516,7 @@ pub async fn poll_and_complete_browser_pairing_opts(
         tor_proxy,
         Some(&poll_iso_token),
     )
+    .map(|c| c.with_trust_state_dir(&vault_path))
     .and_then(|c| c.with_kt_witness_configs(&cfg_kt_witnesses, cfg_kt_quorum));
     let api_client = match client_res {
         Ok(c) => c,
@@ -914,8 +919,36 @@ pub async fn try_restore_saved_session_with_opts(
         st.account_theme = saved.theme.as_ref().map(|t| t.sanitized());
         st.last_theme_refresh_at = None;
         st.kt_verified = saved.kt_verified;
-        st.kt_tree_size = saved.kt_tree_size;
-        st.kt_root_hash = saved.kt_root_hash.clone();
+        let persisted_kt = {
+            let c = config.read().await;
+            crate::keychain::load_daemon_kt_state(&c.vault_path)
+                .ok()
+                .flatten()
+                .filter(|kt| {
+                    kt.origin == c.trusted_kt_origin
+                        && c.trusted_kt_pubkey_b64
+                            .as_deref()
+                            .is_some_and(|pk| pk.trim() == kt.log_key_b64.trim())
+                })
+        };
+        match (
+            persisted_kt,
+            saved.kt_tree_size,
+            saved.kt_root_hash.as_ref(),
+        ) {
+            (Some(p), Some(s_sz), _) if p.tree_size >= s_sz => {
+                st.kt_tree_size = Some(p.tree_size);
+                st.kt_root_hash = Some(p.root_hash);
+            }
+            (Some(p), None, _) => {
+                st.kt_tree_size = Some(p.tree_size);
+                st.kt_root_hash = Some(p.root_hash);
+            }
+            (_, s_sz, s_root) => {
+                st.kt_tree_size = s_sz;
+                st.kt_root_hash = s_root.cloned();
+            }
+        }
         st.min_srp_version = if restore_custody == CustodyMode::SovereignZeroKnowledge {
             saved.min_srp_version.max(3)
         } else {

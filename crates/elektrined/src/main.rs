@@ -1,5 +1,5 @@
 use elektrined::config::{CliAction, Config};
-use elektrined::crypto::release_verify::verify_release_files_hybrid;
+use elektrined::crypto::release_verify::verify_release_files_with_policy;
 use elektrined::http::derive_webdav_capability_token;
 use elektrined::imap::run_imap_server;
 use elektrined::keychain::{
@@ -17,7 +17,7 @@ use elektrined::sync::{
 };
 use elektrined::ui::{
     discover_running_webdav_port, ensure_ui_auth_token_file, load_existing_ui_auth_token,
-    run_ui_server_with_state,
+    request_mutual_ui_challenge_proof, request_ui_bootstrap_nonce, run_ui_server_with_state,
 };
 use elektrined::vault::VaultStore;
 use elektrined::webdav::run_webdav_server;
@@ -84,6 +84,9 @@ async fn main() {
         }
     };
     cfg.apply_persisted_network_settings();
+    if let Err(err) = elektrined::client::init_pq_opaque_pins_from_dir(&cfg.vault_path) {
+        eprintln!("elektrined warning: failed to load persisted PQ-OPAQUE pins: {err}");
+    }
 
     match cfg.action {
         CliAction::PrintHelp => {
@@ -182,13 +185,15 @@ async fn main() {
             ref pubkey,
             ref pq_sig,
             ref pq_pubkey,
-        } => match verify_release_files_hybrid(
+            allow_classical_only,
+        } => match verify_release_files_with_policy(
             sums,
             sig,
             file.as_deref(),
             pubkey.as_deref(),
             pq_sig.as_deref(),
             pq_pubkey.as_deref(),
+            allow_classical_only,
         ) {
             Ok(verified) => {
                 let sig_kind = if verified.pq_verified {
@@ -228,17 +233,14 @@ async fn main() {
             load_or_create_bridge_password(&cfg.vault_path, &cfg.bridge_password).into();
     }
 
-    if !cfg.ui_bind_explicit && check_existing_elektrined(cfg.ui_bind).await {
+    if !cfg.ui_bind_explicit && check_existing_elektrined(cfg.ui_bind, &cfg.vault_path).await {
         let url = format!("http://{}", cfg.ui_bind);
         println!("elektrined is already running at {url}");
-        if cfg.open_browser {
-            let launch_url = match ensure_ui_auth_token_file(&cfg.vault_path) {
-                Ok(tok) => match request_ui_bootstrap_nonce(cfg.ui_bind, &tok).await {
-                    Some(nonce) => format!("{url}/?ui_nonce={nonce}"),
-                    None => url,
-                },
-                Err(_) => url,
-            };
+        if cfg.open_browser
+            && let Ok(tok) = ensure_ui_auth_token_file(&cfg.vault_path)
+            && let Some(nonce) = request_ui_bootstrap_nonce(cfg.ui_bind, &tok).await
+        {
+            let launch_url = format!("{url}/?ui_nonce={nonce}");
             open_browser_url(&launch_url);
         }
         return;
@@ -530,8 +532,14 @@ async fn bind_protocol_listener(
     }
 }
 
-async fn check_existing_elektrined(ui_bind: SocketAddr) -> bool {
-    let url = format!("http://{ui_bind}/healthz");
+async fn check_existing_elektrined(ui_bind: SocketAddr, vault_path: &std::path::Path) -> bool {
+    if !ui_bind.ip().is_loopback() {
+        return false;
+    }
+    let Some(ui_token) = load_existing_ui_auth_token(vault_path).map(zeroize::Zeroizing::new)
+    else {
+        return false;
+    };
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(400))
@@ -539,37 +547,36 @@ async fn check_existing_elektrined(ui_bind: SocketAddr) -> bool {
     else {
         return false;
     };
-
-    let Ok(resp) = client.get(&url).send().await else {
+    let Some(proof) = request_mutual_ui_challenge_proof(
+        &client,
+        ui_bind,
+        ui_token.as_str(),
+        "GET",
+        "/status.json",
+    )
+    .await
+    else {
         return false;
     };
-    if !resp.status().is_success() {
-        return false;
-    }
-    let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return false;
-    };
-    json["daemon"].as_str() == Some("elektrined")
-}
-
-async fn request_ui_bootstrap_nonce(ui_bind: SocketAddr, ui_token: &str) -> Option<String> {
-    let url = format!("http://{ui_bind}/ui-nonce");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(500))
-        .build()
-        .ok()?;
-    let resp = client
-        .post(&url)
-        .header("X-UI-Token", ui_token.trim())
+    let url = format!("http://{ui_bind}/status.json");
+    let Ok(resp) = client
+        .get(&url)
+        .header("X-UI-Challenge-Proof", proof)
         .send()
         .await
-        .ok()?;
+    else {
+        return false;
+    };
     if !resp.status().is_success() {
-        return None;
+        return false;
     }
-    let json = resp.json::<serde_json::Value>().await.ok()?;
-    json["ui_nonce"].as_str().map(str::to_string)
+    let Ok(bytes) = elektrined::client::read_bounded_bytes(resp, 64 * 1024).await else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    json["daemon"].as_str() == Some("elektrined") && json["authenticated"].as_bool() == Some(true)
 }
 
 async fn run_status_probe(cfg: &Config) {
@@ -593,10 +600,22 @@ async fn run_status_probe(cfg: &Config) {
 
     for addr in candidates {
         let url = format!("http://{addr}/status.json");
-        let mut req = client.get(&url);
-        if let Some(ref tok) = ui_token {
-            req = req.header("X-UI-Token", tok.as_str());
-        }
+        let req = if let Some(ref tok) = ui_token {
+            let Some(proof) = request_mutual_ui_challenge_proof(
+                &client,
+                addr,
+                tok.as_str(),
+                "GET",
+                "/status.json",
+            )
+            .await
+            else {
+                continue;
+            };
+            client.get(&url).header("X-UI-Challenge-Proof", proof)
+        } else {
+            client.get(&url)
+        };
         if let Ok(resp) = req.send().await
             && resp.status().is_success()
             && let Ok(bytes) = elektrined::client::read_bounded_bytes(resp, 64 * 1024).await

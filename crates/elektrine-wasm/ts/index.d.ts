@@ -138,6 +138,7 @@ export interface UnsealHeaderHybridPayload {
 }
 export interface UnsealData {
   plaintext: Base64String | string;
+  plaintext_encoding?: "utf8" | "base64";
 }
 
 export interface SealBodyHybridPayload {
@@ -171,7 +172,10 @@ export interface UnsealChatHybridPayload {
 }
 
 export interface ImportMailboxHybridKeyPayload {
-  epoch?: KeyEpochNumber;
+  epoch: KeyEpochNumber;
+  account_id?: string;
+  account_uuid?: UuidString;
+  mailbox_id?: string;
   x25519_priv?: Base64String | Hex32String;
   x25519_sk?: Base64String | Hex32String;
   mlkem_dk?: Base64String;
@@ -241,13 +245,78 @@ export type UnblindVoucherData = UnblindedPrivacyPassVoucher;
 export interface VerifyFrankingPayload {
   server_hmac_key?: Hex32String;
   sender_origin_hash?: Hex32String;
-  reported_payload: Base64String | { base64: Base64String } | string;
+  reported_payload: Base64String | { base64: Base64String } | { utf8: string } | string;
   stamp: FrankingStamp;
 }
 export interface VerifyFrankingData {
   valid: boolean;
-  hmac_verified: boolean | null;
+  commitment_valid: boolean;
+  hmac_verified: boolean;
   payload_blake3: Hex32String;
+}
+
+export interface OpenMlsMemberInfo {
+  device_id: string;
+  signature_pk_b64: Base64String;
+}
+
+export interface OpenMlsIdentityOutput {
+  protocol: string;
+  ciphersuite: string;
+  device_id: string;
+  signature_pk_b64: Base64String;
+  key_package_b64: Base64String;
+  state_b64: Base64String;
+}
+
+export interface OpenMlsCommitOutput {
+  protocol: string;
+  ciphersuite: string;
+  group_id: string;
+  epoch: number;
+  commit_b64?: Base64String;
+  welcome_b64?: Base64String;
+  export_app_key_b64: Base64String;
+  export_epoch_secret_b64: Base64String;
+  member_device_ids: string[];
+  members: OpenMlsMemberInfo[];
+  state_b64: Base64String;
+}
+
+export interface OpenMlsStagedCommitOutput {
+  protocol: string;
+  ciphersuite: string;
+  group_id: string;
+  epoch: number;
+  pending: boolean;
+  commit_b64: Base64String;
+  welcome_b64?: Base64String;
+  member_device_ids: string[];
+  members: OpenMlsMemberInfo[];
+  state_b64: Base64String;
+}
+
+export interface OpenMlsClearPendingOutput {
+  protocol: string;
+  group_id: string;
+  epoch: number;
+  cleared: boolean;
+  state_b64: Base64String;
+}
+
+export interface OpenMlsProcessedOutput {
+  protocol: string;
+  kind: string;
+  group_id: string;
+  epoch: number;
+  export_app_key_b64?: Base64String;
+  export_epoch_secret_b64?: Base64String;
+  plaintext_b64?: Base64String;
+  sender_device_id?: string;
+  sender_signature_pk_b64?: Base64String;
+  member_device_ids: string[];
+  members: OpenMlsMemberInfo[];
+  state_b64: Base64String;
 }
 
 export type EnclaveCommandRequest =
@@ -298,15 +367,36 @@ export interface EnclaveEvent<T = unknown> {
   payload?: T;
 }
 
-export function dispatch_enclave_rpc_wasm(request_json: string): string;
 export function init_enclave(): void;
+export function dispatch_enclave_rpc_wasm(request_json: string): string;
 export function seal_cas_chunk_binary_wasm(
-  header_json: string,
+  epoch: number,
+  cas_master_seed: Uint8Array,
+  account_uuid: Uint8Array,
+  chunk_id: Uint8Array,
+  chunk_index: number,
   plaintext: Uint8Array,
 ): Uint8Array;
 export function unseal_cas_chunk_binary_wasm(
-  header_json: string,
-  ciphertext: Uint8Array,
+  cas_master_seed: Uint8Array,
+  account_uuid: Uint8Array,
+  chunk_id: Uint8Array,
+  chunk_index: number,
+  chunk_bytes: Uint8Array,
+): Uint8Array;
+export function seal_mailbox_hybrid_v4_binary_wasm(
+  epoch: number,
+  x25519_pk: Uint8Array,
+  mlkem768_ek: Uint8Array,
+  kind: string,
+  floor: number,
+  plaintext: Uint8Array,
+): Uint8Array;
+export function unseal_mailbox_hybrid_v4_binary_wasm(
+  x25519_sk: Uint8Array,
+  mlkem768_sk: Uint8Array,
+  blob: Uint8Array,
+  kind: string,
 ): Uint8Array;
 
 export interface IEnclaveClient {

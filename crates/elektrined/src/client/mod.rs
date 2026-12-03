@@ -8,7 +8,7 @@ use crate::crypto::kt::{
     KT_KIND_PQKEM, KT_KIND_RSA, TrustedWitness, VerifiedCheckpoint, compute_pqkem_kt_fingerprint,
     compute_rsa_kt_fingerprint_from_spki_der, rfc6962_leaf_hash, rfc6962_root_from_leaf_hashes,
     verify_checkpoint_with_witnesses, verify_consistency_from_leaves, verify_consistency_proof,
-    verify_inclusion_proof, verify_kt_leaf,
+    verify_inclusion_proof, verify_kt_leaf_with_timestamp,
 };
 use crate::crypto::pairing::SealedBrowserPayload;
 use crate::crypto::srp::{N_LEN, SrpClientSession, get_legacy_n, get_rfc_n, i2osp, srp_m2};
@@ -32,6 +32,41 @@ pub const MAX_API_BINARY_BODY_BYTES: usize = 128 * 1024 * 1024;
 fn observed_pq_opaque_pks() -> &'static Mutex<HashMap<String, [u8; XWING_PUBLIC_KEY_LEN]>> {
     static CACHE: OnceLock<Mutex<HashMap<String, [u8; XWING_PUBLIC_KEY_LEN]>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn observed_kt_recipients()
+-> &'static Mutex<HashMap<String, crate::keychain::PersistedKtRecipientEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, crate::keychain::PersistedKtRecipientEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn default_pq_opaque_pins_dir() -> &'static Mutex<Option<std::path::PathBuf>> {
+    static DIR: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+    DIR.get_or_init(|| Mutex::new(None))
+}
+
+pub fn init_pq_opaque_pins_from_dir(vault_dir: &std::path::Path) -> Result<(), String> {
+    let persisted = crate::keychain::load_daemon_pq_opaque_pins(vault_dir)?;
+    let mut decoded_map: HashMap<String, [u8; XWING_PUBLIC_KEY_LEN]> = HashMap::new();
+    for (base_url, pk_b64) in persisted {
+        let raw = BASE64_STANDARD
+            .decode(pk_b64.trim())
+            .map_err(|e| format!("Corrupted PQ-OPAQUE pin base64 for {base_url}: {e}"))?;
+        let arr: [u8; XWING_PUBLIC_KEY_LEN] = raw.try_into().map_err(|_| {
+            format!("Corrupted PQ-OPAQUE pin length for {base_url} (expected {XWING_PUBLIC_KEY_LEN} bytes)")
+        })?;
+        decoded_map.insert(base_url, arr);
+    }
+    if let Ok(mut dir_guard) = default_pq_opaque_pins_dir().lock() {
+        *dir_guard = Some(vault_dir.to_path_buf());
+    }
+    if let Ok(mut cache) = observed_pq_opaque_pks().lock() {
+        for (k, v) in decoded_map {
+            cache.entry(k).or_insert(v);
+        }
+    }
+    Ok(())
 }
 
 pub async fn read_bounded_bytes(
@@ -104,6 +139,7 @@ pub struct ElektrineApiClient {
     trusted_kt_pubkey_b64: Option<String>,
     trusted_kt_origin: String,
     verified_kt_checkpoint: Option<(u64, String)>,
+    trust_state_dir: Option<std::path::PathBuf>,
     refreshed_token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -146,8 +182,36 @@ fn is_onion_or_i2p_host(host: &str) -> bool {
 }
 
 pub fn validate_server_url(raw_url: &str, tor_enabled: bool) -> Result<reqwest::Url, String> {
-    let parsed = reqwest::Url::parse(raw_url.trim())
-        .map_err(|e| format!("Invalid server URL '{raw_url}': {e}"))?;
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("Server URL must not be empty".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '\'' | '"' | ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\\' | '(' | ')' | '{' | '}'
+            )
+    }) {
+        return Err(format!(
+            "Invalid server URL '{raw_url}': contains forbidden whitespace, control, or shell metacharacters"
+        ));
+    }
+
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid server URL '{raw_url}': {e}"))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Invalid server URL '{raw_url}': embedded userinfo/credentials are forbidden"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "Invalid server URL '{raw_url}': query strings and fragments are forbidden"
+        ));
+    }
 
     let scheme = parsed.scheme();
     if scheme != "https" && scheme != "http" {
@@ -326,8 +390,18 @@ impl ElektrineApiClient {
             trusted_kt_pubkey_b64: None,
             trusted_kt_origin: crate::config::DEFAULT_KT_ORIGIN.to_string(),
             verified_kt_checkpoint: None,
+            trust_state_dir: None,
             refreshed_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    pub fn with_trust_state_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.trust_state_dir = Some(dir.into());
+        self
+    }
+
+    pub fn trust_state_dir(&self) -> Option<&std::path::Path> {
+        self.trust_state_dir.as_deref()
     }
 
     fn capture_refreshed_token(&self, headers: &reqwest::header::HeaderMap) {

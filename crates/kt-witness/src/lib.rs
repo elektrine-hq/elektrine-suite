@@ -32,6 +32,69 @@ const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 128;
 const DEFAULT_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(unix)]
+const O_NOFOLLOW_FLAG: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    {
+        0x100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+};
+
+pub fn validate_c2sp_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("C2SP name must be non-empty");
+    }
+    if name
+        .chars()
+        .any(|c| c == '+' || c.is_whitespace() || c.is_control())
+    {
+        return Err("C2SP name must not contain spaces, '+', or control characters");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogStateEntry {
     pub tree_size: u64,
@@ -67,7 +130,7 @@ pub struct WitnessRuntime {
     pub pinned_logs: BTreeMap<String, VerifyingKey>,
     pub state_file: Option<PathBuf>,
     pub state: Arc<RwLock<PersistedWitnessState>>,
-    add_checkpoint_semaphore: Semaphore,
+    add_checkpoint_semaphore: Arc<Semaphore>,
     persist_hook: PersistHook,
 }
 
@@ -83,18 +146,19 @@ impl WitnessRuntime {
             .persist_hook = hook;
         self_arc
     }
+
     pub fn new(config: WitnessConfig) -> Result<Arc<Self>, String> {
-        if config.witness_name.trim().is_empty()
-            || config.witness_name.contains('\n')
-            || config.witness_name.contains(' ')
-        {
-            return Err("witness_name must be a non-empty C2SP name without spaces".into());
-        }
+        validate_c2sp_name(&config.witness_name).map_err(|_| {
+            "witness_name must be a valid C2SP name without spaces, '+', or control characters"
+                .to_string()
+        })?;
         let signing_key = SigningKey::from_bytes(&config.signing_seed);
         let verifying_key = signing_key.verifying_key();
 
         let mut pinned_logs = BTreeMap::new();
         for (origin, pk_bytes) in &config.pinned_logs {
+            validate_c2sp_name(origin)
+                .map_err(|_| format!("invalid C2SP log origin '{origin}'"))?;
             let vk = VerifyingKey::from_bytes(pk_bytes)
                 .map_err(|_| format!("invalid Ed25519 log public key for origin {origin}"))?;
             pinned_logs.insert(origin.clone(), vk);
@@ -120,7 +184,7 @@ impl WitnessRuntime {
             pinned_logs,
             state_file: config.state_file.clone(),
             state: Arc::new(RwLock::new(initial_state)),
-            add_checkpoint_semaphore: Semaphore::new(MAX_CONCURRENT_ADD_CHECKPOINT),
+            add_checkpoint_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ADD_CHECKPOINT)),
             persist_hook: Arc::new(|path, snapshot| persist_state_to_path(path, &snapshot)),
         }))
     }
@@ -147,6 +211,29 @@ impl WitnessRuntime {
     }
 }
 
+fn fsync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = std::fs::File::open(parent).map_err(|e| {
+            format!(
+                "failed to open parent dir {} for fsync: {e}",
+                parent.display()
+            )
+        })?;
+        dir.sync_all()
+            .map_err(|e| format!("failed to fsync parent dir {}: {e}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn persist_state_to_path(
     state_file: Option<PathBuf>,
     state: &PersistedWitnessState,
@@ -166,14 +253,14 @@ fn persist_state_to_path(
         .map_err(|e| format!("CSPRNG failed for temp state file: {e}"))?;
     let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
     let tmp_path = path.with_extension(format!("json.{suffix_hex}.tmp"));
-    {
+    let write_res = (|| -> Result<(), String> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(O_NOFOLLOW_FLAG);
         }
         let mut file = opts
             .open(&tmp_path)
@@ -188,9 +275,16 @@ fn persist_state_to_path(
             .map_err(|e| format!("failed to write temp state file: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("failed to sync temp state file: {e}"))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("failed to atomically replace state file: {e}"))?;
+        fsync_parent_dir(path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| format!("failed to atomically replace state file: {e}"))?;
     Ok(())
 }
 
@@ -221,19 +315,36 @@ struct DeadlineTcpStream {
     inner: TcpStream,
     _permit: OwnedSemaphorePermit,
     io_timeout: Duration,
+    conn_deadline: Pin<Box<Sleep>>,
     read_sleep: Option<Pin<Box<Sleep>>>,
     write_sleep: Option<Pin<Box<Sleep>>>,
 }
 
 impl DeadlineTcpStream {
-    fn new(inner: TcpStream, permit: OwnedSemaphorePermit, io_timeout: Duration) -> Self {
+    fn new(
+        inner: TcpStream,
+        permit: OwnedSemaphorePermit,
+        io_timeout: Duration,
+        conn_timeout: Duration,
+    ) -> Self {
         Self {
             inner,
             _permit: permit,
             io_timeout,
+            conn_deadline: Box::pin(tokio::time::sleep(conn_timeout)),
             read_sleep: None,
             write_sleep: None,
         }
+    }
+
+    fn poll_overall_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.conn_deadline.as_mut().poll(cx).is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection overall deadline exceeded",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -243,6 +354,9 @@ impl AsyncRead for DeadlineTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let Err(err) = self.poll_overall_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
         let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(res) => {
@@ -274,6 +388,9 @@ impl AsyncWrite for DeadlineTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let Err(err) = self.poll_overall_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(res) => {
                 self.write_sleep = None;
@@ -296,10 +413,16 @@ impl AsyncWrite for DeadlineTcpStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(err) = self.poll_overall_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(err) = self.poll_overall_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -308,6 +431,7 @@ struct BoundedListener {
     inner: TcpListener,
     conn_sem: Arc<Semaphore>,
     io_timeout: Duration,
+    conn_timeout: Duration,
 }
 
 impl axum::serve::Listener for BoundedListener {
@@ -326,7 +450,7 @@ impl axum::serve::Listener for BoundedListener {
             match self.inner.accept().await {
                 Ok((stream, addr)) => {
                     return (
-                        DeadlineTcpStream::new(stream, permit, self.io_timeout),
+                        DeadlineTcpStream::new(stream, permit, self.io_timeout, self.conn_timeout),
                         addr,
                     );
                 }
@@ -377,6 +501,7 @@ where
         inner: listener,
         conn_sem: Arc::new(Semaphore::new(max_connections.max(1))),
         io_timeout,
+        conn_timeout: request_timeout,
     };
     let app = build_router_with_timeout(runtime, request_timeout);
     axum::serve(bounded, app)
@@ -405,12 +530,15 @@ async fn handle_add_checkpoint(
     State(rt): State<Arc<WitnessRuntime>>,
     req: Request,
 ) -> impl IntoResponse {
-    let Ok(_permit) = rt.add_checkpoint_semaphore.try_acquire() else {
+    // Fast-fail load shedding when commit slots are already saturated, WITHOUT holding a
+    // permit across the untrusted body read (prevents slow-body semaphore exhaustion).
+    if rt.add_checkpoint_semaphore.available_permits() == 0 {
         return text_resp(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many concurrent requests\n",
         );
-    };
+    }
+
     let Ok(body) = axum::body::to_bytes(req.into_body(), MAX_ADD_CHECKPOINT_BYTES).await else {
         return text_resp(StatusCode::PAYLOAD_TOO_LARGE, "request too large\n");
     };
@@ -423,13 +551,22 @@ async fn handle_add_checkpoint(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    match process_add_checkpoint(&rt, text, now_sec).await {
+    let parsed = match parse_add_checkpoint(text) {
+        Ok(p) => p,
+        Err(err) => return witness_error_to_response(err),
+    };
+
+    match process_add_checkpoint_parsed(&rt, parsed, now_sec, true).await {
         Ok(cosig_line) => text_resp(StatusCode::OK, &format!("{cosig_line}\n")),
-        Err(WitnessError::BadRequest(msg)) => {
-            text_resp(StatusCode::BAD_REQUEST, &format!("{msg}\n"))
-        }
-        Err(WitnessError::Forbidden(msg)) => text_resp(StatusCode::FORBIDDEN, &format!("{msg}\n")),
-        Err(WitnessError::Conflict(actual_old_size)) => {
+        Err(err) => witness_error_to_response(err),
+    }
+}
+
+fn witness_error_to_response(err: WitnessError) -> (StatusCode, HeaderMap, String) {
+    match err {
+        WitnessError::BadRequest(msg) => text_resp(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
+        WitnessError::Forbidden(msg) => text_resp(StatusCode::FORBIDDEN, &format!("{msg}\n")),
+        WitnessError::Conflict(actual_old_size) => {
             let mut headers = HeaderMap::new();
             headers.insert(
                 "content-type",
@@ -441,10 +578,13 @@ async fn handle_add_checkpoint(
                 format!("{actual_old_size}\n"),
             )
         }
-        Err(WitnessError::Unprocessable(msg)) => {
+        WitnessError::Unprocessable(msg) => {
             text_resp(StatusCode::UNPROCESSABLE_ENTITY, &format!("{msg}\n"))
         }
-        Err(WitnessError::Internal(msg)) => {
+        WitnessError::ServiceUnavailable(msg) => {
+            text_resp(StatusCode::SERVICE_UNAVAILABLE, &format!("{msg}\n"))
+        }
+        WitnessError::Internal(msg) => {
             text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{msg}\n"))
         }
     }
@@ -465,6 +605,7 @@ pub enum WitnessError {
     Forbidden(&'static str),
     Conflict(u64),
     Unprocessable(&'static str),
+    ServiceUnavailable(&'static str),
     Internal(&'static str),
 }
 
@@ -480,15 +621,16 @@ struct ParsedAddCheckpoint {
 }
 
 fn parse_add_checkpoint(text: &str) -> Result<ParsedAddCheckpoint, WitnessError> {
-    let normalized = text.replace("\r\n", "\n");
-    let (header_part, note_part) =
-        normalized
-            .split_once("\n\n")
-            .ok_or(WitnessError::BadRequest(
-                "missing blank line before checkpoint",
-            ))?;
+    if text.contains('\r') {
+        return Err(WitnessError::BadRequest(
+            "carriage returns are forbidden in C2SP signed notes",
+        ));
+    }
+    let (header_part, note_part) = text.split_once("\n\n").ok_or(WitnessError::BadRequest(
+        "missing blank line before checkpoint",
+    ))?;
 
-    let mut header_lines = header_part.lines();
+    let mut header_lines = header_part.split('\n');
     let old_line = header_lines
         .next()
         .ok_or(WitnessError::BadRequest("missing old size line"))?;
@@ -503,8 +645,11 @@ fn parse_add_checkpoint(text: &str) -> Result<ParsedAddCheckpoint, WitnessError>
         if proof.len() >= MAX_PROOF_HASHES {
             return Err(WitnessError::BadRequest("consistency proof too long"));
         }
+        if line.is_empty() || line.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(WitnessError::BadRequest("malformed proof hash line"));
+        }
         let decoded = BASE64
-            .decode(line.trim().as_bytes())
+            .decode(line.as_bytes())
             .map_err(|_| WitnessError::BadRequest("invalid base64 proof hash"))?;
         let arr: [u8; 32] = decoded
             .try_into()
@@ -525,12 +670,15 @@ fn parse_add_checkpoint(text: &str) -> Result<ParsedAddCheckpoint, WitnessError>
         ));
     }
     let origin = body_lines[0].to_string();
-    if origin.is_empty() || origin.contains(' ') {
-        return Err(WitnessError::BadRequest("invalid checkpoint origin"));
-    }
+    validate_c2sp_name(&origin)
+        .map_err(|_| WitnessError::BadRequest("invalid checkpoint origin"))?;
+
     let tree_size = parse_canonical_u64(body_lines[1])
         .ok_or(WitnessError::BadRequest("invalid checkpoint tree_size"))?;
     let root_hash_b64 = body_lines[2].to_string();
+    if root_hash_b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(WitnessError::BadRequest("invalid base64 root hash"));
+    }
     let root_bytes = BASE64
         .decode(root_hash_b64.as_bytes())
         .map_err(|_| WitnessError::BadRequest("invalid base64 root hash"))?;
@@ -538,28 +686,59 @@ fn parse_add_checkpoint(text: &str) -> Result<ParsedAddCheckpoint, WitnessError>
         .try_into()
         .map_err(|_| WitnessError::BadRequest("root hash must be 32 bytes"))?;
 
+    for ext_line in &body_lines[3..] {
+        if ext_line.is_empty() {
+            return Err(WitnessError::BadRequest(
+                "empty extension line in checkpoint body",
+            ));
+        }
+        if ext_line.chars().any(|c| c.is_control()) {
+            return Err(WitnessError::BadRequest(
+                "control character in checkpoint extension line",
+            ));
+        }
+        if ext_line.starts_with("\u{2014} ") || ext_line.starts_with("-- ") {
+            return Err(WitnessError::BadRequest(
+                "checkpoint extension line collides with signature prefix",
+            ));
+        }
+    }
+
     let checkpoint_body = format!("{body_part}\n");
+
+    let sig_block = sig_part
+        .strip_suffix('\n')
+        .ok_or(WitnessError::BadRequest("signature block must end with LF"))?;
+    if sig_block.is_empty() {
+        return Err(WitnessError::BadRequest("checkpoint has no signatures"));
+    }
 
     const MAX_SIGNATURES_PER_CHECKPOINT: usize = 16;
     let mut signatures = Vec::new();
-    for line in sig_part.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    for line in sig_block.split('\n') {
+        if line.is_empty() {
+            return Err(WitnessError::BadRequest("blank line in signature block"));
         }
         if signatures.len() >= MAX_SIGNATURES_PER_CHECKPOINT {
             return Err(WitnessError::BadRequest("too many signature lines"));
         }
-        let rest = trimmed
+        let rest = line
             .strip_prefix("\u{2014} ")
-            .or_else(|| trimmed.strip_prefix("-- "))
             .ok_or(WitnessError::BadRequest("malformed signature line"))?;
         let (name, b64) = rest
             .split_once(' ')
             .ok_or(WitnessError::BadRequest("malformed signature line"))?;
+        validate_c2sp_name(name)
+            .map_err(|_| WitnessError::BadRequest("invalid signature signer name"))?;
+        if b64.is_empty() || b64.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(WitnessError::BadRequest("invalid base64 signature"));
+        }
         let raw = BASE64
-            .decode(b64.trim().as_bytes())
+            .decode(b64.as_bytes())
             .map_err(|_| WitnessError::BadRequest("invalid base64 signature"))?;
+        if raw.len() < 5 {
+            return Err(WitnessError::BadRequest("signature payload too short"));
+        }
         signatures.push((name.to_string(), raw));
     }
     if signatures.is_empty() {
@@ -584,7 +763,15 @@ pub async fn process_add_checkpoint(
     now_sec: u64,
 ) -> Result<String, WitnessError> {
     let parsed = parse_add_checkpoint(text)?;
+    process_add_checkpoint_parsed(rt, parsed, now_sec, false).await
+}
 
+async fn process_add_checkpoint_parsed(
+    rt: &WitnessRuntime,
+    parsed: ParsedAddCheckpoint,
+    now_sec: u64,
+    acquire_permit: bool,
+) -> Result<String, WitnessError> {
     let log_vk = rt
         .pinned_logs
         .get(&parsed.origin)
@@ -601,6 +788,65 @@ pub async fn process_add_checkpoint(
         }
     }
 
+    // Fast path under shared read lock: handle idempotent replays, stale conflicts, and
+    // same-size equivocations without acquiring the exclusive write lock or semaphore.
+    {
+        let state_read = rt.state.read().await;
+        match state_read.logs.get(&parsed.origin) {
+            None => {
+                if parsed.old_size != 0 {
+                    return Err(WitnessError::Conflict(0));
+                }
+                if !parsed.proof.is_empty() {
+                    return Err(WitnessError::Unprocessable(
+                        "initial checkpoint must have empty consistency proof",
+                    ));
+                }
+            }
+            Some(prev) => {
+                if parsed.old_size != prev.tree_size || parsed.tree_size < prev.tree_size {
+                    return Err(WitnessError::Conflict(prev.tree_size));
+                }
+                if parsed.tree_size == prev.tree_size {
+                    if !parsed.proof.is_empty() {
+                        return Err(WitnessError::Unprocessable(
+                            "same-size checkpoint must have empty consistency proof",
+                        ));
+                    }
+                    let prev_root_bytes = BASE64
+                        .decode(prev.root_hash_b64.as_bytes())
+                        .map_err(|_| WitnessError::Internal("corrupted witness state"))?;
+                    let prev_root: [u8; 32] = prev_root_bytes
+                        .try_into()
+                        .map_err(|_| WitnessError::Internal("corrupted witness state"))?;
+                    if parsed.root_hash != prev_root {
+                        return Err(WitnessError::Unprocessable(
+                            "equivocation detected: root hash mismatch at same tree size",
+                        ));
+                    }
+                    drop(state_read);
+                    return Ok(sign_c2sp_cosignature_v1(
+                        &rt.witness_name,
+                        &rt.signing_key,
+                        &parsed.checkpoint_body,
+                        now_sec,
+                    ));
+                }
+            }
+        }
+    }
+
+    let owned_permit = if acquire_permit {
+        Some(
+            rt.add_checkpoint_semaphore
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| WitnessError::ServiceUnavailable("too many concurrent requests"))?,
+        )
+    } else {
+        None
+    };
+
     let state_lock = Arc::clone(&rt.state);
     let state_path = rt.persist_state_path();
     let persist_hook = Arc::clone(&rt.persist_hook);
@@ -612,6 +858,7 @@ pub async fn process_add_checkpoint(
     let proof = parsed.proof.clone();
 
     tokio::spawn(async move {
+        let _permit = owned_permit;
         let mut state = state_lock.write().await;
         let stored = state.logs.get(&origin).cloned();
 
@@ -805,6 +1052,13 @@ pub fn verify_rfc6962_consistency_proof(
     proof: &[[u8; 32]],
 ) -> bool {
     if first == 0 {
+        let empty_root: [u8; 32] = Sha256::digest([]).into();
+        if first_root != &empty_root {
+            return false;
+        }
+        if second == 0 {
+            return proof.is_empty() && second_root == &empty_root;
+        }
         return proof.is_empty();
     }
     if first > second {
@@ -853,56 +1107,72 @@ pub fn verify_rfc6962_consistency_proof(
 }
 
 pub fn load_or_generate_key_file(path: &Path) -> Result<[u8; 32], String> {
-    if path.exists() {
-        let raw = Zeroizing::new(
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read key file {}: {e}", path.display()))?,
-        );
-        return parse_ed25519_seed_b64(&raw);
-    }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *seed).map_err(|e| format!("CSPRNG failed: {e}"))?;
+    use std::io::{Read, Write};
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("failed to create key dir: {e}"))?;
     }
-    let encoded = Zeroizing::new(format!("{}\n", BASE64.encode(&*seed)).into_bytes());
-    let mut rand_suffix = [0u8; 8];
-    getrandom::fill(&mut rand_suffix).map_err(|e| format!("CSPRNG failed: {e}"))?;
-    let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp_path = path.with_extension(format!("key.{suffix_hex}.tmp"));
-    let write_res = (|| -> Result<(), String> {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("failed to create key file {}: {e}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("failed to set key file permissions: {e}"))?;
-        }
-        f.write_all(&encoded)
-            .map_err(|e| format!("failed to write key file: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("failed to sync key file: {e}"))?;
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("failed to atomically replace key file: {e}"))?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+
+    let mut create_opts = std::fs::OpenOptions::new();
+    create_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        create_opts.mode(0o600).custom_flags(O_NOFOLLOW_FLAG);
     }
-    Ok(*seed)
+
+    match create_opts.open(path) {
+        Ok(mut f) => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            let write_res = (|| -> Result<(), String> {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("failed to set key file permissions: {e}"))?;
+                }
+                getrandom::fill(&mut *seed).map_err(|e| format!("CSPRNG failed: {e}"))?;
+                let encoded = Zeroizing::new(format!("{}\n", BASE64.encode(&*seed)).into_bytes());
+                f.write_all(&encoded)
+                    .map_err(|e| format!("failed to write key file: {e}"))?;
+                f.sync_all()
+                    .map_err(|e| format!("failed to sync key file: {e}"))?;
+                drop(f);
+                fsync_parent_dir(path)?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+            }
+            Ok(*seed)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut read_opts = std::fs::OpenOptions::new();
+            read_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                read_opts.custom_flags(O_NOFOLLOW_FLAG);
+            }
+            let mut f = read_opts
+                .open(path)
+                .map_err(|e| format!("failed to open key file {}: {e}", path.display()))?;
+            let meta = f
+                .metadata()
+                .map_err(|e| format!("failed to stat key file {}: {e}", path.display()))?;
+            if !meta.is_file() {
+                return Err(format!("key file {} is not a regular file", path.display()));
+            }
+            let mut raw = Zeroizing::new(String::new());
+            f.read_to_string(&mut raw)
+                .map_err(|e| format!("failed to read key file {}: {e}", path.display()))?;
+            parse_ed25519_seed_b64(&raw)
+        }
+        Err(e) => Err(format!("failed to create key file {}: {e}", path.display())),
+    }
 }
 
 pub fn parse_ed25519_seed_b64(raw: &str) -> Result<[u8; 32], String> {
@@ -926,13 +1196,16 @@ pub fn parse_pinned_logs_spec(spec: &str) -> Result<BTreeMap<String, [u8; 32]>, 
         let (origin, pub_b64) = entry
             .split_once('|')
             .ok_or_else(|| format!("invalid log entry '{entry}', expected 'origin|pubkey_b64'"))?;
+        let origin_trimmed = origin.trim();
+        validate_c2sp_name(origin_trimmed)
+            .map_err(|_| format!("invalid C2SP log origin '{origin_trimmed}'"))?;
         let pk_bytes = BASE64
             .decode(pub_b64.trim().as_bytes())
-            .map_err(|_| format!("invalid base64 pubkey for origin '{origin}'"))?;
+            .map_err(|_| format!("invalid base64 pubkey for origin '{origin_trimmed}'"))?;
         let arr: [u8; 32] = pk_bytes
             .try_into()
-            .map_err(|_| format!("log pubkey for '{origin}' must be 32 bytes"))?;
-        map.insert(origin.trim().to_string(), arr);
+            .map_err(|_| format!("log pubkey for '{origin_trimmed}' must be 32 bytes"))?;
+        map.insert(origin_trimmed.to_string(), arr);
     }
     Ok(map)
 }
@@ -1030,7 +1303,7 @@ mod tests {
         let rt = WitnessRuntime::with_persist_hook(
             rt,
             Arc::new(|path, snapshot| {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(120));
                 persist_state_to_path(path, &snapshot)
             }),
         );
@@ -1064,7 +1337,19 @@ mod tests {
             "expected HTTP 408 Request Timeout, got: {resp:?}"
         );
 
+        // MED-14: permit must still be held by the in-flight spawned commit task until persistence completes
+        assert_eq!(
+            rt.checkpoint_semaphore().available_permits(),
+            MAX_CONCURRENT_ADD_CHECKPOINT - 1,
+            "owned semaphore permit must remain held by detached commit task after HTTP 408"
+        );
+
         tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            rt.checkpoint_semaphore().available_permits(),
+            MAX_CONCURRENT_ADD_CHECKPOINT,
+            "owned semaphore permit must be released once commit task completes"
+        );
 
         let disk_raw = std::fs::read_to_string(&state_path).expect("state persisted to disk");
         let disk_state: PersistedWitnessState = serde_json::from_str(&disk_raw).unwrap();
@@ -1085,5 +1370,165 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn med20_consistency_proof_first_zero_requires_empty_root_hash() {
+        let empty_root: [u8; 32] = Sha256::digest([]).into();
+        let bogus_root = [0xAAu8; 32];
+        let other_root = [0xBBu8; 32];
+
+        assert!(verify_rfc6962_consistency_proof(
+            0,
+            0,
+            &empty_root,
+            &empty_root,
+            &[]
+        ));
+        assert!(!verify_rfc6962_consistency_proof(
+            0,
+            0,
+            &empty_root,
+            &bogus_root,
+            &[]
+        ));
+        assert!(!verify_rfc6962_consistency_proof(
+            0,
+            5,
+            &bogus_root,
+            &other_root,
+            &[]
+        ));
+        assert!(verify_rfc6962_consistency_proof(
+            0,
+            5,
+            &empty_root,
+            &other_root,
+            &[]
+        ));
+        assert!(!verify_rfc6962_consistency_proof(
+            0,
+            5,
+            &empty_root,
+            &other_root,
+            &[bogus_root]
+        ));
+    }
+
+    #[test]
+    fn low10_strict_c2sp_parsing_and_witness_name_validation() {
+        let origin = "elektrine.com/kt/low10";
+        let log_sk = SigningKey::from_bytes(&[0x51u8; 32]);
+        let root = [0x12u8; 32];
+
+        // witness_name forbidding '+'
+        assert!(
+            WitnessRuntime::new(WitnessConfig {
+                witness_name: "bad+name.elektrine.com".to_string(),
+                signing_seed: [0x52u8; 32],
+                pinned_logs: BTreeMap::new(),
+                state_file: None,
+            })
+            .is_err()
+        );
+
+        let good = test_add_req(0, &[], &test_sign_log_note(origin, 1, &root, &log_sk));
+        assert!(parse_add_checkpoint(&good).is_ok());
+
+        // CRLF rejected
+        let crlf = good.replace('\n', "\r\n");
+        assert!(parse_add_checkpoint(&crlf).is_err());
+
+        // "-- " signature prefix rejected
+        let ascii_dash = good.replace('\u{2014}', "--");
+        assert!(parse_add_checkpoint(&ascii_dash).is_err());
+
+        // Blank line inside signature block rejected
+        let blank_sig = format!("{good}\n");
+        assert!(parse_add_checkpoint(&blank_sig).is_err());
+
+        // Control character in extension line rejected
+        let body_ctrl = format!("{origin}\n1\n{}\next\x07line\n", BASE64.encode(&root));
+        let kid = c2sp_key_id(origin, log_sk.verifying_key().as_bytes(), 0x04);
+        let sig = log_sk.sign(body_ctrl.as_bytes());
+        let mut raw = Vec::with_capacity(68);
+        raw.extend_from_slice(&kid);
+        raw.extend_from_slice(&sig.to_bytes());
+        let note_ctrl = format!("{body_ctrl}\n\u{2014} {origin} {}\n", BASE64.encode(&raw));
+        assert!(parse_add_checkpoint(&test_add_req(0, &[], &note_ctrl)).is_err());
+
+        // Extension line starting with "-- " rejected
+        let body_dash = format!("{origin}\n1\n{}\n-- spoof\n", BASE64.encode(&root));
+        let sig2 = log_sk.sign(body_dash.as_bytes());
+        let mut raw2 = Vec::with_capacity(68);
+        raw2.extend_from_slice(&kid);
+        raw2.extend_from_slice(&sig2.to_bytes());
+        let note_dash = format!("{body_dash}\n\u{2014} {origin} {}\n", BASE64.encode(&raw2));
+        assert!(parse_add_checkpoint(&test_add_req(0, &[], &note_dash)).is_err());
+    }
+
+    #[tokio::test]
+    async fn med14_idempotent_replay_does_not_take_write_lock() {
+        let origin = "elektrine.com/kt/med14-replay";
+        let log_sk = SigningKey::from_bytes(&[0x61u8; 32]);
+        let mut pinned = BTreeMap::new();
+        pinned.insert(origin.to_string(), *log_sk.verifying_key().as_bytes());
+
+        let rt = WitnessRuntime::new(WitnessConfig {
+            witness_name: "witness-med14.elektrine.com".to_string(),
+            signing_seed: [0x62u8; 32],
+            pinned_logs: pinned,
+            state_file: None,
+        })
+        .unwrap();
+
+        let root = [0x33u8; 32];
+        let note = test_sign_log_note(origin, 1, &root, &log_sk);
+        process_add_checkpoint(&rt, &test_add_req(0, &[], &note), 1_763_900_000)
+            .await
+            .unwrap();
+
+        // Hold a shared read guard; if replay tried to acquire write(), this would deadlock!
+        let _read_guard = rt.state.read().await;
+        let replay = tokio::time::timeout(
+            Duration::from_millis(200),
+            process_add_checkpoint(&rt, &test_add_req(1, &[], &note), 1_763_900_010),
+        )
+        .await
+        .expect("idempotent replay must complete under read lock without waiting for write lock")
+        .expect("idempotent replay must succeed");
+        assert!(replay.starts_with("\u{2014} witness-med14.elektrine.com "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn med19_load_or_generate_key_file_atomic_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kt-witness-med19-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("witness.key");
+        let seed1 = load_or_generate_key_file(&key_path).unwrap();
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let seed2 = load_or_generate_key_file(&key_path).unwrap();
+        assert_eq!(seed1, seed2);
+
+        let symlink_path = dir.join("symlink.key");
+        std::os::unix::fs::symlink(&key_path, &symlink_path).unwrap();
+        assert!(
+            load_or_generate_key_file(&symlink_path).is_err(),
+            "load_or_generate_key_file must refuse to follow symlinks"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,23 +27,29 @@ pub fn validate_service_server_url(server_url: &str, tor_enabled: bool) -> Resul
 }
 
 pub fn ensure_secure_log_file(elektrine_dir: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(elektrine_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", elektrine_dir.display()))?;
+    crate::keychain::ensure_secure_dir(elektrine_dir)?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        fs::set_permissions(elektrine_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Failed to set 0700 on {}: {e}", elektrine_dir.display()))?;
-
         let log_path = elektrine_dir.join("elektrined.log");
-        let _file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(crate::keychain::unix_o_nofollow())
             .open(&log_path)
             .map_err(|e| format!("Failed to initialize {}: {e}", log_path.display()))?;
-        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat {}: {e}", log_path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Refusing to use non-regular log file {}",
+                log_path.display()
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("Failed to set 0600 on {}: {e}", log_path.display()))?;
         Ok(log_path)
     }
@@ -51,11 +57,21 @@ pub fn ensure_secure_log_file(elektrine_dir: &Path) -> Result<PathBuf, String> {
     #[cfg(not(unix))]
     {
         let log_path = elektrine_dir.join("elektrined.log");
+        if let Ok(meta) = fs::symlink_metadata(&log_path)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(format!(
+                "Refusing to follow symlink or non-regular log file {}",
+                log_path.display()
+            ));
+        }
         let _ = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log_path)
             .map_err(|e| format!("Failed to initialize {}: {e}", log_path.display()))?;
+        #[cfg(target_os = "windows")]
+        crate::keychain::apply_windows_owner_only_acl(&log_path, false)?;
         Ok(log_path)
     }
 }
@@ -182,7 +198,7 @@ pub fn open_browser_url(url: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open")
+        let _ = Command::new("/usr/bin/open")
             .arg(trimmed)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -193,18 +209,31 @@ pub fn open_browser_url(url: &str) {
     #[cfg(target_os = "linux")]
     {
         if env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some() {
-            let _ = Command::new("xdg-open")
-                .arg(trimmed)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            for candidate in [
+                "/usr/bin/xdg-open",
+                "/bin/xdg-open",
+                "/usr/local/bin/xdg-open",
+            ] {
+                if Path::new(candidate).is_file() {
+                    let _ = Command::new(candidate)
+                        .arg(trimmed)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                    break;
+                }
+            }
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("rundll32.exe")
+        let sys_root = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let rundll = sys_root.join("System32").join("rundll32.exe");
+        let _ = Command::new(rundll)
             .args(["url.dll,FileProtocolHandler", trimmed])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -420,20 +449,20 @@ fn install_macos_launch_agent(
     fs::write(&plist_path, plist)
         .map_err(|e| format!("Failed to write {}: {e}", plist_path.display()))?;
 
-    let _ = Command::new("launchctl")
+    let _ = Command::new("/bin/launchctl")
         .args(["stop", LAUNCHD_LABEL])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 
-    let _ = Command::new("launchctl")
+    let _ = Command::new("/bin/launchctl")
         .args(["unload", "-w"])
         .arg(&plist_path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 
-    let status = Command::new("launchctl")
+    let status = Command::new("/bin/launchctl")
         .args(["load", "-w"])
         .arg(&plist_path)
         .status()
@@ -453,7 +482,7 @@ fn install_macos_launch_agent(
 fn uninstall_macos_launch_agent() -> Result<String, String> {
     let plist_path = macos_plist_path();
     if plist_path.exists() {
-        let _ = Command::new("launchctl")
+        let _ = Command::new("/bin/launchctl")
             .args(["unload", "-w"])
             .arg(&plist_path)
             .status();

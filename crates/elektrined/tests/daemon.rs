@@ -72,7 +72,16 @@ async fn send_raw_http(addr: std::net::SocketAddr, req: &str) -> String {
 async fn send_auth_http(addr: std::net::SocketAddr, bridge_pw: &str, req: &str) -> String {
     let basic = BASE64_STANDARD.encode(format!("elektrine:{bridge_pw}"));
     let authed = if let Some((first_line, rest)) = req.split_once("\r\n") {
-        format!("{first_line}\r\nAuthorization: Basic {basic}\r\n{rest}")
+        let needs_origin = first_line.starts_with("POST ")
+            && !rest.to_ascii_lowercase().contains("origin:")
+            && !rest.to_ascii_lowercase().contains("referer:");
+        if needs_origin {
+            format!(
+                "{first_line}\r\nOrigin: http://{addr}\r\nAuthorization: Basic {basic}\r\n{rest}"
+            )
+        } else {
+            format!("{first_line}\r\nAuthorization: Basic {basic}\r\n{rest}")
+        }
     } else {
         req.to_string()
     };
@@ -268,7 +277,7 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
                                 "token": tok,
                                 "token_type": "api",
                                 "M2": m2_hex,
-                                "user": { "username": user_expected }
+                                "user": { "id": 1, "username": user_expected }
                             })),
                         )
                             .into_response()
@@ -569,7 +578,7 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
 
-        wh.write_all(b"RCPT TO:<recipient@elektrine.com>\r\n")
+        wh.write_all(b"RCPT TO:<recipient@example.net>\r\n")
             .await
             .unwrap();
         line.clear();
@@ -580,7 +589,7 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
         reader.read_line(&mut line).await.unwrap();
 
         wh.write_all(
-            b"From: daemon_bridge_user@elektrine.com\r\nTo: recipient@elektrine.com\r\nSubject: Relayed Over Sync\r\n\r\nOutbound body.\r\n.\r\n",
+            b"From: daemon_bridge_user@elektrine.com\r\nTo: recipient@example.net\r\nSubject: Relayed Over Sync\r\n\r\nOutbound body.\r\n.\r\n",
         )
         .await
         .unwrap();
@@ -823,7 +832,7 @@ async fn keychain_session_persistence_reboot_unlock_and_tamper_rejection() {
                                 "token": tok,
                                 "token_type": "api",
                                 "M2": m2_hex,
-                                "user": { "username": user_expected },
+                                "user": { "id": 1, "username": user_expected },
                                 "vault": { "wrapped_dek": wdek_for_resp }
                             })),
                         )
@@ -4098,8 +4107,26 @@ async fn soma_api_tree_syncs_plaintext_and_nested_encrypted_files_reconciles_del
         ]) as usize;
         let uploaded_env: EnvelopeV3 =
             serde_json::from_slice(&raw_container[12..12 + meta_len]).unwrap();
-        let opened_meta = envelope_v3_decrypt(&soma_key, &uploaded_env, &browser_meta_aad)
-            .expect("uploaded EKSOMA01 metadata must decrypt with browser AAD (without v:3)");
+        let bound_file_aad = json!({
+            "kind": "file",
+            "purpose": "elektrine-soma-meta",
+            "uid": user_id.to_string(),
+        });
+        let opened_meta = envelope_v3_decrypt(&soma_key, &uploaded_env, &bound_file_aad)
+            .expect("uploaded EKSOMA01 metadata must decrypt with uid+kind-bound browser AAD");
+        let wrong_kind_aad = json!({
+            "kind": "folder",
+            "purpose": "elektrine-soma-meta",
+            "uid": user_id.to_string(),
+        });
+        assert!(
+            envelope_v3_decrypt(&soma_key, &uploaded_env, &wrong_kind_aad).is_err(),
+            "file metadata must not decrypt under folder kind AAD"
+        );
+        assert!(
+            envelope_v3_decrypt(&soma_key, &uploaded_env, &browser_meta_aad).is_err(),
+            "uid+kind-bound file metadata must not decrypt under unbound legacy AAD"
+        );
         let opened_json: serde_json::Value = serde_json::from_slice(&opened_meta).unwrap();
         assert_eq!(opened_json["filename"].as_str(), Some("budget.txt"));
     }

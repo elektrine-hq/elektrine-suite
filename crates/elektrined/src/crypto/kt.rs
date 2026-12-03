@@ -519,6 +519,31 @@ pub fn build_kt_leaf(address: &str, kind: u8, fp_bytes: &[u8], unix_ms: u64) -> 
     out
 }
 
+pub fn parse_kt_leaf_timestamp_ms(leaf: &[u8]) -> Result<u64, KtError> {
+    if leaf.len() < 1 + 32 + 1 + 1 + 1 + 8 {
+        return Err(KtError::LeafMismatch);
+    }
+    let fp_len = leaf[34] as usize;
+    let expected_total_len = 1 + 32 + 1 + 1 + fp_len + 8;
+    if leaf[0] != 1 || fp_len == 0 || leaf.len() != expected_total_len {
+        return Err(KtError::LeafMismatch);
+    }
+    let ts_offset = 35 + fp_len;
+    let mut ts_bytes = [0u8; 8];
+    ts_bytes.copy_from_slice(&leaf[ts_offset..ts_offset + 8]);
+    Ok(u64::from_be_bytes(ts_bytes))
+}
+
+pub fn verify_kt_leaf_with_timestamp(
+    leaf: &[u8],
+    expected_address: &str,
+    expected_kind: u8,
+    expected_fp_bytes: &[u8],
+) -> Result<u64, KtError> {
+    verify_kt_leaf(leaf, expected_address, expected_kind, expected_fp_bytes)?;
+    parse_kt_leaf_timestamp_ms(leaf)
+}
+
 pub fn verify_kt_leaf(
     leaf: &[u8],
     expected_address: &str,

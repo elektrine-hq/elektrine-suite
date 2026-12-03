@@ -231,11 +231,13 @@ fn test_privacypass_blind_vouchers() {
     let (blind_req, state) = blind_privacy_pass_voucher(&issuer_pk, &challenge).unwrap();
 
     let state_id = Uuid::new_v4().to_string();
-    session.store_blinding_state(state_id.clone(), state, challenge.clone(), 1_000);
+    let issuer_fp = rsa_public_key_fingerprint(&issuer_pk).unwrap();
+    session.store_blinding_state(state_id.clone(), state, challenge.clone(), issuer_fp, 1_000);
 
     let blind_resp = blind_sign_privacy_pass_voucher(&issuer_sk, &blind_req).unwrap();
 
-    let (stored_state, stored_chal) = session.take_blinding_state(&state_id).unwrap();
+    let (stored_state, stored_chal, stored_fp) = session.take_blinding_state(&state_id).unwrap();
+    assert_eq!(stored_fp, issuer_fp);
     let unblinded =
         unblind_privacy_pass_voucher(&issuer_pk, &stored_chal, stored_state, &blind_resp).unwrap();
 
@@ -569,8 +571,9 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
     let res_client: serde_json::Value =
         serde_json::from_str(&dispatch_enclave_rpc(&verify_client_req.to_string())).unwrap();
     assert_eq!(res_client["ok"], true);
-    assert_eq!(res_client["data"]["valid"], true);
-    assert!(res_client["data"]["hmac_verified"].is_null());
+    assert_eq!(res_client["data"]["valid"], false);
+    assert_eq!(res_client["data"]["commitment_valid"], true);
+    assert_eq!(res_client["data"]["hmac_verified"], false);
 
     let lock_req = serde_json::json!({ "id": "17", "cmd": "lock", "payload": {} });
     let res_json = dispatch_enclave_rpc(&lock_req.to_string());
@@ -1363,7 +1366,7 @@ fn unlock_raw_validates_epoch_bounds_and_type() {
 fn sec36_openmls_output_debug_redacts_secrets() {
     use elektrine_wasm::openmls_engine::{
         OpenMlsCommitOutput, OpenMlsEncryptedMessageOutput, OpenMlsIdentityOutput,
-        OpenMlsProcessedOutput,
+        OpenMlsMemberInfo, OpenMlsProcessedOutput,
     };
 
     let id_out = OpenMlsIdentityOutput {
@@ -1386,6 +1389,10 @@ fn sec36_openmls_output_debug_redacts_secrets() {
         export_app_key_b64: "SECRET-APP-KEY".into(),
         export_epoch_secret_b64: "SECRET-EPOCH-KEY".into(),
         member_device_ids: vec!["dev1".into()],
+        members: vec![OpenMlsMemberInfo {
+            device_id: "dev1".into(),
+            signature_pk_b64: "pub".into(),
+        }],
         state_b64: "SECRET-STATE-2".into(),
     };
     let commit_dbg = format!("{commit_out:?}");
@@ -1403,7 +1410,12 @@ fn sec36_openmls_output_debug_redacts_secrets() {
         export_epoch_secret_b64: Some("SECRET-PROC-EPOCH".into()),
         plaintext_b64: Some("SECRET-PLAINTEXT".into()),
         sender_device_id: Some("dev1".into()),
+        sender_signature_pk_b64: Some("pub".into()),
         member_device_ids: vec!["dev1".into()],
+        members: vec![OpenMlsMemberInfo {
+            device_id: "dev1".into(),
+            signature_pk_b64: "pub".into(),
+        }],
         state_b64: "SECRET-STATE-3".into(),
     };
     let proc_dbg = format!("{proc_out:?}");
@@ -1422,4 +1434,352 @@ fn sec36_openmls_output_debug_redacts_secrets() {
     let enc_dbg = format!("{enc_out:?}");
     assert!(!enc_dbg.contains("SECRET-MSG-BYTES"));
     assert!(!enc_dbg.contains("SECRET-STATE-4"));
+}
+
+#[test]
+fn audit_med13_binary_seal_enforces_floor_cap_and_low9_kind_validation() {
+    let epoch1 = KeyEpoch::new(1).unwrap();
+    let sk =
+        elektrine_core::HybridSecretKeyBundle::from_raw_keys(epoch1, &[0x11u8; 32], &[0x22u8; 64])
+            .unwrap();
+
+    // MED-13: floor > MAX_HYBRID_SEAL_FLOOR must fail with InvalidPayload
+    let over_cap = seal_mailbox_hybrid_v4_binary_wasm(
+        1,
+        sk.x25519_public_key(),
+        sk.mlkem768_encapsulation_key(),
+        "message",
+        (MAX_HYBRID_SEAL_FLOOR as u32) + 1,
+        b"hi".to_vec(),
+    );
+    assert_eq!(over_cap[0], 0u8);
+    assert_eq!(&over_cap[1..], b"InvalidPayload");
+
+    // LOW-9: kind with JSON injection characters must be rejected in binary FFI
+    for bad_kind in ["", "msg\",\"evil\":1", "msg\n", "bad space", "a{b}"] {
+        let res = seal_mailbox_hybrid_v4_binary_wasm(
+            1,
+            sk.x25519_public_key(),
+            sk.mlkem768_encapsulation_key(),
+            bad_kind,
+            2048,
+            b"hi".to_vec(),
+        );
+        assert_eq!(res[0], 0u8, "kind '{bad_kind}' should be rejected");
+        assert_eq!(&res[1..], b"InvalidPayload");
+
+        let ures = unseal_mailbox_hybrid_v4_binary_wasm(
+            vec![0x11u8; 32],
+            vec![0x22u8; 64],
+            b"dummy",
+            bad_kind,
+        );
+        assert_eq!(ures[0], 0u8, "unseal kind '{bad_kind}' should be rejected");
+        assert_eq!(&ures[1..], b"InvalidPayload");
+    }
+}
+
+#[test]
+fn audit_med15_med16_med18_low9_rpc_regressions() {
+    use elektrine_core::{blind_sign_privacy_pass_voucher, generate_rsa_2048_spki_keypair};
+
+    let _lock = TEST_DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = dispatch_enclave_rpc(r#"{"id":"a_lock0","cmd":"lock","payload":{}}"#);
+
+    // MED-15: unlock_raw rejects all-zero account_uuid
+    let zero_unlock: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "med15_zero",
+            "cmd": "unlock_raw",
+            "payload": {
+                "account_uuid": "00000000-0000-0000-0000-000000000000",
+                "mvk_b64": encode_base64(&[0x55u8; 32]),
+                "epoch": 1
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(zero_unlock["ok"], false);
+    assert_eq!(zero_unlock["code"], "InvalidPayload");
+
+    // Unlock with explicit account UUID
+    let acct_uuid = "11111111-2222-4333-8444-555555555555";
+    let ok_unlock: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "med15_ok",
+            "cmd": "unlock_raw",
+            "payload": {
+                "account_uuid": acct_uuid,
+                "mvk_b64": encode_base64(&[0x55u8; 32]),
+                "epoch": 1
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(ok_unlock["ok"], true);
+
+    // MED-15: empty or "default" scope bypass on get_public_bundle is rejected
+    for bad_scope in [
+        "",
+        "default",
+        "00000000-0000-0000-0000-000000000000",
+        "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    ] {
+        let res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "med15_scope",
+                "cmd": "get_public_bundle",
+                "payload": { "epoch": 1, "account_id": bad_scope }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(res["ok"], false, "scope '{bad_scope}' must be rejected");
+        assert_eq!(res["code"], "InvalidPayload");
+    }
+
+    // MED-18: case-insensitive hex decoding & explicit utf8 object & required epoch
+    assert_eq!(
+        decode_hex("DEADBEEF").unwrap(),
+        vec![0xDE, 0xAD, 0xBE, 0xEF]
+    );
+    assert_eq!(
+        decode_hex_fixed::<4>("DeAdBeEf").unwrap(),
+        [0xDE, 0xAD, 0xBE, 0xEF]
+    );
+    assert_eq!(
+        parse_plaintext_or_base64(&serde_json::json!({"utf8": "base64:not-actually-b64"})).unwrap(),
+        b"base64:not-actually-b64"
+    );
+    // "base64:" prefix must NOT silently decode as hex
+    assert!(parse_bytes_fixed::<32>(&format!("base64:{}", "aa".repeat(32))).is_err());
+
+    // Missing epoch on import_mailbox_hybrid_key must fail
+    let missing_ep_imp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "med18_imp",
+            "cmd": "import_mailbox_hybrid_key",
+            "payload": {
+                "x25519_priv": encode_base64(&[0x11u8; 32]),
+                "mlkem_dk": encode_base64(&[0x22u8; 64])
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(missing_ep_imp["ok"], false);
+    assert_eq!(missing_ep_imp["code"], "InvalidPayload");
+
+    // Missing epoch on seal_mailbox_hybrid (raw keys) must fail
+    let pub_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({"id": "med18_pk", "cmd": "get_public_bundle", "payload": {"epoch": 1}})
+            .to_string(),
+    ))
+    .unwrap();
+    let missing_ep_seal: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "med18_seal",
+            "cmd": "seal_mailbox_hybrid",
+            "payload": {
+                "x25519_pk": pub_res["data"]["x25519_pk"],
+                "mlkem768_ek": pub_res["data"]["mlkem768_ek"],
+                "plaintext": "hello",
+                "kind": "message"
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(missing_ep_seal["ok"], false);
+    assert_eq!(missing_ep_seal["code"], "InvalidPayload");
+
+    // LOW-9: invalid kind rejected in seal_mailbox_hybrid RPC
+    let bad_kind_rpc: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "low9_kind",
+            "cmd": "seal_mailbox_hybrid",
+            "payload": {
+                "epoch": 1,
+                "x25519_pk": pub_res["data"]["x25519_pk"],
+                "mlkem768_ek": pub_res["data"]["mlkem768_ek"],
+                "plaintext": "hello",
+                "kind": "msg\",\"injected\":true"
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(bad_kind_rpc["ok"], false);
+    assert_eq!(bad_kind_rpc["code"], "InvalidPayload");
+
+    // LOW-9: blind_rsa_token binds issuer_pk fingerprint & rejects direct r_inv
+    let (rsa_sk1, rsa_pem1) = generate_rsa_2048_spki_keypair().unwrap();
+    let (_rsa_sk2, rsa_pem2) = generate_rsa_2048_spki_keypair().unwrap();
+    let spki1: String = rsa_pem1
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let spki2: String = rsa_pem2
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+
+    let blind_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "low9_blind",
+            "cmd": "blind_rsa_token",
+            "payload": {
+                "issuer_pk_der": spki1,
+                "token": encode_base64(&[0x33u8; 32])
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(blind_res["ok"], true);
+    let blinded_b64 = blind_res["data"]["blinded_token"].as_str().unwrap();
+    let state_id = blind_res["data"]["blinding_state_id"].as_str().unwrap();
+    let blind_sig = blind_sign_privacy_pass_voucher(
+        &rsa_sk1,
+        &elektrine_core::BlindedVoucherRequest {
+            blinded_msg: decode_base64(blinded_b64).unwrap(),
+        },
+    )
+    .unwrap();
+
+    // Wrong issuer_pk_der must be rejected
+    let wrong_issuer: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "low9_wrong_issuer",
+            "cmd": "unblind_rsa_token",
+            "payload": {
+                "issuer_pk_der": spki2,
+                "blind_sig": encode_base64(&blind_sig.blind_sig),
+                "blinding_state_id": state_id
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(wrong_issuer["ok"], false);
+    assert_eq!(wrong_issuer["code"], "InvalidPayload");
+
+    // Raw r_inv without blinding_state_id must be rejected
+    let raw_rinv: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "low9_raw_rinv",
+            "cmd": "unblind_rsa_token",
+            "payload": {
+                "issuer_pk_der": spki1,
+                "blind_sig": encode_base64(&blind_sig.blind_sig),
+                "r_inv": encode_base64(&[0x01u8; 256]),
+                "em": encode_base64(&[0x02u8; 256])
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(raw_rinv["ok"], false);
+    assert_eq!(raw_rinv["code"], "InvalidPayload");
+
+    // HIGH-15 + MED-17 via JSON-RPC: unlocked enclave seals OpenMLS state_b64 transparently
+    let om_init: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "om_init",
+            "cmd": "openmls_init_identity",
+            "payload": { "device_id": "dev-sealed-rpc" }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(om_init["ok"], true);
+    let sealed_state = om_init["data"]["state_b64"].as_str().unwrap();
+    assert!(
+        elektrine_wasm::openmls_engine::is_sealed_snapshot_b64(sealed_state),
+        "unlocked enclave must AEAD-seal exported OpenMLS state_b64"
+    );
+    let om_create: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "om_create",
+            "cmd": "openmls_create_group",
+            "payload": { "device_id": "dev-sealed-rpc", "group_id": "conv:rpc-2phase" }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(om_create["ok"], true);
+    assert_eq!(om_create["data"]["members"].as_array().unwrap().len(), 1);
+
+    let om_stage: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "om_stage",
+            "cmd": "openmls_stage_commit",
+            "payload": {
+                "device_id": "dev-sealed-rpc",
+                "group_id": "conv:rpc-2phase",
+                "force_update": true
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(om_stage["ok"], true);
+    assert_eq!(om_stage["data"]["pending"], true);
+
+    let om_merge: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "om_merge",
+            "cmd": "openmls_merge_pending_commit",
+            "payload": { "group_id": "conv:rpc-2phase" }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(om_merge["ok"], true);
+    assert_eq!(om_merge["data"]["epoch"], 1);
+
+    // Plaintext unsealed snapshot must be rejected while unlocked (seal_ctx active)
+    let mut unsealed_eng = elektrine_wasm::openmls_engine::OpenMlsEngine::new();
+    let unsealed_id = unsealed_eng
+        .init_identity("dev-unsealed-rpc", Some("pq"), None)
+        .unwrap();
+    let plain_imp_unlocked: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "om_plain_unlocked_imp",
+            "cmd": "openmls_import_state",
+            "payload": { "state_b64": unsealed_id.state_b64 }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(plain_imp_unlocked["ok"], false);
+    assert_eq!(plain_imp_unlocked["code"], "InvalidPayload");
+
+    let plain_init_unlocked: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "om_plain_unlocked_init",
+            "cmd": "openmls_init_identity",
+            "payload": { "device_id": "dev-unsealed-rpc", "state_b64": unsealed_id.state_b64 }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(plain_init_unlocked["ok"], false);
+    assert_eq!(plain_init_unlocked["code"], "InvalidPayload");
+
+    // Lock enclave -> importing sealed OpenMLS snapshot must fail with EnclaveLocked
+    let _ = dispatch_enclave_rpc(r#"{"id":"a_lock1","cmd":"lock","payload":{}}"#);
+    let locked_imp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "om_locked_imp",
+            "cmd": "openmls_import_state",
+            "payload": { "state_b64": sealed_state }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(locked_imp["ok"], false);
+    assert_eq!(locked_imp["code"], "EnclaveLocked");
 }

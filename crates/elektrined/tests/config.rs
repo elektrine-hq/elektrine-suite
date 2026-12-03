@@ -182,6 +182,7 @@ fn kt_witness_flags_and_verify_release_subcommand_parsing() {
             pubkey: Some(w1_b64),
             pq_sig: Some(PathBuf::from("/tmp/SHA256SUMS.mldsa65.sig")),
             pq_pubkey: Some("/tmp/release-key.mldsa65.pub".to_string()),
+            allow_classical_only: false,
         }
     );
 

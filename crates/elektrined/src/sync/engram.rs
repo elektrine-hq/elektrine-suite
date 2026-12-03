@@ -94,6 +94,23 @@ pub fn engram_seal_note_envelope(
     body: &str,
     tags: &[String],
 ) -> Result<serde_json::Value, String> {
+    engram_seal_note_envelope_with_context(engram_key, title, body, tags, None, None, "content")
+}
+
+pub fn engram_seal_note_envelope_with_context(
+    engram_key: &[u8; 32],
+    title: &str,
+    body: &str,
+    tags: &[String],
+    user_id: Option<u64>,
+    source_id: Option<&str>,
+    field: &str,
+) -> Result<serde_json::Value, String> {
+    let field_name = if field.trim().is_empty() {
+        "content"
+    } else {
+        field.trim()
+    };
     let payload = serde_json::json!({
         "v": 1,
         "title": title,
@@ -105,7 +122,30 @@ pub fn engram_seal_note_envelope(
         "outgoing_links": []
     });
     let plaintext = serde_json::to_vec(&payload).map_err(|e| format!("engram_json_err: {e}"))?;
-    let aad = serde_json::json!({ "purpose": "elektrine-engram-source" });
+    let (aad, aad_bound) = match (user_id, source_id.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(uid), Some(rid)) => (
+            serde_json::json!({
+                "field": field_name,
+                "purpose": "engram",
+                "rid": rid,
+                "uid": uid,
+                "v": 3
+            }),
+            true,
+        ),
+        (Some(uid), None) => (
+            serde_json::json!({
+                "field": field_name,
+                "purpose": "elektrine-engram-source",
+                "uid": uid.to_string()
+            }),
+            false,
+        ),
+        (None, _) => (
+            serde_json::json!({ "purpose": "elektrine-engram-source" }),
+            false,
+        ),
+    };
     let env = crate::crypto::envelope::envelope_v3_encrypt(engram_key, &plaintext, &aad, Some(512))
         .map_err(|e| format!("engram_encrypt_err: {e}"))?;
     let mut val = serde_json::to_value(&env).map_err(|e| format!("engram_env_json_err: {e}"))?;
@@ -114,6 +154,9 @@ pub fn engram_seal_note_envelope(
             "label".to_string(),
             serde_json::Value::String("engram".to_string()),
         );
+        if aad_bound {
+            obj.insert("aad_bound".to_string(), serde_json::Value::Bool(true));
+        }
     }
     Ok(val)
 }
@@ -125,8 +168,12 @@ pub fn engram_open_note_envelope(
     source_id: Option<&str>,
 ) -> Option<(String, String, Vec<String>)> {
     let env: crate::crypto::envelope::EnvelopeV3 = serde_json::from_value(raw_env.clone()).ok()?;
+    let strictly_bound = raw_env
+        .get("aad_bound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut candidate_aads: Vec<serde_json::Value> = Vec::new();
-    if let (Some(uid), Some(rid)) = (user_id, source_id) {
+    if let (Some(uid), Some(rid)) = (user_id, source_id.map(str::trim).filter(|s| !s.is_empty())) {
         candidate_aads.push(serde_json::json!({
             "field": "content",
             "purpose": "engram",
@@ -135,14 +182,16 @@ pub fn engram_open_note_envelope(
             "v": 3
         }));
     }
-    if let Some(uid) = user_id {
-        candidate_aads.push(serde_json::json!({
-            "field": "content",
-            "purpose": "elektrine-engram-source",
-            "uid": uid.to_string()
-        }));
+    if !strictly_bound {
+        if let Some(uid) = user_id {
+            candidate_aads.push(serde_json::json!({
+                "field": "content",
+                "purpose": "elektrine-engram-source",
+                "uid": uid.to_string()
+            }));
+        }
+        candidate_aads.push(serde_json::json!({ "purpose": "elektrine-engram-source" }));
     }
-    candidate_aads.push(serde_json::json!({ "purpose": "elektrine-engram-source" }));
 
     for aad in &candidate_aads {
         if let Ok(plain) = crate::crypto::envelope::envelope_v3_decrypt(engram_key, &env, aad)
@@ -260,20 +309,18 @@ pub(super) async fn ensure_remote_engram_project(
     }
 
     let payload = if let Some(sk) = subkeys {
+        let uid = user_id
+            .ok_or_else(|| "missing_authenticated_user_id_for_engram_project".to_string())?;
         let pub_id = uuid::Uuid::new_v4().simple().to_string();
         let plain = serde_json::to_vec(&serde_json::json!({ "name": project_name }))
             .map_err(|e| format!("engram_project_json_err: {e}"))?;
-        let aad = if let Some(uid) = user_id {
-            serde_json::json!({
-                "field": "project",
-                "purpose": "engram",
-                "rid": pub_id,
-                "uid": uid,
-                "v": 3
-            })
-        } else {
-            serde_json::json!({ "purpose": "elektrine-engram-project" })
-        };
+        let aad = serde_json::json!({
+            "field": "project",
+            "purpose": "engram",
+            "rid": pub_id,
+            "uid": uid,
+            "v": 3
+        });
         let env =
             crate::crypto::envelope::envelope_v3_encrypt(&sk.engram_key, &plain, &aad, Some(512))
                 .map_err(|e| format!("engram_project_enc_err: {e}"))?;
@@ -359,9 +406,27 @@ pub(super) async fn flush_outbound_engram_put(
         .cloned();
 
     let source_payload = if let Some(sk) = subkeys {
-        let sealed_content = engram_seal_note_envelope(&sk.engram_key, &title, &body, &tags)?;
+        let uid =
+            user_id.ok_or_else(|| "missing_authenticated_user_id_for_engram_note".to_string())?;
+        let sealed_content = engram_seal_note_envelope_with_context(
+            &sk.engram_key,
+            &title,
+            &body,
+            &tags,
+            Some(uid),
+            existing_id.as_deref(),
+            "content",
+        )?;
         let title_trimmed: String = title.chars().take(255).collect();
-        let sealed_title = engram_seal_note_envelope(&sk.engram_key, &title_trimmed, "", &[])?;
+        let sealed_title = engram_seal_note_envelope_with_context(
+            &sk.engram_key,
+            &title_trimmed,
+            "",
+            &[],
+            Some(uid),
+            existing_id.as_deref(),
+            "title",
+        )?;
         let mut obj = serde_json::json!({
             "source_type": "markdown",
             "content_format": "markdown",

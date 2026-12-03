@@ -120,6 +120,7 @@ pub enum CliAction {
         pubkey: Option<String>,
         pq_sig: Option<PathBuf>,
         pq_pubkey: Option<String>,
+        allow_classical_only: bool,
     },
     PrintHelp,
     PrintVersion,
@@ -669,6 +670,7 @@ impl Config {
         let mut pubkey: Option<String> = None;
         let mut pq_sig: Option<PathBuf> = None;
         let mut pq_pubkey: Option<String> = None;
+        let mut allow_classical_only = false;
 
         let mut i = 0;
         while i < sub_args.len() {
@@ -676,6 +678,9 @@ impl Config {
                 "-h" | "--help" => {
                     cfg.action = CliAction::PrintHelp;
                     return Ok(cfg);
+                }
+                "--allow-classical-only" => {
+                    allow_classical_only = true;
                 }
                 "--sums" => {
                     i += 1;
@@ -742,6 +747,7 @@ impl Config {
             pubkey,
             pq_sig,
             pq_pubkey,
+            allow_classical_only,
         };
         Ok(cfg)
     }

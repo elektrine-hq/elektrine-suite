@@ -32,14 +32,65 @@ impl ElektrineApiClient {
         Ok(info)
     }
 
+    fn load_pinned_pq_opaque_pk(&self) -> Result<Option<[u8; XWING_PUBLIC_KEY_LEN]>, String> {
+        if let Some(ref dir) = self.trust_state_dir {
+            let persisted = crate::keychain::load_daemon_pq_opaque_pins(dir).map_err(|e| {
+                format!("pq_opaque_pin_store_error: failed to load persisted PQ-OPAQUE pins: {e}")
+            })?;
+            if let Some(pk_b64) = persisted.get(&self.base_url) {
+                let raw = BASE64_STANDARD.decode(pk_b64.trim()).map_err(|e| {
+                    format!(
+                        "pq_opaque_pin_store_error: corrupted pin base64 for {}: {e}",
+                        self.base_url
+                    )
+                })?;
+                let arr: [u8; XWING_PUBLIC_KEY_LEN] = raw.try_into().map_err(|_| {
+                    format!(
+                        "pq_opaque_pin_store_error: corrupted pin length for {}",
+                        self.base_url
+                    )
+                })?;
+                return Ok(Some(arr));
+            }
+            return Ok(None);
+        }
+
+        let pinned = observed_pq_opaque_pks()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&self.base_url).copied());
+        Ok(pinned)
+    }
+
+    fn store_pinned_pq_opaque_pk(&self, pk: &[u8; XWING_PUBLIC_KEY_LEN]) -> Result<(), String> {
+        let encoded = BASE64_STANDARD.encode(pk);
+        if let Some(ref dir) = self.trust_state_dir {
+            let mut persisted = crate::keychain::load_daemon_pq_opaque_pins(dir)?;
+            persisted.insert(self.base_url.clone(), encoded);
+            crate::keychain::save_daemon_pq_opaque_pins(dir, &persisted)?;
+            return Ok(());
+        }
+
+        if let Ok(mut map) = observed_pq_opaque_pks().lock() {
+            map.insert(self.base_url.clone(), *pk);
+        }
+        let daemon_dir = default_pq_opaque_pins_dir()
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(dir) = daemon_dir {
+            let mut persisted = crate::keychain::load_daemon_pq_opaque_pins(&dir)?;
+            persisted.insert(self.base_url.clone(), encoded);
+            crate::keychain::save_daemon_pq_opaque_pins(&dir, &persisted)?;
+        }
+        Ok(())
+    }
+
     pub async fn fetch_opaque_server_xwing_pk_checked(
         &self,
     ) -> Result<Option<[u8; XWING_PUBLIC_KEY_LEN]>, String> {
         let url = format!("{}/api/auth/opaque/params", self.base_url);
-        let pinned_pk = observed_pq_opaque_pks()
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&self.base_url).copied());
+        let pinned_pk = self.load_pinned_pq_opaque_pk()?;
 
         let resp = match self.http.get(&url).send().await {
             Ok(r) => r,
@@ -146,9 +197,23 @@ impl ElektrineApiClient {
             }
         };
 
-        if let Ok(mut map) = observed_pq_opaque_pks().lock() {
-            map.insert(self.base_url.clone(), pk);
+        if let Some(expected) = pinned_pk {
+            if !bool::from(expected.ct_eq(&pk)) {
+                eprintln!(
+                    "elektrined security error: PQ-OPAQUE server X-Wing public key mismatch for {}",
+                    self.base_url
+                );
+                return Err(format!(
+                    "pq_opaque_key_mismatch: server X-Wing public key for {} changed from previously pinned key",
+                    self.base_url
+                ));
+            }
+            return Ok(Some(pk));
         }
+
+        self.store_pinned_pq_opaque_pk(&pk).map_err(|e| {
+            format!("pq_opaque_pin_persist_failed: failed to persist observed PQ-OPAQUE key: {e}")
+        })?;
         Ok(Some(pk))
     }
 
@@ -411,7 +476,7 @@ impl ElektrineApiClient {
             .ok()
             .map(|d| d.as_secs());
 
-        verify_checkpoint_with_witnesses(
+        let cp = verify_checkpoint_with_witnesses(
             &note_text,
             expected_origin,
             &pub_bytes,
@@ -419,7 +484,56 @@ impl ElektrineApiClient {
             quorum,
             now_unix_sec,
         )
-        .map_err(|e| format!("kt_verification_failed: {e}"))
+        .map_err(|e| format!("kt_verification_failed: {e}"))?;
+
+        if let Some(ref dir) = self.trust_state_dir {
+            let trimmed_pub = trusted_pubkey_b64.trim();
+            let existing_opt = crate::keychain::load_daemon_kt_state(dir)
+                .map_err(|e| format!("kt_state_load_failed: {e}"))?;
+            let mut next_state = match existing_opt {
+                Some(existing)
+                    if existing.origin == expected_origin
+                        && existing.log_key_b64.trim() == trimmed_pub =>
+                {
+                    if existing.witness_quorum > 0 && quorum < existing.witness_quorum {
+                        return Err(format!(
+                            "kt_witness_quorum_downgrade_blocked: active witness quorum {} is lower than persisted quorum {}",
+                            quorum, existing.witness_quorum
+                        ));
+                    }
+                    self.verify_kt_checkpoint_advance(existing.tree_size, &existing.root_hash, &cp)
+                        .await?;
+                    let mut updated = existing;
+                    updated.tree_size = cp.tree_size;
+                    updated.root_hash = cp.root_hash.clone();
+                    updated.witness_quorum = quorum;
+                    updated.witness_keys = witnesses
+                        .iter()
+                        .map(|w| format!("{}:{}", w.name, BASE64_STANDARD.encode(w.public_key)))
+                        .collect();
+                    updated
+                }
+                _ => crate::keychain::PersistedKtState {
+                    origin: expected_origin.to_string(),
+                    log_key_b64: trimmed_pub.to_string(),
+                    tree_size: cp.tree_size,
+                    root_hash: cp.root_hash.clone(),
+                    witness_quorum: quorum,
+                    witness_keys: witnesses
+                        .iter()
+                        .map(|w| format!("{}:{}", w.name, BASE64_STANDARD.encode(w.public_key)))
+                        .collect(),
+                    recipients: HashMap::new(),
+                },
+            };
+            // Ensure root_hash/tree_size always reflect the verified checkpoint.
+            next_state.tree_size = cp.tree_size;
+            next_state.root_hash = cp.root_hash.clone();
+            crate::keychain::save_daemon_kt_state(dir, &next_state)
+                .map_err(|e| format!("kt_state_persist_failed: {e}"))?;
+        }
+
+        Ok(cp)
     }
 
     pub async fn verify_kt_checkpoint_advance(
@@ -698,7 +812,11 @@ impl ElektrineApiClient {
             )
         };
 
-        let b_bytes = decode_hex_bytes(&challenge.b_pub_hex)?;
+        let b_hex_trimmed = challenge.b_pub_hex.trim();
+        if b_hex_trimmed.is_empty() || b_hex_trimmed.len() > N_LEN * 2 {
+            return Err("invalid_srp_server_public_key_length".to_string());
+        }
+        let b_bytes = decode_hex_bytes(b_hex_trimmed)?;
         let b_pub = BigUint::from_bytes_be(&b_bytes);
         let legacy_n = get_legacy_n();
         let n = if challenge.group.as_deref() == Some("rfc5054-4096")
@@ -1097,6 +1215,12 @@ pub fn extract_recipient_keys_map(
         .or_else(|| val.as_object())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VerifiedKtProof {
+    pub(super) position: u64,
+    pub(super) leaf_timestamp_ms: u64,
+}
+
 pub(super) fn verify_kt_proof_response(
     proof_val: &serde_json::Value,
     addr: &str,
@@ -1104,11 +1228,17 @@ pub(super) fn verify_kt_proof_response(
     expected_fp_bytes: &[u8],
     expected_tree_size: u64,
     expected_root_b64: &str,
-) -> Result<(), String> {
+) -> Result<VerifiedKtProof, String> {
     let root_obj = proof_val
         .get("proof")
         .filter(|v| v.is_object())
         .unwrap_or(proof_val);
+
+    if root_obj.get("revoked").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(format!(
+            "kt_recipient_key_revoked: proof marks key for {addr} as revoked"
+        ));
+    }
 
     let leaf_b64 = root_obj
         .get("leaf")
@@ -1118,9 +1248,11 @@ pub(super) fn verify_kt_proof_response(
         format!("kt_recipient_key_verification_failed: invalid leaf base64 for {addr}")
     })?;
 
-    verify_kt_leaf(&leaf_bytes, addr, expected_kind, expected_fp_bytes).map_err(|e| {
-        format!("kt_recipient_key_verification_failed: leaf mismatch for {addr}: {e}")
-    })?;
+    let leaf_timestamp_ms =
+        verify_kt_leaf_with_timestamp(&leaf_bytes, addr, expected_kind, expected_fp_bytes)
+            .map_err(|e| {
+                format!("kt_recipient_key_verification_failed: leaf mismatch for {addr}: {e}")
+            })?;
 
     let position = root_obj
         .get("position")
@@ -1129,6 +1261,13 @@ pub(super) fn verify_kt_proof_response(
         .ok_or_else(|| {
             format!("kt_recipient_key_verification_failed: missing position for {addr}")
         })?;
+    if let Some(latest_pos) = root_obj.get("latest_position").and_then(|v| v.as_u64())
+        && latest_pos > position
+    {
+        return Err(format!(
+            "kt_recipient_key_stale: proof position {position} is older than latest_position {latest_pos} for {addr}"
+        ));
+    }
     let proof_size = root_obj
         .get("size")
         .or_else(|| root_obj.get("tree_size"))
@@ -1165,5 +1304,10 @@ pub(super) fn verify_kt_proof_response(
     )
     .map_err(|e| {
         format!("kt_recipient_key_verification_failed: invalid inclusion proof for {addr}: {e}")
+    })?;
+
+    Ok(VerifiedKtProof {
+        position,
+        leaf_timestamp_ms,
     })
 }

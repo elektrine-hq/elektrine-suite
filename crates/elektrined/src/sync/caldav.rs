@@ -121,11 +121,6 @@ pub(super) async fn sync_inbound_calendar_item_for_slug(
         .unwrap_or_default();
     let inline_env = raw_env_val.and_then(parse_envelope_v3_value);
 
-    let uid_num = ctx
-        .user_id
-        .or_else(|| item.get("user_id").and_then(|v| v.as_u64()))
-        .unwrap_or(1);
-
     let external_rids: Vec<&str> = [&uid_field, &public_id, &bare_id, &raw_id, rid_stem]
         .into_iter()
         .map(|s| s.trim())
@@ -140,8 +135,10 @@ pub(super) async fn sync_inbound_calendar_item_for_slug(
     };
 
     let resolved_ical = if let (Some(env), Some(sk)) = (inline_env, ctx.subkeys) {
-        decrypt_calendar_envelope(&sk.cal_key, &env, uid_num, &candidate_rids)
-            .map(|plain| ensure_icalendar_payload(&plain, rid_stem))
+        ctx.user_id.and_then(|uid_num| {
+            decrypt_calendar_envelope(&sk.cal_key, &env, uid_num, &candidate_rids)
+                .map(|plain| ensure_icalendar_payload(&plain, rid_stem))
+        })
     } else if ctx.subkeys.is_some() {
         None
     } else if let Some(ical) = inline_ical {
@@ -483,8 +480,15 @@ pub(super) async fn sync_calendars_via_api(
     };
     ctx.state.write().await.calendar_api_available = true;
 
-    let uid_num = ctx.user_id.unwrap_or(1);
     let cal_key = ctx.subkeys.map(|s| &s.cal_key);
+    let uid_num = if cal_key.is_some() {
+        let Some(uid) = ctx.user_id else {
+            return false;
+        };
+        uid
+    } else {
+        ctx.user_id.unwrap_or(0)
+    };
     let default_idx = calendars
         .iter()
         .position(|c| c.get("is_default").and_then(|v| v.as_bool()) == Some(true))
@@ -1250,17 +1254,9 @@ pub(super) fn decrypt_calendar_envelope(
             "v": 3
         }));
     }
-    aads.push(serde_json::json!({
-        "purpose": "calendar-event",
-        "uid": uid_num,
-        "v": 3
-    }));
-    aads.push(serde_json::json!({
-        "field": "event",
-        "purpose": "calendar",
-        "uid": uid_num,
-        "v": 3
-    }));
+    if aads.is_empty() {
+        return None;
+    }
 
     for aad in &aads {
         if let Ok(bytes) = envelope_v3_decrypt(cal_key, env, aad)
@@ -1428,16 +1424,31 @@ pub(super) fn json_event_to_ical(val: &serde_json::Value, fallback_uid: &str) ->
                         .collect();
                     params.push(format!("CN=\"{safe_cn}\""));
                 }
-                let partstat = att
+                let partstat = match att
                     .get("partstat")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("NEEDS-ACTION");
-                let role = att
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .as_deref()
+                {
+                    Some("NEEDS-ACTION") => "NEEDS-ACTION",
+                    Some("ACCEPTED") => "ACCEPTED",
+                    Some("DECLINED") => "DECLINED",
+                    Some("TENTATIVE") => "TENTATIVE",
+                    Some("DELEGATED") => "DELEGATED",
+                    _ => "NEEDS-ACTION",
+                };
+                let role = match att
                     .get("role")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("REQ-PARTICIPANT");
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .as_deref()
+                {
+                    Some("CHAIR") => "CHAIR",
+                    Some("REQ-PARTICIPANT") => "REQ-PARTICIPANT",
+                    Some("OPT-PARTICIPANT") => "OPT-PARTICIPANT",
+                    Some("NON-PARTICIPANT") => "NON-PARTICIPANT",
+                    _ => "REQ-PARTICIPANT",
+                };
                 params.push(format!("PARTSTAT={partstat}"));
                 params.push(format!("ROLE={role}"));
                 if att.get("rsvp").and_then(|v| v.as_bool()) == Some(true) {

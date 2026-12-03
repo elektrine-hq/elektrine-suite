@@ -109,6 +109,25 @@ pub fn unseal_cas_chunk_binary_wasm(
     }
 }
 
+pub const MAX_HYBRID_SEAL_FLOOR: usize = 16 * 1024 * 1024;
+
+pub fn validate_mailbox_kind(kind: &str) -> Result<&str, EnclaveError> {
+    if kind.is_empty() || kind.len() > 64 {
+        return Err(EnclaveError::InvalidPayload(
+            "Mailbox kind must be 1..=64 ASCII characters".to_string(),
+        ));
+    }
+    if !kind
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(EnclaveError::InvalidPayload(
+            "Mailbox kind contains forbidden characters".to_string(),
+        ));
+    }
+    Ok(kind)
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn seal_mailbox_hybrid_v4_binary_wasm(
     epoch: u8,
@@ -118,7 +137,11 @@ pub fn seal_mailbox_hybrid_v4_binary_wasm(
     floor: u32,
     mut plaintext: Vec<u8>,
 ) -> Vec<u8> {
-    if x25519_pk.len() != 32 || mlkem768_ek.len() != MLKEM768_EK_LEN {
+    if x25519_pk.len() != 32
+        || mlkem768_ek.len() != MLKEM768_EK_LEN
+        || (floor as usize) > MAX_HYBRID_SEAL_FLOOR
+        || validate_mailbox_kind(kind).is_err()
+    {
         zeroize_with_fence(&mut plaintext);
         let mut err = vec![0u8];
         err.extend_from_slice(b"InvalidPayload");
@@ -163,6 +186,13 @@ pub fn unseal_mailbox_hybrid_v4_binary_wasm(
     blob: &[u8],
     kind: &str,
 ) -> Vec<u8> {
+    if validate_mailbox_kind(kind).is_err() {
+        zeroize_with_fence(&mut x25519_sk);
+        zeroize_with_fence(&mut mlkem768_sk);
+        let mut err = vec![0u8];
+        err.extend_from_slice(b"InvalidPayload");
+        return err;
+    }
     let res = unseal_mailbox_hybrid_v4_with_raw_keys(&x25519_sk, &mlkem768_sk, blob, kind);
     zeroize_with_fence(&mut x25519_sk);
     zeroize_with_fence(&mut mlkem768_sk);

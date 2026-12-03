@@ -256,7 +256,16 @@ pub(super) async fn sync_daemon_locked(
 
     let had_outbound_or_mail_ops = !outbound_batch.is_empty() || !mail_ops_batch.is_empty();
 
-    let (server_url, tor_enabled, tor_proxy, kt_pub_opt, kt_origin, kt_witnesses, kt_quorum) = {
+    let (
+        server_url,
+        tor_enabled,
+        tor_proxy,
+        kt_pub_opt,
+        kt_origin,
+        kt_witnesses,
+        kt_quorum,
+        vault_path,
+    ) = {
         let c = config.read().await;
         (
             c.server_url.clone(),
@@ -266,6 +275,7 @@ pub(super) async fn sync_daemon_locked(
             c.trusted_kt_origin.clone(),
             c.trusted_kt_witnesses.clone(),
             c.kt_witness_quorum,
+            c.vault_path.clone(),
         )
     };
     let tor_iso_token = state.read().await.tor_isolation_token.clone();
@@ -299,6 +309,7 @@ pub(super) async fn sync_daemon_locked(
             tor_proxy,
             Some(&tor_iso_token),
         )
+        .map(|c| c.with_trust_state_dir(&vault_path))
         .and_then(|c| c.with_kt_witness_configs(&kt_witnesses, kt_quorum))
         {
             Ok(client) => {
@@ -2649,27 +2660,67 @@ pub(super) async fn try_decrypt_remote_mail_envelope(
                     .and_then(|s| serde_json::from_str::<EnvelopeV3>(s).ok())
             });
         if let Some(env) = env_parsed {
-            let uid_for_aad = user_id.unwrap_or(1);
-            let sym_purpose = if kind == "preview" {
-                "email-preview"
-            } else {
-                "email-headers"
+            let uid_for_aad = user_id?;
+            let sym_purpose = match kind {
+                "preview" => "email-preview",
+                "message" => "email-headers",
+                "attachment" => "email-attachment",
+                _ => return None,
             };
-            let aad_with_rid = serde_json::json!({
-                "purpose": sym_purpose,
-                "rid": email_id,
-                "uid": uid_for_aad,
-                "v": 3
-            });
-            let aad_sender = serde_json::json!({
-                "purpose": sym_purpose,
-                "uid": uid_for_aad,
-                "v": 3
-            });
-            if let Ok(plain) = envelope_v3_decrypt(&sk.email_key, &env, &aad_with_rid)
-                .or_else(|_| envelope_v3_decrypt(&sk.email_key, &env, &aad_sender))
+
+            let envelope_rid = enc_val
+                .get("rid")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let aad_ctx_rid = enc_val
+                .pointer("/aad_context/rid")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let expected_rid = if email_id.trim().is_empty() {
+                None
+            } else {
+                Some(email_id.trim())
+            };
+            if let (Some(exp), Some(er)) = (expected_rid, envelope_rid)
+                && exp != er
             {
-                return Some(plain);
+                return None;
+            }
+            if let (Some(exp), Some(ar)) = (expected_rid, aad_ctx_rid)
+                && exp != ar
+            {
+                return None;
+            }
+            if let (Some(er), Some(ar)) = (envelope_rid, aad_ctx_rid)
+                && er != ar
+            {
+                return None;
+            }
+            let effective_rid = expected_rid.or(envelope_rid).or(aad_ctx_rid);
+            let has_explicit_rid = envelope_rid.is_some() || aad_ctx_rid.is_some();
+
+            if let Some(rid) = effective_rid {
+                let aad_with_rid = serde_json::json!({
+                    "purpose": sym_purpose,
+                    "rid": rid,
+                    "uid": uid_for_aad,
+                    "v": 3
+                });
+                if let Ok(plain) = envelope_v3_decrypt(&sk.email_key, &env, &aad_with_rid) {
+                    return Some(plain);
+                }
+            }
+            if !has_explicit_rid {
+                let aad_sender = serde_json::json!({
+                    "purpose": sym_purpose,
+                    "uid": uid_for_aad,
+                    "v": 3
+                });
+                if let Ok(plain) = envelope_v3_decrypt(&sk.email_key, &env, &aad_sender) {
+                    return Some(plain);
+                }
             }
         }
     }

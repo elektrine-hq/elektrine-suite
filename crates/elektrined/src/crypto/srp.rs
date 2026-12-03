@@ -178,6 +178,10 @@ impl SrpClientSession {
         zeroize_biguint(&mut ux);
         let mut s_secret = base.modpow(&exp, n);
         zeroize_biguint(&mut exp);
+        if s_secret == zero {
+            zeroize_biguint(&mut s_secret);
+            return Err("invalid_shared_secret");
+        }
 
         let s_bytes = Zeroizing::new(i2osp(&s_secret, N_LEN));
         zeroize_biguint(&mut s_secret);

@@ -424,6 +424,20 @@ pub(super) fn has_json_content_type(headers: &HashMap<String, String>) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
+fn origin_authority_matches_loopback(raw_url: &str, expected_port: u16) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some(after_scheme) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let host_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let mut fake_headers = HashMap::new();
+    fake_headers.insert("host".to_string(), host_authority.to_string());
+    is_allowed_loopback_host(&fake_headers, expected_port)
+}
+
 pub(super) fn is_same_origin_post(headers: &HashMap<String, String>, expected_port: u16) -> bool {
     if let Some(sfs) = headers.get("sec-fetch-site") {
         let lower = sfs.trim().to_ascii_lowercase();
@@ -433,22 +447,17 @@ pub(super) fn is_same_origin_post(headers: &HashMap<String, String>, expected_po
     }
 
     if let Some(origin) = headers.get("origin") {
-        let trimmed = origin.trim();
-        if trimmed.eq_ignore_ascii_case("null") {
-            return false;
-        }
-        let Some(after_scheme) = trimmed.strip_prefix("http://") else {
-            return false;
-        };
-        let host_authority = after_scheme.split('/').next().unwrap_or("");
-        let mut fake_headers = HashMap::new();
-        fake_headers.insert("host".to_string(), host_authority.to_string());
-        if !is_allowed_loopback_host(&fake_headers, expected_port) {
-            return false;
-        }
+        return origin_authority_matches_loopback(origin, expected_port);
     }
 
-    true
+    if let Some(referer) = headers.get("referer") {
+        return origin_authority_matches_loopback(referer, expected_port);
+    }
+
+    // Mutating POST requests without Origin or Referer are rejected for browser sessions;
+    // only explicit non-browser local clients carrying the custom X-UI-Token or
+    // X-UI-Challenge-Proof header are allowed.
+    headers.contains_key("x-ui-token") || headers.contains_key("x-ui-challenge-proof")
 }
 
 pub(super) fn extract_csrf_cookie(headers: &HashMap<String, String>) -> Option<String> {
@@ -596,25 +605,24 @@ pub fn ensure_ui_auth_token_file(vault_path: &std::path::Path) -> std::io::Resul
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    std::fs::create_dir_all(vault_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(vault_path, std::fs::Permissions::from_mode(0o700));
-    }
+    crate::keychain::ensure_secure_dir(vault_path).map_err(std::io::Error::other)?;
 
     let token_path = vault_path.join("ui_auth.token");
-    if let Ok(existing) = std::fs::read_to_string(&token_path) {
-        let trimmed = existing.trim().to_string();
-        if trimmed.len() >= 32 {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+    match crate::keychain::read_owner_file(&token_path) {
+        Ok(raw_bytes) => {
+            let existing = Zeroizing::new(String::from_utf8_lossy(&raw_bytes).into_owned());
+            let trimmed = existing.trim().to_string();
+            if trimmed.len() >= 32 {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+                }
+                return Ok(trimmed);
             }
-            return Ok(trimmed);
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
     let mut rand_bytes = [0u8; 32];
@@ -622,46 +630,175 @@ pub fn ensure_ui_auth_token_file(vault_path: &std::path::Path) -> std::io::Resul
     let token = data_encoding::HEXLOWER.encode(&rand_bytes);
     rand_bytes.zeroize();
 
-    let tmp_path = vault_path.join(format!(".ui_auth.token.tmp.{}", uuid::Uuid::new_v4()));
-    let write_res: std::io::Result<()> = (|| {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            f.write_all(token.as_bytes())?;
-            f.write_all(b"\n")?;
-            f.sync_all()?;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp_path, format!("{token}\n"))?;
-        }
-        std::fs::rename(&tmp_path, &token_path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    let payload = Zeroizing::new(format!("{token}\n"));
+    crate::keychain::write_owner_only_file(&token_path, payload.as_bytes())
+        .map_err(std::io::Error::other)?;
 
     Ok(token)
 }
 
 pub fn load_existing_ui_auth_token(vault_path: &std::path::Path) -> Option<String> {
     let token_path = vault_path.join("ui_auth.token");
-    let raw = Zeroizing::new(std::fs::read_to_string(token_path).ok()?);
+    let raw_bytes = crate::keychain::read_owner_file(&token_path).ok()?;
+    let raw = Zeroizing::new(String::from_utf8(raw_bytes).ok()?);
     let trimmed = raw.trim().to_string();
     if trimmed.len() >= 32 {
         Some(trimmed)
     } else {
         None
     }
+}
+
+pub fn is_valid_hex_token(s: &str) -> bool {
+    (32..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn compute_ui_server_proof(
+    ui_token: &str,
+    client_nonce: &str,
+    server_nonce: &str,
+) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ui_token.trim().as_bytes());
+    let msg = format!("elektrined-server-auth:v1|{client_nonce}|{server_nonce}");
+    let tag = ring::hmac::sign(&key, msg.as_bytes());
+    data_encoding::HEXLOWER.encode(tag.as_ref())
+}
+
+pub(super) fn verify_ui_server_proof(
+    ui_token: &str,
+    client_nonce: &str,
+    server_nonce: &str,
+    proof_hex: &str,
+) -> bool {
+    let Ok(proof_bytes) = data_encoding::HEXLOWER_PERMISSIVE.decode(proof_hex.trim().as_bytes())
+    else {
+        return false;
+    };
+    if proof_bytes.len() != 32 {
+        return false;
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ui_token.trim().as_bytes());
+    let msg = format!("elektrined-server-auth:v1|{client_nonce}|{server_nonce}");
+    ring::hmac::verify(&key, msg.as_bytes(), &proof_bytes).is_ok()
+}
+
+pub(super) fn compute_ui_client_proof(
+    ui_token: &str,
+    method: &str,
+    route_path: &str,
+    server_nonce: &str,
+) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ui_token.trim().as_bytes());
+    let msg = format!("elektrined-client-auth:v1|{method}|{route_path}|{server_nonce}");
+    let tag = ring::hmac::sign(&key, msg.as_bytes());
+    data_encoding::HEXLOWER.encode(tag.as_ref())
+}
+
+pub(super) async fn verify_ui_challenge_proof(
+    headers: &HashMap<String, String>,
+    method: &str,
+    route_path: &str,
+    vault_path: &std::path::Path,
+    state: &SharedDaemonState,
+) -> bool {
+    let Some(hdr) = headers.get("x-ui-challenge-proof") else {
+        return false;
+    };
+    let Some((server_nonce_raw, proof_hex_raw)) = hdr.trim().split_once(':') else {
+        return false;
+    };
+    let server_nonce = server_nonce_raw.trim();
+    let proof_hex = proof_hex_raw.trim();
+    if !is_valid_hex_token(server_nonce) {
+        return false;
+    }
+    let Ok(proof_bytes) = data_encoding::HEXLOWER_PERMISSIVE.decode(proof_hex.as_bytes()) else {
+        return false;
+    };
+    if proof_bytes.len() != 32 {
+        return false;
+    }
+    let Some(ui_tok) = load_existing_ui_auth_token(vault_path).map(Zeroizing::new) else {
+        return false;
+    };
+    if !state.write().await.consume_ui_auth_challenge(server_nonce) {
+        return false;
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ui_tok.trim().as_bytes());
+    let msg = format!("elektrined-client-auth:v1|{method}|{route_path}|{server_nonce}");
+    ring::hmac::verify(&key, msg.as_bytes(), &proof_bytes).is_ok()
+}
+
+/// Performs mutual HMAC-SHA256 challenge-response authentication against a local
+/// loopback `elektrined` UI listener without ever transmitting `ui_auth.token`.
+///
+/// Returns `Some("<server_nonce>:<client_proof_hex>")` only after the peer
+/// cryptographically proves possession of `ui_token`.
+pub async fn request_mutual_ui_challenge_proof(
+    client: &reqwest::Client,
+    ui_bind: std::net::SocketAddr,
+    ui_token: &str,
+    method: &str,
+    route_path: &str,
+) -> Option<String> {
+    if !ui_bind.ip().is_loopback() || ui_token.trim().is_empty() {
+        return None;
+    }
+    let mut nonce_bytes = [0u8; 32];
+    crate::crypto::b64::fill_csprng(&mut nonce_bytes);
+    let client_nonce = data_encoding::HEXLOWER.encode(&nonce_bytes);
+    nonce_bytes.zeroize();
+
+    let chal_url = format!("http://{ui_bind}/ui-challenge?client_nonce={client_nonce}");
+    let resp = client.get(&chal_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = crate::client::read_bounded_bytes(resp, 4096).await.ok()?;
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let server_nonce = json["server_nonce"].as_str()?.trim();
+    let server_proof = json["server_proof"].as_str()?.trim();
+    if !is_valid_hex_token(server_nonce) {
+        return None;
+    }
+    if !verify_ui_server_proof(ui_token, &client_nonce, server_nonce, server_proof) {
+        return None;
+    }
+    let client_proof = compute_ui_client_proof(ui_token, method, route_path, server_nonce);
+    Some(format!("{server_nonce}:{client_proof}"))
+}
+
+pub async fn request_ui_bootstrap_nonce(
+    ui_bind: std::net::SocketAddr,
+    ui_token: &str,
+) -> Option<String> {
+    if !ui_bind.ip().is_loopback() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+        .ok()?;
+    let proof =
+        request_mutual_ui_challenge_proof(&client, ui_bind, ui_token, "POST", "/ui-nonce").await?;
+    let url = format!("http://{ui_bind}/ui-nonce");
+    let resp = client
+        .post(&url)
+        .header("X-UI-Challenge-Proof", proof)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = crate::client::read_bounded_bytes(resp, 4096).await.ok()?;
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let nonce = json["ui_nonce"].as_str()?.trim();
+    if !is_valid_hex_token(nonce) {
+        return None;
+    }
+    Some(nonce.to_string())
 }
 
 pub async fn discover_running_webdav_port(
@@ -678,11 +815,19 @@ pub async fn discover_running_webdav_port(
     if let Some(binds) = crate::keychain::load_daemon_runtime_binds(vault_path)
         && binds.ui_bind.ip().is_loopback()
         && binds.webdav_bind.ip().is_loopback()
+        && let Some(proof) = request_mutual_ui_challenge_proof(
+            &client,
+            binds.ui_bind,
+            ui_token.as_str(),
+            "GET",
+            "/status.json",
+        )
+        .await
     {
         let url = format!("http://{}/status.json", binds.ui_bind);
         if let Ok(resp) = client
             .get(&url)
-            .header("X-UI-Token", ui_token.as_str())
+            .header("X-UI-Challenge-Proof", proof)
             .send()
             .await
             && resp.status().is_success()
@@ -702,10 +847,18 @@ pub async fn discover_running_webdav_port(
     if !fallback_ui_bind.ip().is_loopback() {
         return None;
     }
+    let proof = request_mutual_ui_challenge_proof(
+        &client,
+        fallback_ui_bind,
+        ui_token.as_str(),
+        "GET",
+        "/status.json",
+    )
+    .await?;
     let url = format!("http://{fallback_ui_bind}/status.json");
     let resp = client
         .get(&url)
-        .header("X-UI-Token", ui_token.as_str())
+        .header("X-UI-Challenge-Proof", proof)
         .send()
         .await
         .ok()?;

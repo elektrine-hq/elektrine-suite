@@ -1,27 +1,52 @@
 use super::*;
 
+const MAX_SOMA_CHUNKED_BYTES: usize = crate::client::MAX_API_BINARY_BODY_BYTES;
+const MAX_SOMA_CHUNKS: usize = 65_536;
+
 pub(super) fn seal_soma_meta_envelope(
     soma_key: &[u8; 32],
     meta_obj: &serde_json::Value,
+    user_id: Option<u64>,
+    kind: &str,
 ) -> Result<serde_json::Value, String> {
     let meta_plain =
         serde_json::to_vec(meta_obj).map_err(|e| format!("soma_meta_serialize_error: {e}"))?;
-    let meta_aad = serde_json::json!({
-        "purpose": "elektrine-soma-meta",
-    });
+    let (meta_aad, aad_bound) = if let Some(uid) = user_id {
+        (
+            serde_json::json!({
+                "kind": kind,
+                "purpose": "elektrine-soma-meta",
+                "uid": uid.to_string(),
+            }),
+            true,
+        )
+    } else {
+        (
+            serde_json::json!({
+                "kind": kind,
+                "purpose": "elektrine-soma-meta",
+            }),
+            false,
+        )
+    };
     let env = envelope_v3_encrypt(soma_key, &meta_plain, &meta_aad, None)
         .map_err(|e| format!("soma_meta_encrypt_error: {e}"))?;
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "version": env.version,
         "algorithm": env.algorithm,
         "iv": env.iv,
         "ciphertext": env.ciphertext,
         "label": "soma",
-    }))
+    });
+    if aad_bound && let Some(obj) = out.as_object_mut() {
+        obj.insert("aad_bound".to_string(), serde_json::Value::Bool(true));
+    }
+    Ok(out)
 }
 
 pub(super) fn seal_eksoma01_container(
     soma_key: &[u8; 32],
+    user_id: Option<u64>,
     filename: &str,
     content_type: &str,
     plaintext: &[u8],
@@ -38,6 +63,8 @@ pub(super) fn seal_eksoma01_container(
             "content_type": content_type,
             "file_id": file_id,
         }),
+        user_id,
+        "file",
     )?;
     let meta_envelope_bytes = serde_json::to_vec(&meta_envelope_val)
         .map_err(|e| format!("soma_meta_envelope_json_error: {e}"))?;
@@ -128,6 +155,7 @@ pub(super) async fn upload_zk_soma_file_chunked(
     api_client: &ElektrineApiClient,
     token: &str,
     soma_key: &[u8; 32],
+    user_id: Option<u64>,
     server_folder: &str,
     filename: &str,
     content_type: &str,
@@ -160,6 +188,8 @@ pub(super) async fn upload_zk_soma_file_chunked(
             "chunk_count": total_chunks,
             "total_size": total_size,
         }),
+        user_id,
+        "file",
     )?;
 
     let init_resp = api_client
@@ -349,7 +379,7 @@ pub(super) async fn sync_soma_library_via_api(
                 if let Some(sk) = ctx.subkeys
                     && let Some(meta_env) = extract_soma_meta_object(f_obj)
                     && let Some(meta_plain) =
-                        decrypt_soma_meta_envelope(&sk.soma_key, meta_env, ctx.user_id)
+                        decrypt_soma_meta_envelope(&sk.soma_key, meta_env, ctx.user_id, "folder")
                     && let Ok(meta_json) = serde_json::from_slice::<serde_json::Value>(&meta_plain)
                     && let Some(dec_name) = meta_json
                         .get("name")
@@ -458,7 +488,7 @@ pub(super) async fn sync_soma_library_via_api(
                     && let Some(sk) = ctx.subkeys
                     && let Some(meta_env) = fi_obj.get("encrypted_meta")
                     && let Some(meta_plain) =
-                        decrypt_soma_meta_envelope(&sk.soma_key, meta_env, ctx.user_id)
+                        decrypt_soma_meta_envelope(&sk.soma_key, meta_env, ctx.user_id, "file")
                     && let Ok(meta_json) = serde_json::from_slice::<serde_json::Value>(&meta_plain)
                     && let Some(meta_name) = meta_json
                         .get("filename")
@@ -598,7 +628,8 @@ pub(super) async fn sync_inbound_soma_folder(
 
     if let Some(sk) = ctx.subkeys
         && let Some(meta_env) = extract_soma_meta_object(item)
-        && let Some(meta_plain) = decrypt_soma_meta_envelope(&sk.soma_key, meta_env, ctx.user_id)
+        && let Some(meta_plain) =
+            decrypt_soma_meta_envelope(&sk.soma_key, meta_env, ctx.user_id, "folder")
         && let Ok(meta_json) = serde_json::from_slice::<serde_json::Value>(&meta_plain)
         && let Some(name) = meta_json
             .get("name")
@@ -1022,7 +1053,8 @@ pub(super) fn decrypt_zk_soma_download(
     let mut expected_total_size: Option<usize> = None;
 
     if let Some(meta_env) = eff_meta.or(meta_val)
-        && let Some(meta_plain) = decrypt_soma_meta_envelope(&sk.soma_key, meta_env, user_id)
+        && let Some(meta_plain) =
+            decrypt_soma_meta_envelope(&sk.soma_key, meta_env, user_id, "file")
         && let Ok(meta_json) = serde_json::from_slice::<serde_json::Value>(&meta_plain)
     {
         if let Some(n) = meta_json
@@ -1085,7 +1117,7 @@ pub(super) fn decrypt_zk_soma_download(
             cur_packed = inner_packed;
             let mut inner_fid: Option<String> = None;
             if let Some(inner_plain) =
-                decrypt_soma_meta_envelope(&sk.soma_key, &inner_meta_env, user_id)
+                decrypt_soma_meta_envelope(&sk.soma_key, &inner_meta_env, user_id, "file")
                 && let Ok(inner_json) = serde_json::from_slice::<serde_json::Value>(&inner_plain)
             {
                 if let Some(n) = inner_json
@@ -1129,9 +1161,14 @@ pub(super) fn decrypt_soma_meta_envelope(
     soma_key: &[u8; 32],
     meta_env: &serde_json::Value,
     user_id: Option<u64>,
+    expected_kind: &str,
 ) -> Option<Vec<u8>> {
     use aes_gcm::aead::{Aead, KeyInit, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
+
+    if expected_kind != "file" && expected_kind != "folder" {
+        return None;
+    }
 
     let parsed_storage: serde_json::Value;
     let env_obj = if let Some(s) = meta_env.as_str() {
@@ -1141,55 +1178,60 @@ pub(super) fn decrypt_soma_meta_envelope(
         meta_env
     };
 
+    let strictly_bound = env_obj
+        .get("aad_bound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     if let Ok(env_v3) = serde_json::from_value::<EnvelopeV3>(env_obj.clone()) {
-        let uid = user_id.unwrap_or(1);
-        let uid_str = uid.to_string();
-        for aad in [
-            serde_json::json!({
-                "purpose": "elektrine-soma-meta"
-            }),
-            serde_json::json!({
-                "kind": "file",
+        let mut candidate_aads: Vec<serde_json::Value> = Vec::new();
+        if let Some(uid) = user_id {
+            let uid_str = uid.to_string();
+            candidate_aads.push(serde_json::json!({
+                "kind": expected_kind,
                 "purpose": "elektrine-soma-meta",
                 "uid": &uid_str
-            }),
-            serde_json::json!({
-                "kind": "folder",
-                "purpose": "elektrine-soma-meta",
-                "uid": &uid_str
-            }),
-            serde_json::json!({
-                "purpose": "elektrine-soma-meta",
-                "uid": &uid_str
-            }),
-            serde_json::json!({
-                "kind": "file",
+            }));
+            if !strictly_bound {
+                candidate_aads.push(serde_json::json!({
+                    "purpose": "soma-meta",
+                    "uid": uid,
+                    "v": 3
+                }));
+                candidate_aads.push(serde_json::json!({
+                    "purpose": "elektrine-soma-meta",
+                    "uid": &uid_str
+                }));
+            }
+        }
+        if !strictly_bound {
+            candidate_aads.push(serde_json::json!({
+                "kind": expected_kind,
                 "purpose": "elektrine-soma-meta"
-            }),
-            serde_json::json!({
-                "kind": "folder",
+            }));
+            candidate_aads.push(serde_json::json!({
                 "purpose": "elektrine-soma-meta"
-            }),
-            serde_json::json!({
+            }));
+            candidate_aads.push(serde_json::json!({
                 "purpose": "elektrine-soma-meta",
                 "v": 3
-            }),
-            serde_json::json!({
+            }));
+            candidate_aads.push(serde_json::json!({
                 "purpose": "elektrine-drive-meta"
-            }),
-            serde_json::json!({
+            }));
+            candidate_aads.push(serde_json::json!({
                 "purpose": "elektrine-drive-meta",
                 "v": 3
-            }),
-            serde_json::json!({
-                "purpose": "soma-meta",
-                "uid": uid,
-                "v": 3
-            }),
-        ] {
-            if let Ok(plain) = envelope_v3_decrypt(soma_key, &env_v3, &aad) {
+            }));
+        }
+
+        for aad in &candidate_aads {
+            if let Ok(plain) = envelope_v3_decrypt(soma_key, &env_v3, aad) {
                 return Some(plain);
             }
+        }
+        if strictly_bound {
+            return None;
         }
     }
 
@@ -1249,27 +1291,33 @@ pub(super) fn decrypt_soma_packed_bytes(
     let nonce = Nonce::from(iv_arr);
 
     let mut candidate_aads: Vec<Vec<u8>> = Vec::new();
-    if let Some(fid) = file_id {
+    let trimmed_fid = file_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(fid) = trimmed_fid {
+        let fid_json = serde_json::json!({ "file_id": fid }).to_string();
         candidate_aads.push(
-            format!("{{\"file_id\":\"{fid}\",\"purpose\":\"elektrine-soma-file\"}}").into_bytes(),
-        );
-        candidate_aads.push(
-            format!("{{\"file_id\":\"{fid}\",\"purpose\":\"elektrine-soma-file\",\"v\":3}}")
+            serde_json::json!({ "file_id": fid, "purpose": "elektrine-soma-file" })
+                .to_string()
                 .into_bytes(),
         );
         candidate_aads.push(
-            format!("{{\"file_id\":\"{fid}\",\"purpose\":\"elektrine-drive-file\"}}").into_bytes(),
+            serde_json::json!({ "file_id": fid, "purpose": "elektrine-soma-file", "v": 3 })
+                .to_string()
+                .into_bytes(),
         );
-        candidate_aads
-            .push(format!("elektrine:soma:v2:file:{{\"file_id\":\"{fid}\"}}").into_bytes());
-        candidate_aads
-            .push(format!("elektrine:drive:v2:file:{{\"file_id\":\"{fid}\"}}").into_bytes());
+        candidate_aads.push(
+            serde_json::json!({ "file_id": fid, "purpose": "elektrine-drive-file" })
+                .to_string()
+                .into_bytes(),
+        );
+        candidate_aads.push(format!("elektrine:soma:v2:file:{fid_json}").into_bytes());
+        candidate_aads.push(format!("elektrine:drive:v2:file:{fid_json}").into_bytes());
+    } else {
+        candidate_aads.push(b"{\"purpose\":\"elektrine-soma-file\"}".to_vec());
+        candidate_aads.push(b"{\"purpose\":\"elektrine-soma-file\",\"v\":3}".to_vec());
+        candidate_aads.push(b"{\"purpose\":\"elektrine-drive-file\"}".to_vec());
+        candidate_aads.push(b"elektrine:soma:v2:file".to_vec());
+        candidate_aads.push(b"elektrine:drive:v2:file".to_vec());
     }
-    candidate_aads.push(b"{\"purpose\":\"elektrine-soma-file\"}".to_vec());
-    candidate_aads.push(b"{\"purpose\":\"elektrine-soma-file\",\"v\":3}".to_vec());
-    candidate_aads.push(b"{\"purpose\":\"elektrine-drive-file\"}".to_vec());
-    candidate_aads.push(b"elektrine:soma:v2:file".to_vec());
-    candidate_aads.push(b"elektrine:drive:v2:file".to_vec());
 
     for aad in &candidate_aads {
         if let Ok(padded) = cipher.decrypt(&nonce, Payload { msg: ct, aad }) {
@@ -1289,11 +1337,24 @@ pub(super) fn decrypt_soma_chunked_bytes(
     use aes_gcm::aead::{Aead, KeyInit, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
 
-    if total_chunks == 0 || file_id.is_empty() {
+    if total_chunks == 0
+        || total_chunks > MAX_SOMA_CHUNKS
+        || file_id.is_empty()
+        || packed.len() > MAX_SOMA_CHUNKED_BYTES
+    {
+        return None;
+    }
+    if let Some(exp) = expected_total_size
+        && exp > MAX_SOMA_CHUNKED_BYTES
+    {
         return None;
     }
     let cipher = Aes256Gcm::new_from_slice(soma_key).ok()?;
-    let mut out = Vec::with_capacity(expected_total_size.unwrap_or(0));
+    let initial_cap = expected_total_size
+        .unwrap_or(0)
+        .min(packed.len())
+        .min(MAX_SOMA_CHUNKED_BYTES);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut offset = 0usize;
 
     for idx in 0..total_chunks {
@@ -1314,9 +1375,13 @@ pub(super) fn decrypt_soma_chunked_bytes(
         offset += frame_len;
         let iv_arr: [u8; 12] = frame[..12].try_into().ok()?;
         let ct = &frame[12..];
-        let chunk_aad = format!(
-            "{{\"chunk_count\":{total_chunks},\"chunk_index\":{idx},\"file_id\":\"{file_id}\",\"purpose\":\"elektrine-soma-file-chunk\"}}"
-        );
+        let chunk_aad = serde_json::json!({
+            "chunk_count": total_chunks,
+            "chunk_index": idx,
+            "file_id": file_id,
+            "purpose": "elektrine-soma-file-chunk",
+        })
+        .to_string();
         let padded = cipher
             .decrypt(
                 &Nonce::from(iv_arr),
@@ -1326,7 +1391,11 @@ pub(super) fn decrypt_soma_chunked_bytes(
                 },
             )
             .ok()?;
-        out.extend_from_slice(&unpad_epad_or_padme(&padded));
+        let chunk_plain = unpad_epad_or_padme(&padded);
+        if out.len().saturating_add(chunk_plain.len()) > MAX_SOMA_CHUNKED_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&chunk_plain);
     }
 
     if offset != packed.len() {

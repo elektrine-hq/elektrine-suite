@@ -280,6 +280,74 @@ pub(super) fn generate_opaque_message_id(sender_domain: &str) -> String {
     format!("<msg-{hex}@{sender_domain}>")
 }
 
+pub fn strip_bcc_headers_from_raw_rfc822(raw: &[u8]) -> Vec<u8> {
+    let sep_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4usize))
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|p| (p, 2usize))
+        });
+
+    let (hdr_bytes, sep_bytes, body_bytes) = match sep_pos {
+        Some((pos, sep_len)) => (&raw[..pos], &raw[pos..pos + sep_len], &raw[pos + sep_len..]),
+        None => (raw, &[][..], &[][..]),
+    };
+
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skip_folded = false;
+    let mut i = 0usize;
+    while i < hdr_bytes.len() {
+        let line_start = i;
+        while i < hdr_bytes.len() && hdr_bytes[i] != b'\n' {
+            i += 1;
+        }
+        if i < hdr_bytes.len() && hdr_bytes[i] == b'\n' {
+            i += 1;
+        }
+        let line = &hdr_bytes[line_start..i];
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if !skip_folded {
+                out.extend_from_slice(line);
+            }
+            continue;
+        }
+        let is_bcc = line
+            .iter()
+            .position(|&b| b == b':')
+            .and_then(|colon| std::str::from_utf8(&line[..colon]).ok())
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("bcc"));
+        if is_bcc {
+            skip_folded = true;
+        } else {
+            skip_folded = false;
+            out.extend_from_slice(line);
+        }
+    }
+
+    // If the final kept header line lacked its own trailing newline because `sep_bytes` began
+    // immediately after it, `sep_bytes` starts with `\r\n` or `\n` that closes the last header.
+    // However, if the very last header was `Bcc:` (stripped), `out` already ends with `\r\n` (or is
+    // empty), so we only need a single blank line separator instead of `\r\n\r\n`.
+    if !sep_bytes.is_empty() {
+        let line_end = if sep_bytes.len() == 4 {
+            b"\r\n".as_slice()
+        } else {
+            b"\n".as_slice()
+        };
+        if out.is_empty() || out.ends_with(line_end) {
+            out.extend_from_slice(line_end);
+        } else {
+            out.extend_from_slice(sep_bytes);
+        }
+        out.extend_from_slice(body_bytes);
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn build_outbound_email_payload(
     api_client: &ElektrineApiClient,
@@ -531,7 +599,8 @@ pub async fn build_outbound_email_payload_with_pins(
             sender_attachments_opt = Some(sealed_atts);
         }
     } else if let Some(ek) = email_key {
-        let uid_for_aad = user_id.unwrap_or(1);
+        let uid_for_aad =
+            user_id.ok_or_else(|| "missing_authenticated_user_id_for_sender_aad".to_string())?;
         let sym_attachments: Vec<serde_json::Value> = parsed_raw
             .attachments
             .iter()
@@ -697,6 +766,49 @@ pub async fn build_outbound_email_payload_with_pins(
             }
         }
 
+        let allow_hosted_plaintext = std::env::var("ELEKTRINED_ALLOW_HOSTED_PLAINTEXT_FALLBACK")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        if !allow_hosted_plaintext {
+            let explicit_sender_domain = extract_clean_email_token(from)
+                .and_then(|addr| addr.split_once('@').map(|(_, d)| d.to_ascii_lowercase()))
+                .filter(|d| !d.is_empty());
+            let server_hosted_domain = reqwest::Url::parse(api_client.base_url())
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .filter(|h| {
+                    !h.eq_ignore_ascii_case("localhost")
+                        && !h.ends_with(".onion")
+                        && !h.ends_with(".i2p")
+                        && h.trim_matches(|c| c == '[' || c == ']')
+                            .parse::<std::net::IpAddr>()
+                            .is_err()
+                });
+
+            for rcpt in recipients {
+                let norm = extract_clean_email_token(rcpt)
+                    .unwrap_or_else(|| rcpt.trim().to_ascii_lowercase());
+                if recipient_envelopes.contains_key(&norm) {
+                    continue;
+                }
+                let Some((_, rcpt_dom_raw)) = norm.split_once('@') else {
+                    continue;
+                };
+                let rcpt_dom = rcpt_dom_raw.to_ascii_lowercase();
+                let matches_sender_domain = explicit_sender_domain
+                    .as_deref()
+                    .is_some_and(|sd| rcpt_dom == sd);
+                let matches_server_domain = server_hosted_domain
+                    .as_deref()
+                    .is_some_and(|sh| rcpt_dom == sh || sh.ends_with(&format!(".{rcpt_dom}")));
+                if matches_sender_domain || matches_server_domain {
+                    return Err(format!(
+                        "e2ee_hosted_recipient_key_missing: encryption key omitted for same-domain hosted recipient {norm}; refusing silent plaintext downgrade"
+                    ));
+                }
+            }
+        }
+
         if let Some(pins) = pinned_recipients {
             for (pin_key, fp) in new_pins {
                 pins.entry(pin_key).or_insert(fp);
@@ -792,9 +904,10 @@ pub async fn build_outbound_email_payload_with_pins(
             map.insert("pgp_encrypted".to_string(), serde_json::Value::Bool(true));
         }
         if let Some(raw) = raw_rfc822 {
+            let scrubbed = strip_bcc_headers_from_raw_rfc822(raw);
             map.insert(
                 "raw_rfc822".to_string(),
-                serde_json::Value::String(BASE64_STANDARD.encode(raw)),
+                serde_json::Value::String(BASE64_STANDARD.encode(&scrubbed)),
             );
         }
     }
@@ -1413,7 +1526,8 @@ pub(super) fn build_draft_email_payload(
             enc_atts_opt = Some(sealed_atts);
         }
     } else if let Some(ek) = email_key {
-        let uid_for_aad = user_id.unwrap_or(1);
+        let uid_for_aad =
+            user_id.ok_or_else(|| "missing_authenticated_user_id_for_sender_aad".to_string())?;
         let sym_attachments: Vec<serde_json::Value> = parsed_raw
             .attachments
             .iter()

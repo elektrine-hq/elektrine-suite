@@ -60,6 +60,7 @@ pub(super) async fn ensure_remote_zk_soma_folder(
     state: &SharedDaemonState,
     token: &str,
     soma_key: &[u8; 32],
+    user_id: Option<u64>,
     local_dir: &str,
 ) -> Result<String, String> {
     let trimmed = local_dir.trim_matches('/');
@@ -96,12 +97,16 @@ pub(super) async fn ensure_remote_zk_soma_folder(
             continue;
         }
 
+        let uid =
+            user_id.ok_or_else(|| "missing_authenticated_user_id_for_soma_folder".to_string())?;
         let enc_meta = seal_soma_meta_envelope(
             soma_key,
             &serde_json::json!({
                 "filename": seg,
                 "name": seg,
             }),
+            Some(uid),
+            "folder",
         )?;
         let opaque_seg = generate_opaque_soma_folder_segment();
         let req_path = if server_accum.is_empty() {
@@ -267,7 +272,11 @@ pub(super) async fn flush_outbound_calendar_put_via_api(
     cal_key: Option<&[u8; 32]>,
     target: CalendarPutTarget<'_>,
 ) -> Result<Option<String>, String> {
-    let uid_num = user_id.unwrap_or(1);
+    let uid_num = if cal_key.is_some() {
+        user_id.ok_or_else(|| "missing_authenticated_user_id_for_calendar".to_string())?
+    } else {
+        user_id.unwrap_or(0)
+    };
     let fallback_uid = target.event_seg.trim_end_matches(".ics");
     let parsed_ev = parse_ical_vevent(target.ical_body, fallback_uid);
     let remote_cal_id =
@@ -461,7 +470,11 @@ pub(super) async fn flush_outbound_contact_put_via_api(
     contacts_key: Option<&[u8; 32]>,
     target: ContactPutTarget<'_>,
 ) -> Result<Option<String>, String> {
-    let uid_num = user_id.unwrap_or(1);
+    let uid_num = if contacts_key.is_some() {
+        user_id.ok_or_else(|| "missing_authenticated_user_id_for_contact".to_string())?
+    } else {
+        user_id.unwrap_or(0)
+    };
     let fallback_uid = target.contact_seg.trim_end_matches(".vcf");
     let parsed_cnt = parse_vcard_contact(target.vcard_body, fallback_uid);
 
@@ -755,12 +768,15 @@ pub(super) async fn flush_outbound_dav_op(
                     None => ("", clean_rel),
                 };
                 if let Some(sk) = subkeys {
+                    let uid = user_id
+                        .ok_or_else(|| "missing_authenticated_user_id_for_soma_file".to_string())?;
                     let prev_pub_id = state.read().await.soma_path_to_public_id.get(path).cloned();
                     let server_folder = ensure_remote_zk_soma_folder(
                         api_client,
                         state,
                         token,
                         &sk.soma_key,
+                        Some(uid),
                         folder,
                     )
                     .await?;
@@ -774,6 +790,7 @@ pub(super) async fn flush_outbound_dav_op(
                             api_client,
                             token,
                             &sk.soma_key,
+                            Some(uid),
                             &server_folder,
                             leaf,
                             eff_ct,
@@ -783,7 +800,7 @@ pub(super) async fn flush_outbound_dav_op(
                         .await?
                     } else {
                         let (transport_name, container) =
-                            seal_eksoma01_container(&sk.soma_key, leaf, eff_ct, data)?;
+                            seal_eksoma01_container(&sk.soma_key, Some(uid), leaf, eff_ct, data)?;
                         api_client
                             .upload_zk_soma_file(token, &server_folder, &transport_name, &container)
                             .await?
@@ -963,6 +980,7 @@ pub(super) async fn flush_outbound_dav_op(
                             state,
                             token,
                             &sk.soma_key,
+                            user_id,
                             clean_rel,
                         )
                         .await?;
@@ -984,12 +1002,19 @@ pub(super) async fn flush_outbound_dav_op(
                         .await
                         .get_webdav_collection_props(path)
                         .cloned();
+                    let uid_num = if cal_key.is_some() {
+                        user_id.ok_or_else(|| {
+                            "missing_authenticated_user_id_for_calendar_mkcol".to_string()
+                        })?
+                    } else {
+                        user_id.unwrap_or(0)
+                    };
                     let _ = ensure_remote_calendar_id_with_props(
                         api_client,
                         state,
                         token,
                         cal_key,
-                        user_id.unwrap_or(1),
+                        uid_num,
                         slug,
                         custom_props.as_ref(),
                     )

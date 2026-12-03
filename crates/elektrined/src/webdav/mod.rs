@@ -1,57 +1,100 @@
 pub use crate::http::{HttpRequest, is_allowed_loopback_host, read_http_request};
 use crate::http::{
-    build_digest_challenge, read_http_body_buffered, read_http_head_buffered,
+    build_digest_challenge_for_peer, read_http_body_buffered, read_http_head_buffered,
     split_webdav_capability_path, verify_webdav_auth, write_http_response_keepalive,
 };
 use crate::imap::SharedVault;
 use crate::time::utc_http_date;
 use crate::vault::{VaultStore, WebDavItem};
 use blake3::Hasher;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const MAX_WEBDAV_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONCURRENT_WEBDAV_CONNECTIONS: usize = 64;
 const MAX_WEBDAV_AUTH_FAILURES: u32 = 5;
+const MAX_WEBDAV_AUTH_BUCKETS: usize = 256;
 const DAV_CAPABILITIES: &str = "1, 2, calendar-access, addressbook";
 const ALLOW_METHODS: &str = "OPTIONS, GET, HEAD, POST, PUT, DELETE, PROPFIND, REPORT, PROPPATCH, MKCOL, MKCALENDAR, COPY, MOVE, LOCK, UNLOCK";
 
-fn webdav_auth_failure_tracker() -> &'static std::sync::Mutex<(u32, Option<std::time::Instant>)> {
-    static TRACKER: std::sync::OnceLock<std::sync::Mutex<(u32, Option<std::time::Instant>)>> =
-        std::sync::OnceLock::new();
-    TRACKER.get_or_init(|| std::sync::Mutex::new((0, None)))
+type WebdavAuthTracker = std::sync::Mutex<HashMap<String, (u32, Option<Instant>)>>;
+
+fn webdav_auth_failure_tracker() -> &'static WebdavAuthTracker {
+    static TRACKER: std::sync::OnceLock<WebdavAuthTracker> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn webdav_auth_lockout_active() -> bool {
-    if let Ok(mut guard) = webdav_auth_failure_tracker().lock()
-        && let Some(until) = guard.1
+fn webdav_auth_bucket_key(peer_ip: IpAddr) -> String {
+    peer_ip.to_string()
+}
+
+fn webdav_auth_lockout_active_for(bucket: &str) -> bool {
+    if let Ok(mut map) = webdav_auth_failure_tracker().lock()
+        && let Some(entry) = map.get_mut(bucket)
+        && let Some(until) = entry.1
     {
-        if std::time::Instant::now() < until {
+        if Instant::now() < until {
             return true;
         }
-        guard.0 = 0;
-        guard.1 = None;
+        entry.0 = 0;
+        entry.1 = None;
     }
     false
 }
 
-fn record_webdav_auth_failure() -> u32 {
-    if let Ok(mut guard) = webdav_auth_failure_tracker().lock() {
-        guard.0 = guard.0.saturating_add(1);
-        if guard.0 >= MAX_WEBDAV_AUTH_FAILURES.saturating_mul(2) {
-            guard.1 = Some(std::time::Instant::now() + Duration::from_secs(60));
+fn record_webdav_auth_failure_for(bucket: &str) -> u32 {
+    if let Ok(mut map) = webdav_auth_failure_tracker().lock() {
+        let now = Instant::now();
+        if map.len() >= MAX_WEBDAV_AUTH_BUCKETS && !map.contains_key(bucket) {
+            map.retain(|_, (_, until)| until.is_some_and(|u| u > now));
+            if map.len() >= MAX_WEBDAV_AUTH_BUCKETS
+                && let Some(k) = map.keys().next().cloned()
+            {
+                map.remove(&k);
+            }
         }
-        return guard.0;
+        let entry = map.entry(bucket.to_string()).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_WEBDAV_AUTH_FAILURES.saturating_mul(2) {
+            entry.1 = Some(now + Duration::from_secs(60));
+        }
+        return entry.0;
     }
     1
 }
 
-fn reset_webdav_auth_failures() {
-    if let Ok(mut guard) = webdav_auth_failure_tracker().lock() {
-        guard.0 = 0;
-        guard.1 = None;
+fn reset_webdav_auth_failures_for(bucket: &str) {
+    if let Ok(mut map) = webdav_auth_failure_tracker().lock() {
+        map.remove(bucket);
     }
+}
+
+#[cfg(test)]
+fn reset_webdav_auth_failures() {
+    if let Ok(mut map) = webdav_auth_failure_tracker().lock() {
+        map.clear();
+    }
+}
+
+fn is_valid_webdav_destination_host(raw_dest: &str, expected_port: u16) -> bool {
+    let trimmed = raw_dest.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return false;
+    }
+    if trimmed.starts_with('/') {
+        return true;
+    }
+    let Some(after_scheme) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let mut fake = HashMap::new();
+    fake.insert("host".to_string(), authority.to_string());
+    is_allowed_loopback_host(&fake, expected_port)
 }
 
 pub async fn run_webdav_server(listener: TcpListener, vault: SharedVault) -> std::io::Result<()> {
@@ -86,6 +129,11 @@ async fn handle_webdav_connection(
     let mut failed_auth_attempts: u32 = 0;
 
     loop {
+        let peer_ip = socket
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
         let head_opt = match tokio::time::timeout(
             Duration::from_secs(30),
             read_http_head_buffered(&mut socket, &mut read_buf, MAX_WEBDAV_BODY_BYTES),
@@ -94,7 +142,17 @@ async fn handle_webdav_connection(
         {
             Ok(Ok(Some(head))) => Some(head),
             Ok(Ok(None)) | Err(_) => None,
-            Ok(Err(_)) => return Ok(()),
+            Ok(Err(_)) => {
+                let _ = write_http_response_keepalive(
+                    &mut socket,
+                    "400 Bad Request",
+                    &[("Content-Type", "text/plain; charset=utf-8")],
+                    b"Malformed HTTP request.\n",
+                    false,
+                )
+                .await;
+                return Ok(());
+            }
         };
 
         let Some(head) = head_opt else {
@@ -167,8 +225,10 @@ async fn handle_webdav_connection(
             continue;
         }
 
+        let auth_bucket = webdav_auth_bucket_key(peer_ip);
+
         if head.method != "OPTIONS" {
-            if webdav_auth_lockout_active() {
+            if webdav_auth_lockout_active_for(&auth_bucket) {
                 write_dav_response(
                     &mut socket,
                     head.method == "HEAD",
@@ -186,7 +246,10 @@ async fn handle_webdav_connection(
 
             let (is_unlocked, bridge_pw) = {
                 let v = vault.read().await;
-                (v.is_unlocked(), v.bridge_password().to_string())
+                (
+                    v.is_unlocked(),
+                    Zeroizing::new(v.bridge_password().to_string()),
+                )
             };
             let supplied_credentials =
                 head.headers.contains_key("authorization") || head.path.starts_with("/dav-");
@@ -221,19 +284,19 @@ async fn handle_webdav_connection(
                 };
 
             if !pre_authed {
-                let digest_challenge = build_digest_challenge(&bridge_pw);
+                let digest_challenge = build_digest_challenge_for_peer(peer_ip);
                 failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                let global_failures = if supplied_credentials {
-                    record_webdav_auth_failure()
+                let bucket_failures = if supplied_credentials {
+                    record_webdav_auth_failure_for(&auth_bucket)
                 } else {
                     0
                 };
-                let effective_failures = failed_auth_attempts.max(global_failures);
+                let effective_failures = failed_auth_attempts.max(bucket_failures);
                 let backoff_ms = (50u64 << effective_failures.min(4).saturating_sub(1)).min(800);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 let allow_keep_alive = precheck_keep_alive
                     && failed_auth_attempts < MAX_WEBDAV_AUTH_FAILURES
-                    && !webdav_auth_lockout_active();
+                    && !webdav_auth_lockout_active_for(&auth_bucket);
                 write_dav_response(
                     &mut socket,
                     head.method == "HEAD",
@@ -255,7 +318,7 @@ async fn handle_webdav_connection(
                 read_buf.drain(..head.body_start);
                 continue;
             }
-            reset_webdav_auth_failures();
+            reset_webdav_auth_failures_for(&auth_bucket);
             failed_auth_attempts = 0;
 
             if !is_unlocked {
@@ -283,7 +346,10 @@ async fn handle_webdav_connection(
         } else {
             let (is_unlocked, bridge_pw) = {
                 let v = vault.read().await;
-                (v.is_unlocked(), v.bridge_password().to_string())
+                (
+                    v.is_unlocked(),
+                    Zeroizing::new(v.bridge_password().to_string()),
+                )
             };
             let (mp, erp) = match split_webdav_capability_path(&head.path, &bridge_pw) {
                 Some((prefix, inner)) if !prefix.is_empty() => (prefix, inner),
@@ -305,6 +371,7 @@ async fn handle_webdav_connection(
 
         if !handle_single_webdav_request(
             &mut socket,
+            peer_ip,
             &vault,
             expected_port,
             req,
@@ -321,14 +388,16 @@ async fn handle_webdav_connection(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_single_webdav_request(
     socket: &mut TcpStream,
+    peer_ip: IpAddr,
     vault: &SharedVault,
     expected_port: u16,
     req: HttpRequest,
     keep_alive: bool,
     failed_auth_attempts: &mut u32,
-    pre_resolved: Option<(String, String, bool, String)>,
+    pre_resolved: Option<(String, String, bool, Zeroizing<String>)>,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     if !is_allowed_loopback_host(&req.headers, expected_port) {
         write_http_response_keepalive(
@@ -373,7 +442,9 @@ async fn handle_single_webdav_request(
         return Ok(keep_alive);
     }
 
-    if webdav_auth_lockout_active() {
+    let auth_bucket = webdav_auth_bucket_key(peer_ip);
+
+    if webdav_auth_lockout_active_for(&auth_bucket) {
         write_dav_response(
             socket,
             req.method == "HEAD",
@@ -395,7 +466,10 @@ async fn handle_single_webdav_request(
         } else {
             let (is_unlocked, bridge_pw) = {
                 let v = vault.read().await;
-                (v.is_unlocked(), v.bridge_password().to_string())
+                (
+                    v.is_unlocked(),
+                    Zeroizing::new(v.bridge_password().to_string()),
+                )
             };
 
             let pair = match split_webdav_capability_path(&req.path, &bridge_pw) {
@@ -454,19 +528,19 @@ async fn handle_single_webdav_request(
     };
 
     if !authed {
-        let digest_challenge = build_digest_challenge(&bridge_pw);
+        let digest_challenge = build_digest_challenge_for_peer(peer_ip);
         *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-        let global_failures = if supplied_credentials {
-            record_webdav_auth_failure()
+        let bucket_failures = if supplied_credentials {
+            record_webdav_auth_failure_for(&auth_bucket)
         } else {
             0
         };
-        let effective_failures = (*failed_auth_attempts).max(global_failures);
+        let effective_failures = (*failed_auth_attempts).max(bucket_failures);
         let backoff_ms = (50u64 << effective_failures.min(4).saturating_sub(1)).min(800);
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         let allow_keep_alive = keep_alive
             && *failed_auth_attempts < MAX_WEBDAV_AUTH_FAILURES
-            && !webdav_auth_lockout_active();
+            && !webdav_auth_lockout_active_for(&auth_bucket);
         write_dav_response(
             socket,
             is_head,
@@ -485,10 +559,14 @@ async fn handle_single_webdav_request(
         return Ok(allow_keep_alive);
     }
 
-    reset_webdav_auth_failures();
+    reset_webdav_auth_failures_for(&auth_bucket);
     *failed_auth_attempts = 0;
 
-    if !is_unlocked {
+    // Re-verify live vault unlock state after reading the request body (MED-24),
+    // never trusting the pre-body snapshot across a potentially slow body read.
+    let live_unlocked = vault.read().await.is_unlocked();
+    let _ = is_unlocked;
+    if !live_unlocked {
         write_dav_response(
             socket,
             is_head,
@@ -686,13 +764,16 @@ async fn handle_single_webdav_request(
 
             let etag = compute_etag(&req.body);
             enum PutOutcome {
+                Locked,
                 Conflict,
                 PreconditionFailed,
                 Stored(bool),
             }
             let put_outcome = {
                 let mut v = vault.write().await;
-                if v.webdav_collections.contains(&col_path) {
+                if !v.is_unlocked() {
+                    PutOutcome::Locked
+                } else if v.webdav_collections.contains(&col_path) {
                     PutOutcome::Conflict
                 } else {
                     let existing_etag = v.get_webdav_item(&clean_path).map(|i| i.etag.as_str());
@@ -721,6 +802,17 @@ async fn handle_single_webdav_request(
             };
 
             match put_outcome {
+                PutOutcome::Locked => {
+                    write_http_response_keepalive(
+                        socket,
+                        "423 Locked",
+                        &[("Content-Type", "text/plain; charset=utf-8")],
+                        b"Vault is locked. Unlock via local Web UI first.",
+                        keep_alive,
+                    )
+                    .await?;
+                    return Ok(keep_alive);
+                }
                 PutOutcome::Conflict => {
                     write_http_response_keepalive(
                         socket,
@@ -1048,6 +1140,17 @@ async fn handle_single_webdav_request(
                 .await?;
                 return Ok(keep_alive);
             };
+            if !is_valid_webdav_destination_host(raw_dest, expected_port) {
+                write_http_response_keepalive(
+                    socket,
+                    "403 Forbidden",
+                    &[("Content-Type", "text/plain; charset=utf-8")],
+                    b"Destination host does not match local WebDAV listener",
+                    keep_alive,
+                )
+                .await?;
+                return Ok(keep_alive);
+            }
             let dest_inner = match split_webdav_capability_path(raw_dest, &bridge_pw) {
                 Some((_, inner)) => inner,
                 None => {
@@ -1074,6 +1177,18 @@ async fn handle_single_webdav_request(
                 return Ok(keep_alive);
             };
 
+            if is_protected_root_collection(&dst.col_path) {
+                write_http_response_keepalive(
+                    socket,
+                    "403 Forbidden",
+                    &[("Content-Type", "text/plain; charset=utf-8")],
+                    b"Cannot overwrite protected root WebDAV collection",
+                    keep_alive,
+                )
+                .await?;
+                return Ok(keep_alive);
+            }
+
             if dst.file_path == clean_path {
                 write_http_response_keepalive(
                     socket,
@@ -1098,7 +1213,9 @@ async fn handle_single_webdav_request(
             }
             let cm_outcome = {
                 let mut v = vault.write().await;
-                if v.webdav_items.contains_key(&clean_path) {
+                if !v.is_unlocked() {
+                    CopyMoveOutcome::Status("423 Locked")
+                } else if v.webdav_items.contains_key(&clean_path) {
                     let dst_exists = v.webdav_items.contains_key(&dst.file_path)
                         || v.webdav_collections.contains(&dst.col_path);
                     if dst_exists && !overwrite {

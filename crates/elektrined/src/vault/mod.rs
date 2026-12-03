@@ -479,7 +479,7 @@ fn random_bridge_password() -> String {
 
 impl Default for VaultStore {
     fn default() -> Self {
-        Self::new_unlocked_default()
+        Self::new_locked()
     }
 }
 

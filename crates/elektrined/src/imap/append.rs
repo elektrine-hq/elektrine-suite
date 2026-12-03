@@ -160,35 +160,51 @@ pub(super) async fn handle_append_cmd(
         writer.flush().await?;
     }
 
-    let mut literal_bytes = vec![0u8; lit_len];
-    match tokio::time::timeout(
-        Duration::from_secs(IMAP_IDLE_READ_TIMEOUT_SECS),
-        reader.read_exact(&mut literal_bytes),
-    )
-    .await
-    {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            zeroize::Zeroize::zeroize(&mut literal_bytes);
-            let _ = writer
-                .write_all(b"* BYE Connection error during literal; closing connection\r\n")
-                .await;
-            let _ = writer.flush().await;
-            return Err(e.into());
-        }
-        Err(_) => {
-            zeroize::Zeroize::zeroize(&mut literal_bytes);
-            let _ = writer
-                .write_all(b"* BYE Timeout reading APPEND literal; closing connection\r\n")
-                .await;
-            let _ = writer.flush().await;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "APPEND literal read timed out",
-            )
-            .into());
+    const APPEND_READ_CHUNK_BYTES: usize = 64 * 1024;
+    let mut literal_bytes =
+        zeroize::Zeroizing::new(Vec::with_capacity(lit_len.min(APPEND_READ_CHUNK_BYTES)));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(IMAP_IDLE_READ_TIMEOUT_SECS);
+    let mut chunk_buf = zeroize::Zeroizing::new(vec![0u8; lit_len.min(APPEND_READ_CHUNK_BYTES)]);
+    let mut remaining = lit_len;
+    while remaining > 0 {
+        let to_read = remaining.min(chunk_buf.len());
+        match tokio::time::timeout_at(deadline, reader.read(&mut chunk_buf[..to_read])).await {
+            Ok(Ok(0)) => {
+                let _ = writer
+                    .write_all(b"* BYE Unexpected EOF during literal; closing connection\r\n")
+                    .await;
+                let _ = writer.flush().await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during APPEND literal",
+                )
+                .into());
+            }
+            Ok(Ok(n)) => {
+                literal_bytes.extend_from_slice(&chunk_buf[..n]);
+                remaining -= n;
+            }
+            Ok(Err(e)) => {
+                let _ = writer
+                    .write_all(b"* BYE Connection error during literal; closing connection\r\n")
+                    .await;
+                let _ = writer.flush().await;
+                return Err(e.into());
+            }
+            Err(_) => {
+                let _ = writer
+                    .write_all(b"* BYE Timeout reading APPEND literal; closing connection\r\n")
+                    .await;
+                let _ = writer.flush().await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "APPEND literal read timed out",
+                )
+                .into());
+            }
         }
     }
+    drop(chunk_buf);
 
     let mut trailing_line = String::new();
     match read_bounded_imap_line_timeout(
@@ -258,7 +274,7 @@ pub(super) async fn handle_append_cmd(
             let draft_subject = subject.clone();
             let draft_body = parsed.body.clone();
             let draft_html = parsed.html_body.clone();
-            let draft_raw = literal_bytes.clone();
+            let draft_raw = literal_bytes.to_vec();
             let imp_read = flags.contains("\\Seen");
             let imp_flagged = flags.contains("\\Flagged");
             let imp_answered = flags.contains("\\Answered");
@@ -278,7 +294,7 @@ pub(super) async fn handle_append_cmd(
                     message_id: parsed.message_id,
                     in_reply_to: parsed.in_reply_to,
                     references: parsed.references,
-                    raw_rfc822: Some(literal_bytes),
+                    raw_rfc822: Some(literal_bytes.to_vec()),
                 },
             ) {
                 Ok(stored) => {

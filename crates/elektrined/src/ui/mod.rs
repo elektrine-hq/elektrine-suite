@@ -43,8 +43,9 @@ mod tests;
 use assets::*;
 use auth::*;
 pub use auth::{
-    discover_running_webdav_port, ensure_ui_auth_token_file, load_existing_ui_auth_token,
-    parse_form_urlencoded, url_encode,
+    discover_running_webdav_port, ensure_ui_auth_token_file, is_valid_hex_token,
+    load_existing_ui_auth_token, parse_form_urlencoded, request_mutual_ui_challenge_proof,
+    request_ui_bootstrap_nonce, url_encode,
 };
 
 pub async fn run_ui_server(
@@ -140,7 +141,16 @@ async fn handle_ui_connection(
     .await;
     let Some(head) = (match head_res {
         Ok(Ok(opt)) => opt,
-        Ok(Err(e)) => return Err(e.into()),
+        Ok(Err(e)) => {
+            let _ = write_http_response(
+                &mut socket,
+                "400 Bad Request",
+                &[("Content-Type", "text/plain; charset=utf-8")],
+                b"Malformed HTTP request.\n",
+            )
+            .await;
+            return Err(e.into());
+        }
         Err(_) => return Ok(()),
     }) else {
         return Ok(());
@@ -185,7 +195,64 @@ async fn handle_ui_connection(
         (c.bridge_password.clone(), c.vault_path.clone())
     };
 
+    if head.method == "GET" && route_path == "/ui-challenge" {
+        let Some(client_nonce) = query
+            .get("client_nonce")
+            .map(|s| s.trim())
+            .filter(|s| is_valid_hex_token(s))
+        else {
+            write_http_response(
+                &mut socket,
+                "400 Bad Request",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                ],
+                b"{\"error\":\"invalid_client_nonce\"}",
+            )
+            .await?;
+            return Ok(());
+        };
+        let Some(ui_tok) = load_existing_ui_auth_token(&vault_path_snapshot).map(Zeroizing::new)
+        else {
+            write_http_response(
+                &mut socket,
+                "503 Service Unavailable",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                ],
+                b"{\"error\":\"ui_auth_unavailable\"}",
+            )
+            .await?;
+            return Ok(());
+        };
+        let server_nonce = state.write().await.mint_ui_auth_challenge();
+        let server_proof = compute_ui_server_proof(&ui_tok, client_nonce, &server_nonce);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "server_nonce": server_nonce,
+            "server_proof": server_proof,
+        }))?;
+        write_http_response(
+            &mut socket,
+            "200 OK",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cache-Control", "no-store"),
+            ],
+            &body,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let bootstrap_sec_fetch_ok = head.headers.get("sec-fetch-site").is_none_or(|sfs| {
+        let lower = sfs.trim().to_ascii_lowercase();
+        lower == "none" || lower == "same-origin"
+    });
+
     if head.method == "GET"
+        && bootstrap_sec_fetch_ok
         && let Some(nonce) = query.get("ui_nonce")
         && state.write().await.consume_ui_bootstrap_nonce(nonce)
         && let Ok(auth_tok) = ensure_ui_auth_token_file(&vault_path_snapshot)
@@ -221,13 +288,90 @@ async fn handle_ui_connection(
         return Ok(());
     }
 
+    if head.method == "POST" && route_path == "/auth" {
+        if !is_same_origin_post(&head.headers, expected_port) {
+            write_http_response(
+                &mut socket,
+                "403 Forbidden",
+                &[("Content-Type", "text/plain; charset=utf-8")],
+                b"Cross-origin POST forbidden.\n",
+            )
+            .await?;
+            return Ok(());
+        }
+        let body_res = tokio::time::timeout(
+            std::time::Duration::from_secs(UI_READ_TIMEOUT_SECS),
+            read_http_body_buffered(&mut socket, &mut read_buf, head.clone(), MAX_UI_BODY_BYTES),
+        )
+        .await;
+        let full_req = match body_res {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Ok(()),
+        };
+        let body = Zeroizing::new(full_req.body);
+        let body_str = Zeroizing::new(String::from_utf8_lossy(&body).into_owned());
+        let mut form = parse_form_urlencoded(&body_str);
+        let candidate = head
+            .headers
+            .get("x-ui-token")
+            .cloned()
+            .or_else(|| form.remove("ui_token"))
+            .or_else(|| form.remove("token"))
+            .map(Zeroizing::new);
+        for v in form.values_mut() {
+            v.zeroize();
+        }
+        if let Some(tok) = candidate
+            && matches_ui_secret(tok.trim(), &bridge_pw_snapshot, &vault_path_snapshot)
+            && let Ok(auth_tok) = ensure_ui_auth_token_file(&vault_path_snapshot)
+        {
+            let auth_cookie = format!(
+                "elektrined_ui_auth={}; Path=/; HttpOnly; SameSite=Strict",
+                auth_tok.trim()
+            );
+            let csrf_cookie =
+                format!("elektrined_csrf={expected_csrf}; Path=/; HttpOnly; SameSite=Strict");
+            write_http_response(
+                &mut socket,
+                "303 See Other",
+                &[
+                    ("Location", "/"),
+                    ("Set-Cookie", &auth_cookie),
+                    ("Set-Cookie", &csrf_cookie),
+                    ("Cache-Control", "no-store"),
+                    ("Referrer-Policy", "no-referrer"),
+                ],
+                b"",
+            )
+            .await?;
+            return Ok(());
+        }
+        write_http_response(
+            &mut socket,
+            "401 Unauthorized",
+            &[
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Cache-Control", "no-store"),
+            ],
+            b"Invalid UI authentication token.\n",
+        )
+        .await?;
+        return Ok(());
+    }
+
     if head.method == "GET"
+        && bootstrap_sec_fetch_ok
         && let Some(bootstrap_tok) = query.get("ui_token").or_else(|| {
             (route_path == "/auth")
                 .then(|| query.get("token"))
                 .flatten()
         })
-        && matches_ui_secret(bootstrap_tok, &bridge_pw_snapshot, &vault_path_snapshot)
+        && load_existing_ui_auth_token(&vault_path_snapshot).is_some_and(|expected_tok| {
+            let trimmed = bootstrap_tok.trim();
+            trimmed.len() == expected_tok.len()
+                && bool::from(trimmed.as_bytes().ct_eq(expected_tok.as_bytes()))
+        })
     {
         let clean_target = if route_path == "/auth"
             || !route_path.starts_with('/')
@@ -260,12 +404,21 @@ async fn handle_ui_connection(
         return Ok(());
     }
 
-    let ui_authorized =
-        has_valid_ui_credentials(&head.headers, &bridge_pw_snapshot, &vault_path_snapshot);
+    let challenge_proof_ok = verify_ui_challenge_proof(
+        &head.headers,
+        &head.method,
+        route_path,
+        &vault_path_snapshot,
+        &state,
+    )
+    .await;
+
+    let ui_authorized = challenge_proof_ok
+        || has_valid_ui_credentials(&head.headers, &bridge_pw_snapshot, &vault_path_snapshot);
 
     if head.method == "POST" && route_path == "/ui-nonce" {
-        let header_token_ok =
-            has_valid_ui_header_token(&head.headers, &bridge_pw_snapshot, &vault_path_snapshot);
+        let header_token_ok = challenge_proof_ok
+            || has_valid_ui_header_token(&head.headers, &bridge_pw_snapshot, &vault_path_snapshot);
         if !header_token_ok {
             write_http_response(
                 &mut socket,
@@ -492,10 +645,6 @@ async fn handle_ui_connection(
                 serde_json::to_vec(&serde_json::json!({
                     "daemon": "elektrined",
                     "authenticated": false,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "unlocked": unlocked,
-                    "ui_bind": c.ui_bind.to_string(),
-                    "webdav_bind": c.webdav_bind.to_string(),
                 }))?
             };
             write_http_response(
@@ -552,7 +701,11 @@ async fn handle_ui_connection(
             .await?;
         }
         ("GET", "/autoconfig/thunderbird.xml") => {
-            let mut c = config.read().await.clone();
+            let mut c = if ui_authorized {
+                config.read().await.clone()
+            } else {
+                crate::config::Config::default()
+            };
             let (user, primary_domain) = if ui_authorized {
                 let st = state.read().await;
                 (st.authenticated_user.clone(), st.primary_domain.clone())
@@ -1062,7 +1215,10 @@ async fn handle_ui_connection(
         ("POST", "/dav/mount") => {
             let (is_unlocked, bridge_pw) = {
                 let v = vault.read().await;
-                (v.is_unlocked(), v.bridge_password().to_string())
+                (
+                    v.is_unlocked(),
+                    Zeroizing::new(v.bridge_password().to_string()),
+                )
             };
             if !is_unlocked {
                 let msg = "Unlock or sign in to elektrined first before mounting Drive.";
@@ -1099,7 +1255,7 @@ async fn handle_ui_connection(
                 .await?;
                 return Ok(());
             }
-            let bridge_pw = vault.read().await.bridge_password().to_string();
+            let bridge_pw = Zeroizing::new(vault.read().await.bridge_password().to_string());
             let port = config.read().await.webdav_bind.port();
             let cap_token = derive_webdav_capability_token(&bridge_pw);
             let unmount_res =

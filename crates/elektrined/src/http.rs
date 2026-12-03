@@ -90,6 +90,9 @@ pub async fn read_http_head_buffered(
             .map_err(|_| "non-UTF-8 HTTP header value".to_string())?
             .trim()
             .to_string();
+        if key == "host" && headers.contains_key("host") {
+            return Err("duplicate Host headers".to_string());
+        }
         if key == "transfer-encoding" && headers.contains_key("transfer-encoding") {
             return Err("duplicate Transfer-Encoding headers".to_string());
         }
@@ -274,7 +277,9 @@ async fn read_chunked_body_in_place(
                     .await
                     .map_err(|e| format!("failed reading chunk trailers: {e}"))?;
                 if n == 0 {
-                    break wire.len();
+                    return Err(
+                        "unexpected EOF before terminating CRLF after chunked trailers".to_string(),
+                    );
                 }
                 wire.extend_from_slice(&tmp[..n]);
             };
@@ -409,10 +414,13 @@ pub fn verify_basic_auth(headers: &HashMap<String, String>, expected_pw: &str) -
 
 const DIGEST_NONCE_TTL: Duration = Duration::from_secs(900);
 const DIGEST_NONCE_MAX_ENTRIES: usize = 1024;
+const DIGEST_NONCE_MAX_UNUSED_PER_PEER: usize = 32;
+const DIGEST_NONCE_MAX_UNUSED_TOTAL: usize = 512;
 
 struct DigestNonceRecord {
     issued_at: Instant,
     last_nc: u32,
+    peer: IpAddr,
 }
 
 fn digest_nonce_store() -> &'static Mutex<HashMap<String, DigestNonceRecord>> {
@@ -420,22 +428,53 @@ fn digest_nonce_store() -> &'static Mutex<HashMap<String, DigestNonceRecord>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn issue_random_digest_nonce() -> String {
+fn issue_random_digest_nonce_for_peer(peer: IpAddr) -> String {
     let mut raw = [0u8; 24];
     fill_csprng(&mut raw);
     let nonce = data_encoding::HEXLOWER.encode(&raw);
     if let Ok(mut map) = digest_nonce_store().lock() {
         let now = Instant::now();
         map.retain(|_, rec| now.duration_since(rec.issued_at) <= DIGEST_NONCE_TTL);
-        if map.len() >= DIGEST_NONCE_MAX_ENTRIES {
-            let evict_key = map
+
+        // Enforce per-peer unused nonce cap so one peer cannot flood the store and evict others.
+        let peer_unused_count = map
+            .values()
+            .filter(|rec| rec.last_nc == 0 && rec.peer == peer)
+            .count();
+        if peer_unused_count >= DIGEST_NONCE_MAX_UNUSED_PER_PEER
+            && let Some(oldest_peer_unused) = map
+                .iter()
+                .filter(|(_, rec)| rec.last_nc == 0 && rec.peer == peer)
+                .min_by_key(|(_, rec)| rec.issued_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_peer_unused);
+        }
+
+        // Enforce global unused cap without ever evicting active (last_nc > 0) nonces.
+        let total_unused_count = map.values().filter(|rec| rec.last_nc == 0).count();
+        if total_unused_count >= DIGEST_NONCE_MAX_UNUSED_TOTAL
+            && let Some(oldest_unused) = map
                 .iter()
                 .filter(|(_, rec)| rec.last_nc == 0)
                 .min_by_key(|(_, rec)| rec.issued_at)
-                .or_else(|| map.iter().min_by_key(|(_, rec)| rec.issued_at))
-                .map(|(k, _)| k.clone());
-            if let Some(oldest_key) = evict_key {
-                map.remove(&oldest_key);
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_unused);
+        }
+
+        if map.len() >= DIGEST_NONCE_MAX_ENTRIES {
+            // Only evict unused nonces; if all slots hold active non-expired nonces, refuse to
+            // evict active sessions and reuse the peer's newest unused nonce if present.
+            if let Some(oldest_unused) = map
+                .iter()
+                .filter(|(_, rec)| rec.last_nc == 0)
+                .min_by_key(|(_, rec)| rec.issued_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_unused);
+            } else {
+                return nonce;
             }
         }
         map.insert(
@@ -443,10 +482,20 @@ fn issue_random_digest_nonce() -> String {
             DigestNonceRecord {
                 issued_at: now,
                 last_nc: 0,
+                peer,
             },
         );
     }
     nonce
+}
+
+pub fn build_digest_challenge(_expected_pw: &str) -> String {
+    build_digest_challenge_for_peer(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+}
+
+pub fn build_digest_challenge_for_peer(peer: IpAddr) -> String {
+    let nonce = issue_random_digest_nonce_for_peer(peer);
+    format!("Digest realm=\"elektrined\", nonce=\"{nonce}\", qop=\"auth\", algorithm=MD5")
 }
 
 fn validate_and_advance_digest_nonce(nonce: &str, nc_hex: &str) -> bool {
@@ -474,9 +523,39 @@ fn validate_and_advance_digest_nonce(nonce: &str, nc_hex: &str) -> bool {
     true
 }
 
-pub fn build_digest_challenge(_expected_pw: &str) -> String {
-    let nonce = issue_random_digest_nonce();
-    format!("Digest realm=\"elektrined\", nonce=\"{nonce}\", qop=\"auth\", algorithm=MD5")
+pub fn extract_http_auth_username(headers: &HashMap<String, String>) -> Option<String> {
+    let auth = headers.get("authorization")?.trim();
+    if auth.len() >= 7
+        && auth
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"basic "))
+    {
+        let decoded = BASE64_STANDARD
+            .decode(auth[6..].trim())
+            .map(Zeroizing::new)
+            .ok()?;
+        let creds = std::str::from_utf8(&decoded).ok()?;
+        let (user, _) = creds.split_once(':')?;
+        let trimmed = user.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    } else if auth.len() >= 8
+        && auth
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"digest "))
+    {
+        let params = parse_digest_params(&auth[7..]);
+        if let Some(u) = params.get("username") {
+            let trimmed = u.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
 }
 
 pub fn verify_webdav_auth(
@@ -968,5 +1047,92 @@ mod tests {
             "write_http_response_keepalive hung past timeout"
         );
         assert!(res.unwrap().unwrap_err().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn med23_rejects_duplicate_host_header_and_chunked_trailer_eof() {
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l1.accept().await.unwrap();
+            s.write_all(
+                b"GET /status.json HTTP/1.1\r\nHost: 127.0.0.1:1080\r\nHost: evil.example\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let mut c1 = TcpStream::connect(a1).await.unwrap();
+        let err1 = read_http_request(&mut c1, 1024).await.unwrap_err();
+        assert!(
+            err1.contains("duplicate Host"),
+            "expected duplicate Host rejection, got: {err1}"
+        );
+
+        // Premature EOF immediately after terminating 0\r\n (missing final CRLF)
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l2.accept().await.unwrap();
+            s.write_all(
+                b"PUT /files/a.txt HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+            )
+            .await
+            .unwrap();
+            let _ = s.shutdown().await;
+        });
+        let mut c2 = TcpStream::connect(a2).await.unwrap();
+        let err2 = read_http_request(&mut c2, 1024).await.unwrap_err();
+        assert!(
+            err2.contains("unexpected EOF"),
+            "expected premature trailer EOF error, got: {err2}"
+        );
+
+        // Premature EOF after trailer header line without blank terminating CRLF
+        let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a3 = l3.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l3.accept().await.unwrap();
+            s.write_all(
+                b"PUT /files/a.txt HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: 1\r\n",
+            )
+            .await
+            .unwrap();
+            let _ = s.shutdown().await;
+        });
+        let mut c3 = TcpStream::connect(a3).await.unwrap();
+        let err3 = read_http_request(&mut c3, 1024).await.unwrap_err();
+        assert!(
+            err3.contains("unexpected EOF"),
+            "expected incomplete trailer EOF error, got: {err3}"
+        );
+    }
+
+    #[test]
+    fn med25_digest_nonce_flood_does_not_evict_active_session_nonces() {
+        use std::net::Ipv4Addr;
+
+        let victim_peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let attacker_peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let chal = build_digest_challenge_for_peer(victim_peer);
+        let victim_nonce = chal
+            .split("nonce=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap()
+            .to_string();
+
+        // Mark victim nonce as active (last_nc = 1)
+        assert!(validate_and_advance_digest_nonce(&victim_nonce, "00000001"));
+
+        // Flood with > 1200 unused challenges from attacker
+        for _ in 0..1200 {
+            let _ = build_digest_challenge_for_peer(attacker_peer);
+        }
+
+        // Victim's active nonce must NOT have been evicted
+        assert!(
+            validate_and_advance_digest_nonce(&victim_nonce, "00000002"),
+            "active Digest nonce must survive unused-challenge flood"
+        );
     }
 }

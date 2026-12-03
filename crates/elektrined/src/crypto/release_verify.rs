@@ -47,6 +47,9 @@ pub enum ReleaseVerifyError {
     SignatureVerificationFailed,
     InvalidPqPublicKeyEncoding,
     InvalidPqSignatureEncoding,
+    MissingPqSignature {
+        path: String,
+    },
     PqSignatureVerificationFailed,
     InvalidManifestFormat,
     ArtifactNotInManifest {
@@ -84,6 +87,10 @@ impl std::fmt::Display for ReleaseVerifyError {
             Self::InvalidPqSignatureEncoding => {
                 f.write_str("invalid SHA256SUMS.mldsa65.sig base64 encoding")
             }
+            Self::MissingPqSignature { path } => write!(
+                f,
+                "required ML-DSA-65 post-quantum signature file '{path}' is missing (pass --allow-classical-only to explicitly allow legacy Ed25519-only verification)"
+            ),
             Self::PqSignatureVerificationFailed => {
                 f.write_str("ML-DSA-65 signature verification failed for SHA256SUMS")
             }
@@ -442,6 +449,26 @@ pub fn verify_release_files_hybrid(
     pq_sig_path: Option<&Path>,
     pq_pubkey_override: Option<&str>,
 ) -> Result<VerifiedReleaseManifest, ReleaseVerifyError> {
+    verify_release_files_with_policy(
+        sums_path,
+        sig_path,
+        artifact_path,
+        pubkey_override,
+        pq_sig_path,
+        pq_pubkey_override,
+        false,
+    )
+}
+
+pub fn verify_release_files_with_policy(
+    sums_path: &Path,
+    sig_path: &Path,
+    artifact_path: Option<&Path>,
+    pubkey_override: Option<&str>,
+    pq_sig_path: Option<&Path>,
+    pq_pubkey_override: Option<&str>,
+    allow_classical_only: bool,
+) -> Result<VerifiedReleaseManifest, ReleaseVerifyError> {
     let pubkey = resolve_release_pubkey(pubkey_override)?;
 
     let sums_bytes = fs::read(sums_path).map_err(|e| ReleaseVerifyError::Io {
@@ -461,7 +488,8 @@ pub fn verify_release_files_hybrid(
     let env_pq_set = std::env::var("ELEKTRINED_RELEASE_PQ_PUBKEY")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
-    let require_pq = pq_sig_path.is_some()
+    let require_pq = !allow_classical_only
+        || pq_sig_path.is_some()
         || pq_pubkey_override
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
@@ -470,6 +498,11 @@ pub fn verify_release_files_hybrid(
 
     let pq_verified = if require_pq {
         let effective_pq_sig_path = pq_sig_path.unwrap_or(sibling_pq_sig.as_path());
+        if !effective_pq_sig_path.is_file() {
+            return Err(ReleaseVerifyError::MissingPqSignature {
+                path: effective_pq_sig_path.display().to_string(),
+            });
+        }
         let pq_pubkey = resolve_release_pq_pubkey(pq_pubkey_override)?;
         let pq_sig_text =
             fs::read_to_string(effective_pq_sig_path).map_err(|e| ReleaseVerifyError::Io {

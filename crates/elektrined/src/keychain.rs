@@ -10,7 +10,143 @@ use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const KEYCHAIN_SERVICE: &str = "com.elektrine.elektrined";
-const SESSION_ENVELOPE_AAD: &[u8] = b"elektrined-saved-session-v1";
+const SESSION_ENVELOPE_AAD_V1: &[u8] = b"elektrined-saved-session-v1";
+
+fn session_envelope_aad_v2(version: u8, backend: &str, account: &str) -> Vec<u8> {
+    format!("elektrined-saved-session-v2|v={version}|backend={backend}|account={account}")
+        .into_bytes()
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
+pub(crate) fn read_owner_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_o_nofollow())
+            .open(path)?;
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to read non-regular file",
+            ));
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or non-regular file",
+            ));
+        }
+        let mut f = fs::File::open(path)?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_windows_owner_only_acl(path: &Path, is_dir: bool) -> Result<(), String> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let icacls = sys_root.join("System32").join("icacls.exe");
+    let user = std::env::var("USERNAME")
+        .ok()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty() && !u.chars().any(|c| c.is_control() || matches!(c, '*' | '?')))
+        .ok_or_else(|| "Unable to determine current Windows user for ACL hardening".to_string())?;
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && !d.chars().any(|c| c.is_control() || matches!(c, '*' | '?')));
+    let principal = match domain {
+        Some(d) => format!("{d}\\{user}"),
+        None => user,
+    };
+    let grant = if is_dir {
+        format!("{principal}:(OI)(CI)F")
+    } else {
+        format!("{principal}:(F)")
+    };
+    let output = std::process::Command::new(&icacls)
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to invoke icacls for {}: {e}", path.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "icacls failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SavedDaemonSession {
@@ -90,6 +226,83 @@ fn network_settings_file_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join("network.json")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PersistedKtRecipientEntry {
+    pub fingerprint: String,
+    #[serde(default)]
+    pub tree_position: u64,
+    #[serde(default)]
+    pub leaf_timestamp_ms: u64,
+    #[serde(default)]
+    pub key_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PersistedKtState {
+    pub origin: String,
+    pub log_key_b64: String,
+    pub tree_size: u64,
+    pub root_hash: String,
+    #[serde(default)]
+    pub witness_quorum: usize,
+    #[serde(default)]
+    pub witness_keys: Vec<String>,
+    #[serde(default)]
+    pub recipients: std::collections::HashMap<String, PersistedKtRecipientEntry>,
+}
+
+fn pq_opaque_pins_file_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("pq_opaque_pins.json")
+}
+
+pub fn save_daemon_pq_opaque_pins(
+    vault_dir: &Path,
+    pins: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    ensure_secure_dir(vault_dir)?;
+    let bytes = serde_json::to_vec_pretty(pins)
+        .map_err(|e| format!("Failed to serialize PQ-OPAQUE key pins: {e}"))?;
+    write_owner_only_file(&pq_opaque_pins_file_path(vault_dir), &bytes)
+}
+
+pub fn load_daemon_pq_opaque_pins(
+    vault_dir: &Path,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let path = pq_opaque_pins_file_path(vault_dir);
+    let raw = match read_owner_file(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::HashMap::new());
+        }
+        Err(e) => return Err(format!("Failed to read PQ-OPAQUE key pins: {e}")),
+    };
+    serde_json::from_slice(&raw)
+        .map_err(|e| format!("Failed to parse corrupted PQ-OPAQUE key pins JSON: {e}"))
+}
+
+fn kt_state_file_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("kt_state.json")
+}
+
+pub fn save_daemon_kt_state(vault_dir: &Path, state: &PersistedKtState) -> Result<(), String> {
+    ensure_secure_dir(vault_dir)?;
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("Failed to serialize KT checkpoint state: {e}"))?;
+    write_owner_only_file(&kt_state_file_path(vault_dir), &bytes)
+}
+
+pub fn load_daemon_kt_state(vault_dir: &Path) -> Result<Option<PersistedKtState>, String> {
+    let path = kt_state_file_path(vault_dir);
+    let raw = match read_owner_file(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to read KT checkpoint state: {e}")),
+    };
+    serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(|e| format!("Failed to parse corrupted KT checkpoint state JSON: {e}"))
+}
+
 fn recipient_pins_file_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join("recipient_pins.json")
 }
@@ -108,7 +321,7 @@ pub fn load_daemon_recipient_pins(
     vault_dir: &Path,
 ) -> Result<std::collections::HashMap<String, String>, String> {
     let path = recipient_pins_file_path(vault_dir);
-    let raw = match fs::read(&path) {
+    let raw = match read_owner_file(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(std::collections::HashMap::new());
@@ -131,7 +344,7 @@ pub fn save_daemon_network_settings(
 
 pub fn load_daemon_network_settings(vault_dir: &Path) -> Option<DaemonNetworkSettings> {
     let path = network_settings_file_path(vault_dir);
-    let raw = fs::read(&path).ok()?;
+    let raw = read_owner_file(&path).ok()?;
     serde_json::from_slice(&raw).ok()
 }
 
@@ -151,7 +364,7 @@ pub fn save_daemon_kt_settings(
 
 pub fn load_daemon_kt_settings(vault_dir: &Path) -> Option<DaemonKtSettings> {
     let path = kt_settings_file_path(vault_dir);
-    let raw = fs::read(&path).ok()?;
+    let raw = read_owner_file(&path).ok()?;
     serde_json::from_slice(&raw).ok()
 }
 
@@ -171,7 +384,7 @@ pub fn save_daemon_update_settings(
 
 pub fn load_daemon_update_settings(vault_dir: &Path) -> Option<DaemonUpdateSettings> {
     let path = update_settings_file_path(vault_dir);
-    let raw = fs::read(&path).ok()?;
+    let raw = read_owner_file(&path).ok()?;
     serde_json::from_slice(&raw).ok()
 }
 
@@ -191,7 +404,7 @@ pub fn save_daemon_runtime_binds(
 
 pub fn load_daemon_runtime_binds(vault_dir: &Path) -> Option<DaemonRuntimeBinds> {
     let path = runtime_binds_file_path(vault_dir);
-    let raw = fs::read(&path).ok()?;
+    let raw = read_owner_file(&path).ok()?;
     serde_json::from_slice(&raw).ok()
 }
 
@@ -211,7 +424,9 @@ fn keychain_account_for_vault(vault_dir: &Path) -> String {
 }
 
 pub fn has_saved_session(vault_dir: &Path) -> bool {
-    session_file_path(vault_dir).is_file()
+    fs::symlink_metadata(session_file_path(vault_dir))
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
 }
 
 pub fn save_daemon_session(vault_dir: &Path, session: &SavedDaemonSession) -> Result<(), String> {
@@ -231,11 +446,13 @@ pub fn save_daemon_session(vault_dir: &Path, session: &SavedDaemonSession) -> Re
     let cipher = Aes256Gcm::new_from_slice(&wrapping_key).map_err(|_| "Invalid AES key")?;
     wrapping_key.zeroize();
 
+    let account = keychain_account_for_vault(vault_dir);
+    let aad = session_envelope_aad_v2(2, &backend_name, &account);
     let ciphertext_res = cipher.encrypt(
         &Nonce::from(iv),
         Payload {
             msg: &plaintext,
-            aad: SESSION_ENVELOPE_AAD,
+            aad: &aad,
         },
     );
     plaintext.zeroize();
@@ -243,7 +460,7 @@ pub fn save_daemon_session(vault_dir: &Path, session: &SavedDaemonSession) -> Re
     let ciphertext = ciphertext_res.map_err(|_| "Failed to encrypt session envelope")?;
 
     let envelope = EncryptedSessionEnvelope {
-        version: 1,
+        version: 2,
         backend: backend_name,
         iv: BASE64_STANDARD.encode(iv),
         ciphertext: BASE64_STANDARD.encode(ciphertext),
@@ -258,15 +475,15 @@ pub fn save_daemon_session(vault_dir: &Path, session: &SavedDaemonSession) -> Re
 
 pub fn load_daemon_session(vault_dir: &Path) -> Result<Option<SavedDaemonSession>, String> {
     let path = session_file_path(vault_dir);
-    if !path.is_file() {
-        return Ok(None);
-    }
-
-    let raw = fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw = match read_owner_file(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
+    };
     let envelope: EncryptedSessionEnvelope =
         serde_json::from_slice(&raw).map_err(|e| format!("Corrupted session.enc JSON: {e}"))?;
 
-    if envelope.version != 1 {
+    if envelope.version != 1 && envelope.version != 2 {
         return Err(format!(
             "Unsupported session.enc version {}",
             envelope.version
@@ -295,12 +512,21 @@ pub fn load_daemon_session(vault_dir: &Path) -> Result<Option<SavedDaemonSession
     let cipher = Aes256Gcm::new_from_slice(&wrapping_key).map_err(|_| "Invalid AES key")?;
     wrapping_key.zeroize();
 
+    let aad_v2;
+    let aad: &[u8] = if envelope.version == 2 {
+        let account = keychain_account_for_vault(vault_dir);
+        aad_v2 = session_envelope_aad_v2(envelope.version, &envelope.backend, &account);
+        &aad_v2
+    } else {
+        SESSION_ENVELOPE_AAD_V1
+    };
+
     let mut plaintext = cipher
         .decrypt(
             &Nonce::from(iv),
             Payload {
                 msg: &ciphertext,
-                aad: SESSION_ENVELOPE_AAD,
+                aad,
             },
         )
         .map_err(|_| "Session envelope authentication failed".to_string())?;
@@ -314,21 +540,12 @@ pub fn load_daemon_session(vault_dir: &Path) -> Result<Option<SavedDaemonSession
 
 pub fn clear_daemon_session(vault_dir: &Path) -> Result<(), String> {
     let enc_path = session_file_path(vault_dir);
-    if enc_path.exists() {
+    if fs::symlink_metadata(&enc_path).is_ok() {
         let _ = fs::remove_file(&enc_path);
     }
 
     let key_path = fallback_key_file_path(vault_dir);
-    if key_path.exists() {
-        if let Ok(len) = fs::metadata(&key_path).map(|m| m.len() as usize)
-            && len > 0
-            && len <= 4096
-        {
-            let zeros = vec![0u8; len];
-            let _ = fs::write(&key_path, &zeros);
-        }
-        let _ = fs::remove_file(&key_path);
-    }
+    scrub_and_remove_file(&key_path);
 
     delete_os_keychain_entry(vault_dir);
     Ok(())
@@ -346,12 +563,15 @@ pub fn load_or_create_bridge_password(vault_dir: &Path, fallback_random: &str) -
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(raw) = macos_load_generic_password(&account)
-            && let Ok(pw) = String::from_utf8(raw)
-        {
-            let trimmed = pw.trim();
-            if trimmed.len() >= 24 {
-                return trimmed.to_string();
+        if let Ok(mut raw) = macos_load_generic_password(&account) {
+            let valid = std::str::from_utf8(&raw)
+                .ok()
+                .map(|s| s.trim())
+                .filter(|s| s.len() >= 24)
+                .map(str::to_string);
+            raw.zeroize();
+            if let Some(pw) = valid {
+                return pw;
             }
         }
         let _ = macos_store_generic_password(&account, fallback_random);
@@ -360,12 +580,15 @@ pub fn load_or_create_bridge_password(vault_dir: &Path, fallback_random: &str) -
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Ok(raw) = linux_secret_tool_lookup(&account)
-            && let Ok(pw) = String::from_utf8(raw)
-        {
-            let trimmed = pw.trim();
-            if trimmed.len() >= 24 {
-                return trimmed.to_string();
+        if let Ok(mut raw) = linux_secret_tool_lookup(&account) {
+            let valid = std::str::from_utf8(&raw)
+                .ok()
+                .map(|s| s.trim())
+                .filter(|s| s.len() >= 24)
+                .map(str::to_string);
+            raw.zeroize();
+            if let Some(pw) = valid {
+                return pw;
             }
         }
         let _ = linux_secret_tool_store(&account, fallback_random);
@@ -376,13 +599,18 @@ pub fn load_or_create_bridge_password(vault_dir: &Path, fallback_random: &str) -
     {
         let _ = ensure_secure_dir(vault_dir);
         let dpapi_file = vault_dir.join("bridge_auth.dpapi");
-        if let Ok(b64) = fs::read_to_string(&dpapi_file)
-            && let Ok(raw) = windows_dpapi_unprotect(b64.trim())
-            && let Ok(pw) = String::from_utf8(raw)
+        if let Ok(b64_bytes) = read_owner_file(&dpapi_file)
+            && let Ok(b64) = String::from_utf8(b64_bytes)
+            && let Ok(mut raw) = windows_dpapi_unprotect(b64.trim())
         {
-            let trimmed = pw.trim();
-            if trimmed.len() >= 24 {
-                return trimmed.to_string();
+            let valid = std::str::from_utf8(&raw)
+                .ok()
+                .map(|s| s.trim())
+                .filter(|s| s.len() >= 24)
+                .map(str::to_string);
+            raw.zeroize();
+            if let Some(pw) = valid {
+                return pw;
             }
         }
         if let Ok(wrapped) = windows_dpapi_protect(fallback_random.as_bytes()) {
@@ -405,11 +633,34 @@ fn insecure_file_keystore_opted_in() -> bool {
 }
 
 fn scrub_and_remove_file(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_symlink() && meta.is_file() {
         let len = meta.len().min(65_536) as usize;
         if len > 0 {
-            let zeros = vec![0u8; len];
-            let _ = fs::write(path, &zeros);
+            use std::io::Write;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(unix_o_nofollow())
+                    .open(path)
+                {
+                    let zeros = vec![0u8; len];
+                    let _ = f.write_all(&zeros);
+                    let _ = f.sync_all();
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+                    let zeros = vec![0u8; len];
+                    let _ = f.write_all(&zeros);
+                    let _ = f.sync_all();
+                }
+            }
         }
     }
     let _ = fs::remove_file(path);
@@ -565,7 +816,7 @@ fn load_wrapping_key(
                 );
             }
             let key_path = fallback_key_file_path(vault_dir);
-            let mut raw = fs::read(&key_path)
+            let mut raw = read_owner_file(&key_path)
                 .map_err(|e| format!("Missing wrapping key {}: {e}", key_path.display()))?;
             let res = decode_wrapping_key_bytes(&raw);
             raw.zeroize();
@@ -622,33 +873,74 @@ fn delete_os_keychain_entry(vault_dir: &Path) {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("secret-tool")
-            .args(["clear", "service", KEYCHAIN_SERVICE, "account", &_account])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        if let Some(bin) = resolve_secret_tool_bin() {
+            let _ = std::process::Command::new(bin)
+                .args(["clear", "service", KEYCHAIN_SERVICE, "account", &_account])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
 }
 
-fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("Failed to create vault directory {}: {e}", dir.display()))?;
+pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to use symlinked vault directory {}",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Vault path {} exists and is not a directory",
+                dir.display()
+            ));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("Failed to create vault directory {}: {e}", dir.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Failed to create vault directory {}: {e}", dir.display()))?;
+        }
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o700);
-        let _ = fs::set_permissions(dir, perms);
+        fs::set_permissions(dir, perms)
+            .map_err(|e| format!("Failed to set 0700 permissions on {}: {e}", dir.display()))?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        apply_windows_owner_only_acl(dir, true)?;
     }
 
     Ok(())
 }
 
-fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut suffix_bytes = [0u8; 8];
+pub(crate) fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut suffix_bytes = [0u8; 16];
     crate::crypto::b64::fill_csprng(&mut suffix_bytes);
-    let rand_ext = format!("tmp.{}", data_encoding::HEXLOWER.encode(&suffix_bytes));
-    let tmp_path = path.with_extension(rand_ext);
+    let rand_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret"),
+        data_encoding::HEXLOWER.encode(&suffix_bytes)
+    );
+    let tmp_path = path.with_file_name(rand_name);
 
     #[cfg(unix)]
     {
@@ -659,9 +951,16 @@ fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .create_new(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(unix_o_nofollow())
             .open(&tmp_path)
             .map_err(|e| format!("Failed to open {}: {e}", tmp_path.display()))?;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        if let Err(e) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to set 0600 permissions on {}: {e}",
+                tmp_path.display()
+            ));
+        }
         if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("Failed to write {}: {e}", tmp_path.display()));
@@ -670,17 +969,33 @@ fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
     #[cfg(not(unix))]
     {
-        fs::write(&tmp_path, bytes)
-            .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create {}: {e}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write {}: {e}", tmp_path.display()));
+        }
+        drop(f);
+        #[cfg(target_os = "windows")]
+        if let Err(e) = apply_windows_owner_only_acl(&tmp_path, false) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
-    fs::rename(&tmp_path, path).map_err(|e| {
-        format!(
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
             "Failed to move {} -> {}: {e}",
             tmp_path.display(),
             path.display()
-        )
-    })
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -828,8 +1143,9 @@ mod macos_sec {
                 return Err("Keychain returned null password buffer".to_string());
             }
 
-            let slice = std::slice::from_raw_parts(pw_ptr as *const u8, pw_len as usize);
+            let slice = std::slice::from_raw_parts_mut(pw_ptr as *mut u8, pw_len as usize);
             let out = slice.to_vec();
+            zeroize::Zeroize::zeroize(slice);
             let _ = SecKeychainItemFreeContent(ptr::null_mut(), pw_ptr);
             Ok(out)
         }
@@ -847,11 +1163,29 @@ fn macos_load_generic_password(account: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_secret_tool_bin() -> Option<PathBuf> {
+    for candidate in [
+        "/usr/bin/secret-tool",
+        "/bin/secret-tool",
+        "/usr/local/bin/secret-tool",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn linux_secret_tool_store(account: &str, secret_hex: &str) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("secret-tool")
+    let bin = resolve_secret_tool_bin()
+        .ok_or_else(|| "secret-tool not found in standard system paths".to_string())?;
+
+    let mut child = Command::new(bin)
         .args([
             "store",
             "--label=Elektrine Local Bridge",
@@ -884,7 +1218,9 @@ fn linux_secret_tool_store(account: &str, secret_hex: &str) -> Result<(), String
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn linux_secret_tool_lookup(account: &str) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new("secret-tool")
+    let bin = resolve_secret_tool_bin()
+        .ok_or_else(|| "secret-tool not found in standard system paths".to_string())?;
+    let out = std::process::Command::new(bin)
         .args(["lookup", "service", KEYCHAIN_SERVICE, "account", account])
         .output()
         .map_err(|e| format!("secret-tool lookup failed: {e}"))?;
@@ -1043,4 +1379,45 @@ fn windows_dpapi_unprotect(wrapped_b64: &str) -> Result<Vec<u8>, String> {
         .decode(wrapped_b64.trim())
         .map_err(|_| "Invalid DPAPI base64".to_string())?;
     windows_dpapi::unprotect(&bytes)
+}
+
+#[cfg(all(test, unix))]
+mod unix_dir_perm_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn ensure_secure_dir_creates_parents_and_leaf_with_0700_mode() {
+        let base =
+            std::env::temp_dir().join(format!("elektrined-secure-dir-{}", uuid::Uuid::new_v4()));
+        let parent = base.join("nested_parent");
+        let leaf = parent.join("vault");
+
+        ensure_secure_dir(&leaf).expect("ensure_secure_dir must succeed");
+
+        for p in [&base, &parent, &leaf] {
+            let mode = fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "directory {} must be created with 0700 permissions, got {:o}",
+                p.display(),
+                mode
+            );
+        }
+
+        // Pre-existing directory with permissive 0755 must also be tightened to 0700.
+        let existing = base.join("preexisting");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_secure_dir(&existing).expect("ensure_secure_dir must tighten preexisting dir");
+        let tightened_mode = fs::symlink_metadata(&existing)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened_mode, 0o700);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

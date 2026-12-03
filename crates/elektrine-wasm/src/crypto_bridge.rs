@@ -1,5 +1,5 @@
 use crate::EnclaveError;
-use data_encoding::{BASE64, HEXLOWER};
+use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
     BodyBlob, CAS_CHUNK_LEN, CAS_CHUNK_OVERHEAD, CasChunk, ChatFrame, FrankingStamp, HeaderBlob,
     HybridPublicKeyBundle, HybridSecretKeyBundle, KeyEpoch, Zeroizing, seal_body_blob_hybrid,
@@ -9,7 +9,7 @@ use elektrine_core::{
 };
 use rsa::PublicKey;
 use rsa::pkcs1::DecodeRsaPublicKey;
-use rsa::pkcs8::DecodePublicKey;
+use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use uuid::Uuid;
 
 pub fn encode_base64(data: &[u8]) -> String {
@@ -27,7 +27,7 @@ pub fn encode_hex(data: &[u8]) -> String {
 }
 
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, EnclaveError> {
-    HEXLOWER
+    HEXLOWER_PERMISSIVE
         .decode(s.trim().as_bytes())
         .map_err(|e| EnclaveError::InvalidPayload(format!("Hex decoding failed: {e}")))
 }
@@ -49,11 +49,23 @@ pub fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveError
 
 pub fn parse_bytes_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveError> {
     let clean = s.trim();
-    let clean = clean
-        .strip_prefix("hex:")
-        .or_else(|| clean.strip_prefix("base64:"))
-        .unwrap_or(clean)
-        .trim();
+    if let Some(hex_part) = clean.strip_prefix("hex:") {
+        return decode_hex_fixed::<N>(hex_part.trim());
+    }
+    if let Some(b64_part) = clean.strip_prefix("base64:") {
+        let mut bytes = Zeroizing::new(decode_base64(b64_part.trim())?);
+        if bytes.len() != N {
+            zeroize_with_fence(&mut *bytes);
+            return Err(EnclaveError::InvalidPayload(format!(
+                "Expected {N} bytes in Base64, found {}",
+                bytes.len()
+            )));
+        }
+        let mut out = [0u8; N];
+        out.copy_from_slice(&bytes);
+        zeroize_with_fence(&mut *bytes);
+        return Ok(out);
+    }
     if clean.len() == N * 2 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
         decode_hex_fixed::<N>(clean)
     } else {
@@ -114,14 +126,25 @@ pub fn parse_rsa_public_key(der_b64: &str) -> Result<PublicKey, EnclaveError> {
     ))
 }
 
+pub fn rsa_public_key_fingerprint(pk: &PublicKey) -> Result<[u8; 32], EnclaveError> {
+    let spki = pk.to_public_key_der().map_err(|e| {
+        EnclaveError::InternalError(format!(
+            "Failed to encode RSA SPKI DER for fingerprint: {e}"
+        ))
+    })?;
+    Ok(*blake3::hash(spki.as_bytes()).as_bytes())
+}
+
 pub fn parse_plaintext_or_base64(val: &serde_json::Value) -> Result<Vec<u8>, EnclaveError> {
     match val {
         serde_json::Value::Object(map) => {
             if let Some(b64) = map.get("base64").and_then(|v| v.as_str()) {
                 decode_base64(b64.trim())
+            } else if let Some(utf8) = map.get("utf8").and_then(|v| v.as_str()) {
+                Ok(utf8.as_bytes().to_vec())
             } else {
                 Err(EnclaveError::InvalidPayload(
-                    "Expected object with 'base64' field".to_string(),
+                    "Expected object with 'base64' or 'utf8' field".to_string(),
                 ))
             }
         }
@@ -141,16 +164,8 @@ pub fn parse_plaintext_or_base64(val: &serde_json::Value) -> Result<Vec<u8>, Enc
             Ok(bytes)
         }
         serde_json::Value::String(s) => {
-            let trimmed = s.trim();
-            if let Some(rest) = trimmed.strip_prefix("base64:") {
+            if let Some(rest) = s.strip_prefix("base64:") {
                 decode_base64(rest.trim())
-            } else if trimmed.len() >= 1_000_000 {
-                if let Ok(b) = BASE64.decode(trimmed.as_bytes())
-                    && b.len() == CAS_CHUNK_LEN
-                {
-                    return Ok(b);
-                }
-                Ok(s.as_bytes().to_vec())
             } else {
                 Ok(s.as_bytes().to_vec())
             }
@@ -168,7 +183,7 @@ pub fn parse_optional_aad(
     match val {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(s)) => {
-            if let Some(rest) = s.trim().strip_prefix("base64:") {
+            if let Some(rest) = s.strip_prefix("base64:") {
                 Ok(Some(decode_base64(rest.trim())?))
             } else {
                 Ok(Some(s.as_bytes().to_vec()))
@@ -192,6 +207,9 @@ pub fn parse_optional_aad(
         Some(serde_json::Value::Object(map)) => {
             if let Some(b64) = map.get("base64").and_then(|v| v.as_str()) {
                 return Ok(Some(decode_base64(b64.trim())?));
+            }
+            if let Some(utf8) = map.get("utf8").and_then(|v| v.as_str()) {
+                return Ok(Some(utf8.as_bytes().to_vec()));
             }
             if !map.is_empty() {
                 let mut bytes = Vec::with_capacity(map.len());

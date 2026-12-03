@@ -509,18 +509,31 @@ pub(super) fn escape_imap_str(s: &str) -> String {
         .replace('"', "\\\"")
 }
 
-pub(super) fn decode_sasl_plain_password(b64: &str) -> Option<String> {
-    let mut bytes = BASE64_STANDARD.decode(b64.trim()).ok()?;
+pub(super) fn decode_sasl_plain_user_and_password(b64: &str) -> (Option<String>, Option<String>) {
+    let Ok(mut bytes) = BASE64_STANDARD.decode(b64.trim()) else {
+        return (None, None);
+    };
     let res = {
         let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
         if parts.len() >= 3 {
-            String::from_utf8(parts[2].to_vec()).ok()
+            (
+                String::from_utf8(parts[1].to_vec()).ok(),
+                String::from_utf8(parts[2].to_vec()).ok(),
+            )
         } else if parts.len() == 2 {
-            String::from_utf8(parts[1].to_vec()).ok()
+            (
+                String::from_utf8(parts[0].to_vec()).ok(),
+                String::from_utf8(parts[1].to_vec()).ok(),
+            )
         } else {
-            None
+            (None, None)
         }
     };
     zeroize::Zeroize::zeroize(&mut bytes);
     res
+}
+
+#[cfg(test)]
+pub(super) fn decode_sasl_plain_password(b64: &str) -> Option<String> {
+    decode_sasl_plain_user_and_password(b64).1
 }
