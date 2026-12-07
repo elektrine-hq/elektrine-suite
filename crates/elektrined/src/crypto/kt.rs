@@ -525,7 +525,7 @@ pub fn parse_kt_leaf_timestamp_ms(leaf: &[u8]) -> Result<u64, KtError> {
     }
     let fp_len = leaf[34] as usize;
     let expected_total_len = 1 + 32 + 1 + 1 + fp_len + 8;
-    if leaf[0] != 1 || fp_len == 0 || leaf.len() != expected_total_len {
+    if !matches!(leaf[0], 1 | 3) || fp_len == 0 || leaf.len() != expected_total_len {
         return Err(KtError::LeafMismatch);
     }
     let ts_offset = 35 + fp_len;

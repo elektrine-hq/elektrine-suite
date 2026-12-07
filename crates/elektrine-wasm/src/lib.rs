@@ -297,7 +297,10 @@ impl EnclaveError {
                 CoreError::VoucherPurposeMismatch => "VoucherPurposeMismatch",
                 CoreError::EmptySearchQuery => "InvalidPayload",
                 CoreError::SerializationError => "InternalError",
-                CoreError::InvalidVoprfElement | CoreError::InvalidVoprfScalar => "InvalidPayload",
+                CoreError::InvalidVoprfElement
+                | CoreError::InvalidVoprfScalar
+                | CoreError::ShamirSplitError
+                | CoreError::InvalidShamirShard => "InvalidPayload",
             },
         }
     }

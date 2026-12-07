@@ -1489,6 +1489,68 @@ fn dispatch_command(
             )?;
             Ok(serde_json::json!({ "imported": true }))
         }
+        "shamir_split_secret" => {
+            let secret_b64 = payload
+                .get("secret_b64")
+                .or_else(|| payload.get("secret"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_b64".to_string()))?;
+            let secret_vec = Zeroizing::new(parse_bytes_32(secret_b64)?);
+            let k_u64 = payload["threshold"]
+                .as_u64()
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing threshold".to_string()))?;
+            let n_u64 = payload["total_shards"]
+                .as_u64()
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing total_shards".to_string()))?;
+            let k = u8::try_from(k_u64)
+                .map_err(|_| EnclaveError::Core(elektrine_core::CoreError::ShamirSplitError))?;
+            let n = u8::try_from(n_u64)
+                .map_err(|_| EnclaveError::Core(elektrine_core::CoreError::ShamirSplitError))?;
+            let flags = payload
+                .get("flags")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(elektrine_core::SHAMIR_FLAG_SRS_WRAPPED);
+            let mut secret = Zeroizing::new([0u8; 32]);
+            secret.copy_from_slice(&*secret_vec);
+            let shards = elektrine_core::shamir::split_secret(&secret, k, n, flags)?;
+            let set_id_hex = shards
+                .first()
+                .map(|s| {
+                    s.set_id
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            let codes: Vec<String> = shards
+                .iter()
+                .map(|s| s.to_code().to_string())
+                .collect();
+            Ok(serde_json::json!({
+                "set_id_hex": set_id_hex,
+                "threshold": k,
+                "total_shards": n,
+                "shards": codes,
+            }))
+        }
+        "shamir_reconstruct_secret" => {
+            let raw_shards = payload
+                .get("shards")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing shards array".to_string()))?;
+            let mut parsed = Vec::with_capacity(raw_shards.len());
+            for item in raw_shards {
+                let s = item
+                    .as_str()
+                    .ok_or(EnclaveError::Core(elektrine_core::CoreError::InvalidShamirShard))?;
+                parsed.push(elektrine_core::shamir::ShamirShard::from_code(s)?);
+            }
+            let secret = elektrine_core::shamir::reconstruct_secret(&parsed)?;
+            Ok(serde_json::json!({
+                "secret_b64": encode_base64(&*secret),
+            }))
+        }
         unknown => Err(EnclaveError::UnknownCommand(unknown.to_string())),
     }
 }
@@ -1765,5 +1827,41 @@ mod tests {
         let _ = dispatch_enclave_rpc(
             &serde_json::json!({"id": "lk", "cmd": "lock", "payload": {}}).to_string(),
         );
+    }
+
+    #[test]
+    fn shamir_split_and_reconstruct_rpc_roundtrip() {
+        let secret = [0x42u8; 32];
+        let split_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "ss1",
+                "cmd": "shamir_split_secret",
+                "payload": {
+                    "secret_b64": encode_base64(&secret),
+                    "threshold": 2,
+                    "total_shards": 3,
+                    "flags": 1
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(split_res["ok"], true);
+        let shards = split_res["data"]["shards"].as_array().unwrap();
+        assert_eq!(shards.len(), 3);
+
+        let rec_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "sr1",
+                "cmd": "shamir_reconstruct_secret",
+                "payload": {
+                    "shards": [shards[0], shards[2]]
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(rec_res["ok"], true);
+        assert_eq!(rec_res["data"]["secret_b64"], encode_base64(&secret));
     }
 }

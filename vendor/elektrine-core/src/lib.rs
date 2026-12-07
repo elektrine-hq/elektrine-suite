@@ -14,9 +14,12 @@ pub use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod edge_seal;
 pub mod hybrid;
+pub mod kt_vrf;
 pub mod mail_format;
+pub mod ohttp;
 pub mod opaque;
 pub mod ristretto_voprf;
+pub mod shamir;
 pub mod vault;
 pub mod voprf;
 pub mod vouchers;
@@ -25,9 +28,11 @@ pub mod xwing;
 pub use ed25519_dalek::VerifyingKey as KtVerifyingKey;
 pub use edge_seal::*;
 pub use hybrid::*;
+pub use kt_vrf::*;
 pub use mail_format::*;
 pub use opaque::*;
 pub use ristretto_voprf::*;
+pub use shamir::*;
 pub use vault::*;
 pub use voprf::*;
 pub use vouchers::*;
@@ -121,6 +126,8 @@ pub enum CoreError {
     EmptySearchQuery,
     InvalidVoprfElement,
     InvalidVoprfScalar,
+    ShamirSplitError,
+    InvalidShamirShard,
 }
 
 impl fmt::Display for CoreError {
@@ -215,6 +222,8 @@ impl fmt::Display for CoreError {
                     "invalid RFC 3526 Group 16 VOPRF scalar (must be in 1..q)"
                 )
             }
+            Self::ShamirSplitError => write!(f, "invalid Shamir secret split parameters"),
+            Self::InvalidShamirShard => write!(f, "invalid or corrupted Shamir recovery shard"),
         }
     }
 }
@@ -243,11 +252,7 @@ pub fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-pub fn hkdf_sha256_derive_32(
-    salt: Option<&[u8]>,
-    ikm: &[u8],
-    info: &[u8],
-) -> Zeroizing<[u8; 32]> {
+pub fn hkdf_sha256_derive_32(salt: Option<&[u8]>, ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     let hk = hkdf::Hkdf::<Sha256>::new(salt, ikm);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(info, &mut *out)
