@@ -9,7 +9,7 @@ use axum::{
 use data_encoding::{BASE64, HEXLOWER};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -130,6 +130,7 @@ pub struct WitnessRuntime {
     pub pinned_logs: BTreeMap<String, VerifyingKey>,
     pub state_file: Option<PathBuf>,
     pub state: Arc<RwLock<PersistedWitnessState>>,
+    pub sev_snp_report_b64: Option<String>,
     add_checkpoint_semaphore: Arc<Semaphore>,
     persist_hook: PersistHook,
 }
@@ -177,6 +178,10 @@ impl WitnessRuntime {
             PersistedWitnessState::default()
         };
 
+        let public_key_b64 = BASE64.encode(verifying_key.as_bytes());
+        let report_data = attestation_report_data(&config.witness_name, &public_key_b64);
+        let sev_snp_report_b64 = read_sev_snp_report(&report_data);
+
         Ok(Arc::new(Self {
             witness_name: config.witness_name.clone(),
             signing_key,
@@ -184,6 +189,7 @@ impl WitnessRuntime {
             pinned_logs,
             state_file: config.state_file.clone(),
             state: Arc::new(RwLock::new(initial_state)),
+            sev_snp_report_b64,
             add_checkpoint_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ADD_CHECKPOINT)),
             persist_hook: Arc::new(|path, snapshot| persist_state_to_path(path, &snapshot)),
         }))
@@ -296,6 +302,7 @@ pub fn build_router_with_timeout(runtime: Arc<WitnessRuntime>, req_timeout: Dura
     Router::new()
         .route("/add-checkpoint", post(handle_add_checkpoint))
         .route("/pubkey", get(handle_pubkey))
+        .route("/attestation", get(handle_attestation))
         .route("/healthz", get(handle_healthz))
         .layer(middleware::from_fn(
             move |req, next: middleware::Next| async move {
@@ -522,6 +529,100 @@ async fn handle_pubkey(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoRespon
         "witness_name": rt.witness_name,
         "public_key_b64": rt.public_key_b64(),
         "c2sp_verifier_key": rt.c2sp_verifier_key(),
+        "logs": logs
+    }))
+}
+
+pub fn attestation_binding_string(witness_name: &str, public_key_b64: &str) -> String {
+    format!("elektrine-kt-witness-v1:{witness_name}:{public_key_b64}")
+}
+
+pub fn attestation_report_data(witness_name: &str, public_key_b64: &str) -> [u8; 64] {
+    let binding = attestation_binding_string(witness_name, public_key_b64);
+    Sha512::digest(binding.as_bytes()).into()
+}
+
+#[cfg(target_os = "linux")]
+fn read_sev_snp_report(report_data: &[u8; 64]) -> Option<String> {
+    use std::os::unix::io::AsRawFd;
+
+    unsafe extern "C" {
+        fn ioctl(fd: core::ffi::c_int, request: core::ffi::c_ulong, ...) -> core::ffi::c_int;
+    }
+
+    #[repr(C)]
+    struct SnpReportReq {
+        user_data: [u8; 64],
+        vmpl: u32,
+        rsvd: [u8; 28],
+    }
+
+    #[repr(C)]
+    struct SnpReportResp {
+        data: [u8; 4000],
+    }
+
+    #[repr(C)]
+    struct SnpGuestRequestIoctl {
+        msg_version: u8,
+        req_data: u64,
+        resp_data: u64,
+        exitinfo2: u64,
+    }
+
+    const SNP_GET_REPORT: core::ffi::c_ulong = 0xC020_5300;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/sev-guest")
+        .ok()?;
+
+    let mut req = SnpReportReq {
+        user_data: *report_data,
+        vmpl: 0,
+        rsvd: [0u8; 28],
+    };
+    let mut resp = SnpReportResp { data: [0u8; 4000] };
+    let mut ioctl_arg = SnpGuestRequestIoctl {
+        msg_version: 1,
+        req_data: (&mut req as *mut SnpReportReq) as u64,
+        resp_data: (&mut resp as *mut SnpReportResp) as u64,
+        exitinfo2: 0,
+    };
+
+    // SAFETY: `ioctl_arg` points to stack-allocated POD structs sized per Linux `sev-guest` UAPI.
+    let rc = unsafe { ioctl(file.as_raw_fd(), SNP_GET_REPORT, &mut ioctl_arg) };
+    if rc != 0 {
+        return None;
+    }
+
+    let status = u32::from_le_bytes(resp.data[0..4].try_into().ok()?);
+    let size = u32::from_le_bytes(resp.data[4..8].try_into().ok()?) as usize;
+    if status != 0 || !(1184..=3968).contains(&size) {
+        return None;
+    }
+    Some(BASE64.encode(&resp.data[32..32 + 1184]))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_sev_snp_report(_report_data: &[u8; 64]) -> Option<String> {
+    None
+}
+
+async fn handle_attestation(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoResponse {
+    let logs = rt.state.read().await.logs.clone();
+    let pk_b64 = rt.public_key_b64();
+    let report_data = attestation_report_data(&rt.witness_name, &pk_b64);
+    Json(serde_json::json!({
+        "version": "kt-witness-attest-v1",
+        "witness_name": rt.witness_name,
+        "public_key_b64": pk_b64,
+        "c2sp_verifier_key": rt.c2sp_verifier_key(),
+        "report_data_binding": attestation_binding_string(&rt.witness_name, &pk_b64),
+        "report_data_sha512_hex": HEXLOWER.encode(&report_data),
+        "sev_snp_report_present": rt.sev_snp_report_b64.is_some(),
+        "sev_snp_report": rt.sev_snp_report_b64,
+        "ram_only": rt.state_file.is_none(),
         "logs": logs
     }))
 }
@@ -1530,5 +1631,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn attestation_endpoint_binds_witness_pubkey_via_sha512_report_data() {
+        let mut pinned = BTreeMap::new();
+        pinned.insert("elektrine.com/kt/v1".to_string(), [0x11u8; 32]);
+        let mut rt = WitnessRuntime::new(WitnessConfig {
+            witness_name: "witness-ca.elektrine.com".to_string(),
+            signing_seed: [0x22u8; 32],
+            pinned_logs: pinned,
+            state_file: None,
+        })
+        .unwrap();
+        let fake_report = BASE64.encode(&[0xABu8; 1184]);
+        Arc::get_mut(&mut rt).unwrap().sev_snp_report_b64 = Some(fake_report.clone());
+
+        let pk_b64 = rt.public_key_b64();
+        let expected_rd = attestation_report_data("witness-ca.elektrine.com", &pk_b64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(rt)).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(b"GET /attestation HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        server.abort();
+
+        let body = resp.split("\r\n\r\n").nth(1).unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["version"], "kt-witness-attest-v1");
+        assert_eq!(json["witness_name"], "witness-ca.elektrine.com");
+        assert_eq!(json["public_key_b64"], pk_b64);
+        assert_eq!(json["report_data_sha512_hex"], HEXLOWER.encode(&expected_rd));
+        assert_eq!(json["sev_snp_report_present"], true);
+        assert_eq!(json["sev_snp_report"], fake_report);
+        assert_eq!(json["ram_only"], true);
     }
 }
