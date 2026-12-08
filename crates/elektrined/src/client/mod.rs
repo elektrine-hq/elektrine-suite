@@ -454,6 +454,144 @@ impl ElektrineApiClient {
         let witnesses = TrustedWitnessConfig::resolve_all(configs)?;
         Ok(self.with_kt_witnesses(witnesses, quorum))
     }
+
+    pub fn tor_enabled(&self) -> bool {
+        self.tor_proxy.is_some()
+    }
+
+    fn default_continuity_policy(&self) -> crate::crypto::continuity::ContinuityTrustPolicy {
+        let parsed_host = reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+
+        let mut policy = if crate::crypto::continuity::is_official_elektrine_host(&parsed_host) {
+            crate::crypto::continuity::ContinuityTrustPolicy::default_official_elektrine()
+        } else {
+            crate::crypto::continuity::ContinuityTrustPolicy {
+                allow_local: is_loopback_host(&parsed_host),
+                ..Default::default()
+            }
+        };
+
+        if let Some(ref kt_pub) = self.trusted_kt_pubkey_b64
+            && let Ok(updated) = policy.clone().with_extra_ed25519_b64(kt_pub)
+        {
+            policy = updated;
+        }
+        policy
+    }
+
+    /// Fetches, verifies (Ed25519 + optional ML-DSA-65 with anti-rollback and
+    /// PQ anti-downgrade), and atomically pins (`0600`) the server's
+    /// `elektrine-continuity-manifest-v1` manifest into `trust_state_dir`.
+    pub async fn fetch_and_pin_continuity_manifest(
+        &self,
+    ) -> Result<crate::crypto::continuity::VerifiedContinuityManifest, String> {
+        let policy = self.default_continuity_policy();
+        self.fetch_and_pin_continuity_manifest_with_policy(&policy)
+            .await
+    }
+
+    pub async fn fetch_and_pin_continuity_manifest_with_policy(
+        &self,
+        policy: &crate::crypto::continuity::ContinuityTrustPolicy,
+    ) -> Result<crate::crypto::continuity::VerifiedContinuityManifest, String> {
+        use crate::crypto::continuity::{
+            CONTINUITY_API_PATH, CONTINUITY_WELL_KNOWN_PATH, verify_and_pin_continuity_manifest,
+        };
+
+        let paths = [CONTINUITY_WELL_KNOWN_PATH, CONTINUITY_API_PATH];
+        let mut last_err = String::new();
+
+        for (idx, path) in paths.iter().enumerate() {
+            let url = format!("{}{}", self.base_url, path);
+            let resp = match self.http.get(&url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(format_transport_error(
+                        "Continuity manifest fetch failed",
+                        &e,
+                        self.tor_proxy,
+                    ));
+                }
+            };
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND && idx + 1 < paths.len() {
+                last_err = format!("Continuity endpoint {path} returned HTTP 404");
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!(
+                    "Continuity manifest request to {url} returned HTTP {}",
+                    status.as_u16()
+                ));
+            }
+
+            let raw_val =
+                read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES).await?;
+            return verify_and_pin_continuity_manifest(
+                &raw_val,
+                policy,
+                self.trust_state_dir.as_deref(),
+            )
+            .map_err(|e| format!("continuity_manifest_verification_failed: {e}"));
+        }
+
+        Err(if last_err.is_empty() {
+            "Continuity manifest endpoint not found".to_string()
+        } else {
+            last_err
+        })
+    }
+
+    /// Resolves ordered sovereign failover URLs (`backup_domains` -> `.onion`
+    /// when Tor enabled -> direct attested `https://<edge_ip>` with SPKI pin)
+    /// from the persisted continuity manifest in `trust_state_dir`.
+    pub fn resolve_failover_urls(
+        &self,
+    ) -> Result<Vec<crate::crypto::continuity::FailoverEndpoint>, String> {
+        let Some(dir) = self.trust_state_dir.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let Some(pinned) = crate::crypto::continuity::load_pinned_continuity_state(dir)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(crate::crypto::continuity::failover_endpoints(
+            &pinned.manifest,
+            self.tor_enabled(),
+        ))
+    }
+
+    /// Refreshes the continuity manifest against the primary `base_url`; if
+    /// primary verification fails or the primary host is unreachable/seized,
+    /// falls back to the pinned sovereign failover endpoints so callers can
+    /// automatically switch servers.
+    pub async fn refresh_continuity_or_failover(
+        &self,
+        policy: &crate::crypto::continuity::ContinuityTrustPolicy,
+    ) -> Result<
+        Result<
+            crate::crypto::continuity::VerifiedContinuityManifest,
+            Vec<crate::crypto::continuity::FailoverEndpoint>,
+        >,
+        String,
+    > {
+        match self.fetch_and_pin_continuity_manifest_with_policy(policy).await {
+            Ok(verified) => Ok(Ok(verified)),
+            Err(primary_err) => {
+                let failovers = self.resolve_failover_urls()?;
+                if failovers.is_empty() {
+                    Err(primary_err)
+                } else {
+                    Ok(Err(failovers))
+                }
+            }
+        }
+    }
 }
 
 fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {

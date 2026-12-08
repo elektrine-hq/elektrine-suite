@@ -8,6 +8,7 @@ use wasm_bindgen::prelude::*;
 
 pub mod crypto_bridge;
 pub mod fts5;
+pub mod kt_stark;
 pub mod openmls_engine;
 pub mod session;
 pub mod worker;

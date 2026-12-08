@@ -1,4 +1,5 @@
 pub mod b64;
+pub mod continuity;
 pub mod envelope;
 pub mod kdf;
 pub mod kt;

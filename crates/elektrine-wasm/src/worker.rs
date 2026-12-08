@@ -10,6 +10,9 @@ use crate::crypto_bridge::{
     verify_franking, verify_franking_commitment,
 };
 use crate::fts5::build_fts5_query;
+use crate::kt_stark::{
+    KtStarkProof, KtTransitionInput, prove_kt_stark_transition, verify_kt_stark_transition,
+};
 use crate::openmls_engine::SnapshotSealContext;
 use crate::session::{EnclaveSession, UnlockedSession, verify_scope_matches_unlocked_account};
 use crate::{EnclaveError, MAX_HYBRID_SEAL_FLOOR, validate_mailbox_kind};
@@ -1551,6 +1554,187 @@ fn dispatch_command(
                 "secret_b64": encode_base64(&*secret),
             }))
         }
+        "prove_kt_stark_transition" => {
+            let input: KtTransitionInput = serde_json::from_value(payload.clone())
+                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid KT STARK input: {e}")))?;
+            let proof = prove_kt_stark_transition(&input)?;
+            serde_json::to_value(&proof)
+                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+        }
+        "verify_kt_stark_transition" => {
+            let proof_val = payload.get("proof").unwrap_or(payload);
+            let proof: KtStarkProof = match serde_json::from_value(proof_val.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(serde_json::json!({
+                        "valid": false,
+                        "reason": format!("malformed_proof: {e}")
+                    }));
+                }
+            };
+            let result = verify_kt_stark_transition(&proof);
+            serde_json::to_value(&result)
+                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+        }
+        "attested_rln_commit" => {
+            let secret_hex = payload
+                .get("secret_hex")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?;
+            let secret = elektrine_core::attested_rln::hex_to_fe4(secret_hex)
+                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
+            let commitment = elektrine_core::attested_rln::commit_identity(&secret);
+            Ok(serde_json::json!({
+                "commitment_hex": elektrine_core::attested_rln::fe4_to_hex(&commitment),
+                "commitment": commitment
+            }))
+        }
+        "attested_rln_prove" => {
+            let secret_hex = payload
+                .get("secret_hex")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?;
+            let root_hex = payload
+                .get("merkle_root_hex")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    EnclaveError::InvalidPayload("Missing merkle_root_hex".to_string())
+                })?;
+            let domain = payload
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing domain".to_string()))?;
+            let epoch = payload
+                .get("epoch")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing epoch".to_string()))?;
+            let slot = payload.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let message = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let sibling_hexes = parse_string_array(payload.get("merkle_siblings_hex"));
+            let path_bits: Vec<bool> = payload
+                .get("merkle_path_bits")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| item.as_bool().unwrap_or(false))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let secret = elektrine_core::attested_rln::hex_to_fe4(secret_hex)
+                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
+            let merkle_root = elektrine_core::attested_rln::hex_to_fe4(root_hex)
+                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid root_hex: {e}")))?;
+            let mut siblings = Vec::with_capacity(sibling_hexes.len());
+            for h in &sibling_hexes {
+                siblings.push(
+                    elektrine_core::attested_rln::hex_to_fe4(h).map_err(|e| {
+                        EnclaveError::InvalidPayload(format!("Invalid sibling_hex: {e}"))
+                    })?,
+                );
+            }
+            let scope = elektrine_core::attested_rln::derive_scope(domain, epoch, slot);
+            let msg_m = elektrine_core::attested_rln::hash_message(message.as_bytes());
+            let witness = elektrine_core::attested_rln::RlnWitness {
+                secret,
+                merkle_siblings: siblings,
+                merkle_path_bits: path_bits,
+            };
+            let proof =
+                elektrine_core::attested_rln::prove_rln(&witness, &merkle_root, &scope, &msg_m)
+                    .map_err(|e| EnclaveError::InvalidPayload(format!("RLN prove failed: {e}")))?;
+            serde_json::to_value(&proof)
+                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+        }
+        "attested_rln_verify" => {
+            let proof_val = payload.get("proof").unwrap_or(payload);
+            let proof: elektrine_core::attested_rln::AttestedRlnProof =
+                match serde_json::from_value(proof_val.clone()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok(serde_json::json!({
+                            "valid": false,
+                            "reason": format!("malformed_proof: {e}")
+                        }));
+                    }
+                };
+            match elektrine_core::attested_rln::verify_rln(&proof) {
+                Ok(()) => Ok(serde_json::json!({
+                    "valid": true,
+                    "version": proof.version,
+                    "nullifier_hex": elektrine_core::attested_rln::fe4_to_hex(&proof.public_inputs.nullifier),
+                    "merkle_root_hex": elektrine_core::attested_rln::fe4_to_hex(&proof.public_inputs.merkle_root)
+                })),
+                Err(e) => Ok(serde_json::json!({
+                    "valid": false,
+                    "reason": format!("{e}")
+                })),
+            }
+        }
+        "attested_rln_recover_slash" => {
+            let scope_x = elektrine_core::attested_rln::hex_to_fe4(
+                payload
+                    .get("scope_x_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing scope_x_hex".to_string()))?,
+            )
+            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            let nullifier = elektrine_core::attested_rln::hex_to_fe4(
+                payload
+                    .get("nullifier_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        EnclaveError::InvalidPayload("Missing nullifier_hex".to_string())
+                    })?,
+            )
+            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            let m1 = elektrine_core::attested_rln::hex_to_fe4(
+                payload
+                    .get("msg_m1_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing msg_m1_hex".to_string()))?,
+            )
+            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            let y1 = elektrine_core::attested_rln::hex_to_fe4(
+                payload
+                    .get("share_y1_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        EnclaveError::InvalidPayload("Missing share_y1_hex".to_string())
+                    })?,
+            )
+            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            let m2 = elektrine_core::attested_rln::hex_to_fe4(
+                payload
+                    .get("msg_m2_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing msg_m2_hex".to_string()))?,
+            )
+            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            let y2 = elektrine_core::attested_rln::hex_to_fe4(
+                payload
+                    .get("share_y2_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        EnclaveError::InvalidPayload("Missing share_y2_hex".to_string())
+                    })?,
+            )
+            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+
+            let secret = elektrine_core::attested_rln::recover_secret_from_shares(
+                &scope_x, &nullifier, &m1, &y1, &m2, &y2,
+            )
+            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            let commitment = elektrine_core::attested_rln::commit_identity(&secret);
+            Ok(serde_json::json!({
+                "slashed": true,
+                "secret_hex": elektrine_core::attested_rln::fe4_to_hex(&secret),
+                "commitment_hex": elektrine_core::attested_rln::fe4_to_hex(&commitment)
+            }))
+        }
         unknown => Err(EnclaveError::UnknownCommand(unknown.to_string())),
     }
 }
@@ -1863,5 +2047,165 @@ mod tests {
         .unwrap();
         assert_eq!(rec_res["ok"], true);
         assert_eq!(rec_res["data"]["secret_b64"], encode_base64(&secret));
+    }
+
+    #[test]
+    fn kt_stark_transition_rpc_prove_and_verify_roundtrip() {
+        let empty_root_b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let new_root = [0x5Au8; 32];
+        let prove_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "kt-p1",
+                "cmd": "prove_kt_stark_transition",
+                "payload": {
+                    "origin": "elektrine.com/kt/v1",
+                    "old_size": 0,
+                    "old_root": empty_root_b64,
+                    "new_size": 7,
+                    "new_root": encode_base64(&new_root),
+                    "consistency_path": []
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(prove_res["ok"], true);
+        let proof = prove_res["data"].clone();
+        assert_eq!(proof["version"], "elektrine-kt-stark-goldilocks-v1");
+
+        // Verify wrapped in { proof: ... }
+        let verify_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "kt-v1",
+                "cmd": "verify_kt_stark_transition",
+                "payload": { "proof": proof }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(verify_res["ok"], true);
+        assert_eq!(verify_res["data"]["valid"], true);
+        assert_eq!(verify_res["data"]["queries_checked"], 16);
+
+        // Verify flat proof payload with tampered fri_final fails
+        let mut tampered = proof.clone();
+        tampered["fri_final"] = serde_json::json!("0");
+        let bad_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "kt-v2",
+                "cmd": "verify_kt_stark_transition",
+                "payload": tampered
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad_res["ok"], true);
+        assert_eq!(bad_res["data"]["valid"], false);
+    }
+
+    #[test]
+    fn attested_rln_rpc_commit_prove_verify_and_slash_roundtrip() {
+        let secret = elektrine_core::attested_rln::bytes_to_fe4(b"wasm-rln-test\0", b"alice");
+        let secret_hex = elektrine_core::attested_rln::fe4_to_hex(&secret);
+
+        let commit_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "rln-c1",
+                "cmd": "attested_rln_commit",
+                "payload": { "secret_hex": secret_hex }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(commit_res["ok"], true);
+        let commitment_hex = commit_res["data"]["commitment_hex"].as_str().unwrap();
+        let commitment = elektrine_core::attested_rln::hex_to_fe4(commitment_hex).unwrap();
+
+        let (root, siblings, bits) =
+            elektrine_core::attested_rln::merkle_root_and_path(&[commitment], 0).unwrap();
+        let root_hex = elektrine_core::attested_rln::fe4_to_hex(&root);
+        let siblings_hex: Vec<String> = siblings
+            .iter()
+            .map(elektrine_core::attested_rln::fe4_to_hex)
+            .collect();
+
+        let p1: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "rln-p1",
+                "cmd": "attested_rln_prove",
+                "payload": {
+                    "secret_hex": secret_hex,
+                    "merkle_root_hex": root_hex,
+                    "merkle_siblings_hex": siblings_hex,
+                    "merkle_path_bits": bits,
+                    "domain": "any-site.example",
+                    "epoch": "2026-12-07T23",
+                    "slot": 0,
+                    "message": "req-1"
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(p1["ok"], true);
+        let proof1 = p1["data"].clone();
+
+        let v1: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "rln-v1",
+                "cmd": "attested_rln_verify",
+                "payload": { "proof": proof1 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(v1["ok"], true);
+        assert_eq!(v1["data"]["valid"], true);
+
+        let p2: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "rln-p2",
+                "cmd": "attested_rln_prove",
+                "payload": {
+                    "secret_hex": secret_hex,
+                    "merkle_root_hex": root_hex,
+                    "merkle_siblings_hex": siblings_hex,
+                    "merkle_path_bits": bits,
+                    "domain": "any-site.example",
+                    "epoch": "2026-12-07T23",
+                    "slot": 0,
+                    "message": "req-2"
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(p2["ok"], true);
+
+        let pub1: elektrine_core::attested_rln::RlnPublicInputs =
+            serde_json::from_value(p1["data"]["public_inputs"].clone()).unwrap();
+        let pub2: elektrine_core::attested_rln::RlnPublicInputs =
+            serde_json::from_value(p2["data"]["public_inputs"].clone()).unwrap();
+
+        let slash_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+            &serde_json::json!({
+                "id": "rln-s1",
+                "cmd": "attested_rln_recover_slash",
+                "payload": {
+                    "scope_x_hex": elektrine_core::attested_rln::fe4_to_hex(&pub1.scope_x),
+                    "nullifier_hex": elektrine_core::attested_rln::fe4_to_hex(&pub1.nullifier),
+                    "msg_m1_hex": elektrine_core::attested_rln::fe4_to_hex(&pub1.msg_m),
+                    "share_y1_hex": elektrine_core::attested_rln::fe4_to_hex(&pub1.share_y),
+                    "msg_m2_hex": elektrine_core::attested_rln::fe4_to_hex(&pub2.msg_m),
+                    "share_y2_hex": elektrine_core::attested_rln::fe4_to_hex(&pub2.share_y)
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(slash_res["ok"], true);
+        assert_eq!(slash_res["data"]["slashed"], true);
+        assert_eq!(slash_res["data"]["secret_hex"], secret_hex);
+        assert_eq!(slash_res["data"]["commitment_hex"], commitment_hex);
     }
 }

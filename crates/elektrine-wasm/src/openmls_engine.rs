@@ -15,10 +15,14 @@ use crate::EnclaveError;
 pub const OPENMLS_PROTOCOL: &str = "openmls-rfc9420-v1";
 pub const APP_EXPORT_LABEL: &str = "elektrine-chat-app-v1";
 pub const EPOCH_EXPORT_LABEL: &str = "elektrine-chat-epoch-v1";
+pub const HIDDEN_CONTEXT_EXPORT_LABEL: &str = "elektrine-hidden-mls-ctx-v1";
+pub const HIDDEN_GROUP_CONTEXT_MAGIC: &[u8; 6] = b"EKHM01";
 pub const PQ_CIPHERSUITE: Ciphersuite =
     Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
 
 const SEALED_SNAPSHOT_MAGIC: &[u8; 6] = b"EMLS1\x00";
+const MAX_HIDDEN_CONTEXT_BYTES: usize = 256 * 1024;
+const HIDDEN_CONTEXT_AAD_PREFIX: &[u8] = b"EKHM01:aad:";
 
 pub struct SnapshotSealContext<'a> {
     pub key: &'a [u8; 32],
@@ -145,6 +149,111 @@ pub fn ciphersuite_name(cs: Ciphersuite) -> String {
 pub struct OpenMlsMemberInfo {
     pub device_id: String,
     pub signature_pk_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenGroupMember {
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_pk_b64: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenGroupContextPayload {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub members: Vec<HiddenGroupMember>,
+    #[serde(default)]
+    pub roles: HashMap<String, String>,
+}
+
+/// Builds canonical AAD binding a sealed hidden MLS group context to
+/// `(opaque_bucket_id, epoch)`:
+/// `"EKHM01:aad:" || u32_be(bucket_id.len()) || bucket_id_utf8 || u64_be(epoch)`.
+pub fn hidden_group_context_aad(opaque_bucket_id: &str, epoch: u64) -> Vec<u8> {
+    let bucket_bytes = opaque_bucket_id.as_bytes();
+    let mut aad = Vec::with_capacity(HIDDEN_CONTEXT_AAD_PREFIX.len() + 4 + bucket_bytes.len() + 8);
+    aad.extend_from_slice(HIDDEN_CONTEXT_AAD_PREFIX);
+    aad.extend_from_slice(&(bucket_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(bucket_bytes);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+/// Encrypts `{name, avatar, members, roles}` under a 32-byte MLS export secret
+/// using XChaCha20-Poly1305 with the `EKHM01` prefix and AAD bound to
+/// `(opaque_bucket_id, epoch)`.
+pub fn seal_hidden_group_context_with_secret(
+    export_secret: &[u8; 32],
+    opaque_bucket_id: &str,
+    epoch: u64,
+    context: &HiddenGroupContextPayload,
+) -> Result<Vec<u8>, EnclaveError> {
+    let bucket_id = opaque_bucket_id.trim();
+    if bucket_id.is_empty() {
+        return Err(EnclaveError::InvalidPayload(
+            "opaque_bucket_id must not be empty".into(),
+        ));
+    }
+
+    let plaintext = Zeroizing::new(serde_json::to_vec(context).map_err(|e| {
+        EnclaveError::InternalError(format!("Hidden MLS group context encode: {e}"))
+    })?);
+    if plaintext.len() > MAX_HIDDEN_CONTEXT_BYTES - HIDDEN_GROUP_CONTEXT_MAGIC.len() - 40 {
+        return Err(EnclaveError::InvalidPayload(
+            "Hidden MLS group context exceeds maximum size".into(),
+        ));
+    }
+
+    let aad = hidden_group_context_aad(bucket_id, epoch);
+    let ct =
+        xchacha20_poly1305_seal(export_secret, &plaintext, &aad).map_err(EnclaveError::from)?;
+    let mut out = Vec::with_capacity(HIDDEN_GROUP_CONTEXT_MAGIC.len() + ct.len());
+    out.extend_from_slice(HIDDEN_GROUP_CONTEXT_MAGIC);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts an `EKHM01`-prefixed XChaCha20-Poly1305 hidden MLS group context
+/// blob under a 32-byte MLS export secret and AAD bound to `(opaque_bucket_id, epoch)`.
+pub fn unseal_hidden_group_context_with_secret(
+    export_secret: &[u8; 32],
+    opaque_bucket_id: &str,
+    epoch: u64,
+    sealed_bytes: &[u8],
+) -> Result<HiddenGroupContextPayload, EnclaveError> {
+    let bucket_id = opaque_bucket_id.trim();
+    if bucket_id.is_empty() {
+        return Err(EnclaveError::InvalidPayload(
+            "opaque_bucket_id must not be empty".into(),
+        ));
+    }
+    if sealed_bytes.len() > MAX_HIDDEN_CONTEXT_BYTES {
+        return Err(EnclaveError::InvalidPayload(
+            "Hidden MLS group context exceeds maximum size".into(),
+        ));
+    }
+    if !sealed_bytes.starts_with(HIDDEN_GROUP_CONTEXT_MAGIC) {
+        return Err(EnclaveError::InvalidPayload(
+            "Hidden MLS group context missing EKHM01 prefix".into(),
+        ));
+    }
+    let body = &sealed_bytes[HIDDEN_GROUP_CONTEXT_MAGIC.len()..];
+    if body.len() < 24 + 16 {
+        return Err(EnclaveError::InvalidPayload(
+            "Hidden MLS group context is truncated".into(),
+        ));
+    }
+    let aad = hidden_group_context_aad(bucket_id, epoch);
+    let plaintext =
+        xchacha20_poly1305_open(export_secret, body, &aad).map_err(EnclaveError::from)?;
+    serde_json::from_slice::<HiddenGroupContextPayload>(&plaintext).map_err(|e| {
+        EnclaveError::InvalidPayload(format!("Invalid hidden MLS group context JSON: {e}"))
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1465,6 +1574,93 @@ impl OpenMlsEngine {
         zeroize_with_fence(&mut epoch_secret);
         Ok((app_b64, epoch_b64))
     }
+
+    /// Exports the 32-byte epoch-bound MLS secret dedicated to sealing/unsealing
+    /// the hidden MLS Group Context Extension for `opaque_bucket_id`.
+    pub fn export_hidden_context_secret(
+        &self,
+        group_id_str: &str,
+        opaque_bucket_id: &str,
+    ) -> Result<(Zeroizing<[u8; 32]>, u64), EnclaveError> {
+        let bucket_id = opaque_bucket_id.trim();
+        if bucket_id.is_empty() {
+            return Err(EnclaveError::InvalidPayload(
+                "opaque_bucket_id must not be empty".into(),
+            ));
+        }
+        let group = self.groups.get(group_id_str).ok_or_else(|| {
+            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+        })?;
+        let mut raw = group
+            .export_secret(
+                self.provider.crypto(),
+                HIDDEN_CONTEXT_EXPORT_LABEL,
+                bucket_id.as_bytes(),
+                32,
+            )
+            .map_err(|e| {
+                EnclaveError::InternalError(format!("OpenMLS hidden context export_secret: {e}"))
+            })?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        if raw.len() != 32 {
+            zeroize_with_fence(&mut raw);
+            return Err(EnclaveError::InternalError(
+                "Unexpected hidden context export_secret length".into(),
+            ));
+        }
+        key.copy_from_slice(&raw);
+        zeroize_with_fence(&mut raw);
+        Ok((key, group.epoch().as_u64()))
+    }
+
+    /// Seals `{name, avatar, members, roles}` strictly under the current MLS group
+    /// export secret using XChaCha20-Poly1305 with the `EKHM01` prefix and AAD bound
+    /// to `(opaque_bucket_id, epoch)`.
+    pub fn seal_hidden_group_context(
+        &self,
+        group_id_str: &str,
+        opaque_bucket_id: &str,
+        context: &HiddenGroupContextPayload,
+    ) -> Result<Vec<u8>, EnclaveError> {
+        let (key, epoch) = self.export_hidden_context_secret(group_id_str, opaque_bucket_id)?;
+        seal_hidden_group_context_with_secret(&key, opaque_bucket_id, epoch, context)
+    }
+
+    /// Unseals an `EKHM01`-prefixed encrypted MLS Group Context Extension using the
+    /// current MLS group export secret and AAD bound to `(opaque_bucket_id, epoch)`.
+    pub fn unseal_hidden_group_context(
+        &self,
+        group_id_str: &str,
+        opaque_bucket_id: &str,
+        sealed_bytes: &[u8],
+    ) -> Result<HiddenGroupContextPayload, EnclaveError> {
+        let (key, epoch) = self.export_hidden_context_secret(group_id_str, opaque_bucket_id)?;
+        unseal_hidden_group_context_with_secret(&key, opaque_bucket_id, epoch, sealed_bytes)
+    }
+
+    /// Base64 wrapper around `seal_hidden_group_context`.
+    pub fn seal_hidden_group_context_b64(
+        &self,
+        group_id_str: &str,
+        opaque_bucket_id: &str,
+        context: &HiddenGroupContextPayload,
+    ) -> Result<String, EnclaveError> {
+        let bytes = self.seal_hidden_group_context(group_id_str, opaque_bucket_id, context)?;
+        Ok(BASE64.encode(&bytes))
+    }
+
+    /// Base64 wrapper around `unseal_hidden_group_context`.
+    pub fn unseal_hidden_group_context_b64(
+        &self,
+        group_id_str: &str,
+        opaque_bucket_id: &str,
+        sealed_b64: &str,
+    ) -> Result<HiddenGroupContextPayload, EnclaveError> {
+        let bytes = BASE64
+            .decode(sealed_b64.trim().as_bytes())
+            .map_err(|_| EnclaveError::InvalidPayload("Invalid hidden group context base64".into()))?;
+        self.unseal_hidden_group_context(group_id_str, opaque_bucket_id, &bytes)
+    }
 }
 
 fn strict_credential_device_id(credential: &Credential) -> Result<String, EnclaveError> {
@@ -2255,6 +2451,212 @@ mod tests {
         assert!(
             ext_err.to_string().contains("non-member sender"),
             "expected non-member sender pin error, got: {ext_err}"
+        );
+    }
+
+    #[test]
+    fn hidden_group_context_seal_unseal_aad_binding_and_pcs_epoch_isolation() {
+        let mut alice = OpenMlsEngine::new();
+        let mut bob = OpenMlsEngine::new();
+        let mut charlie = OpenMlsEngine::new();
+
+        let alice_id = alice
+            .init_identity("dev-hm-alice", Some("pq"), None)
+            .unwrap();
+        let bob_id = bob.init_identity("dev-hm-bob", Some("pq"), None).unwrap();
+        let charlie_id = charlie
+            .init_identity("dev-hm-charlie", Some("pq"), None)
+            .unwrap();
+
+        let bucket_id = "0123456789abcdef0123456789abcdef";
+        let group_id = format!("hidden:{bucket_id}");
+
+        let created = alice
+            .create_group(
+                "dev-hm-alice",
+                &group_id,
+                &[bob_id.key_package_b64.clone(), charlie_id.key_package_b64.clone()],
+            )
+            .unwrap();
+        assert_eq!(created.epoch, 1);
+
+        bob.join_welcome(
+            created.welcome_b64.as_deref().unwrap(),
+            Some(&group_id),
+            false,
+        )
+        .unwrap();
+        charlie
+            .join_welcome(
+                created.welcome_b64.as_deref().unwrap(),
+                Some(&group_id),
+                false,
+            )
+            .unwrap();
+
+        let mut roles = HashMap::new();
+        roles.insert("dev-hm-alice".to_string(), "admin".to_string());
+        roles.insert("dev-hm-bob".to_string(), "member".to_string());
+        roles.insert("dev-hm-charlie".to_string(), "member".to_string());
+
+        let ctx_v1 = HiddenGroupContextPayload {
+            name: "Zero-Roster Ops".to_string(),
+            avatar: Some("https://cdn.example/avatar.webp".to_string()),
+            members: vec![
+                HiddenGroupMember {
+                    device_id: "dev-hm-alice".to_string(),
+                    display_name: Some("Alice".to_string()),
+                    signature_pk_b64: Some(alice_id.signature_pk_b64.clone()),
+                },
+                HiddenGroupMember {
+                    device_id: "dev-hm-bob".to_string(),
+                    display_name: Some("Bob".to_string()),
+                    signature_pk_b64: Some(bob_id.signature_pk_b64.clone()),
+                },
+                HiddenGroupMember {
+                    device_id: "dev-hm-charlie".to_string(),
+                    display_name: Some("Charlie".to_string()),
+                    signature_pk_b64: Some(charlie_id.signature_pk_b64.clone()),
+                },
+            ],
+            roles,
+        };
+
+        let sealed_v1 = alice
+            .seal_hidden_group_context(&group_id, bucket_id, &ctx_v1)
+            .unwrap();
+        assert!(
+            sealed_v1.starts_with(HIDDEN_GROUP_CONTEXT_MAGIC),
+            "sealed hidden context must start with EKHM01 prefix"
+        );
+        // Must not leak plaintext metadata in ciphertext bytes
+        assert!(
+            !sealed_v1
+                .windows(b"Zero-Roster Ops".len())
+                .any(|w| w == b"Zero-Roster Ops")
+        );
+
+        let unsealed_bob = bob
+            .unseal_hidden_group_context(&group_id, bucket_id, &sealed_v1)
+            .unwrap();
+        assert_eq!(unsealed_bob, ctx_v1);
+
+        let sealed_b64 = alice
+            .seal_hidden_group_context_b64(&group_id, bucket_id, &ctx_v1)
+            .unwrap();
+        let unsealed_b64 = bob
+            .unseal_hidden_group_context_b64(&group_id, bucket_id, &sealed_b64)
+            .unwrap();
+        assert_eq!(unsealed_b64, ctx_v1);
+
+        // Wrong opaque_bucket_id fails both export secret context and AAD binding
+        assert!(
+            bob.unseal_hidden_group_context(
+                &group_id,
+                "fedcba9876543210fedcba9876543210",
+                &sealed_v1
+            )
+            .is_err()
+        );
+
+        // Wrong prefix fails
+        let mut bad_prefix = sealed_v1.clone();
+        bad_prefix[0] ^= 0xFF;
+        assert!(
+            bob.unseal_hidden_group_context(&group_id, bucket_id, &bad_prefix)
+                .is_err()
+        );
+
+        // Tampered ciphertext/tag fails authentication
+        let mut tampered = sealed_v1.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(
+            bob.unseal_hidden_group_context(&group_id, bucket_id, &tampered)
+                .is_err()
+        );
+
+        // Remove Charlie (advancing epoch 1 -> 2): Post-Compromise Security isolates new context
+        let removed = alice
+            .commit_roster(
+                "dev-hm-alice",
+                &group_id,
+                &[],
+                &["dev-hm-charlie".to_string()],
+            )
+            .unwrap();
+        assert_eq!(removed.epoch, 2);
+        let bob_e2 = bob
+            .process_message(&group_id, removed.commit_b64.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(bob_e2.epoch, 2);
+
+        let mut ctx_v2 = ctx_v1.clone();
+        ctx_v2.name = "Zero-Roster Ops (Post-Removal)".to_string();
+        ctx_v2.members.retain(|m| m.device_id != "dev-hm-charlie");
+        ctx_v2.roles.remove("dev-hm-charlie");
+
+        let sealed_v2 = alice
+            .seal_hidden_group_context(&group_id, bucket_id, &ctx_v2)
+            .unwrap();
+        assert_eq!(
+            bob.unseal_hidden_group_context(&group_id, bucket_id, &sealed_v2)
+                .unwrap(),
+            ctx_v2
+        );
+        // Evicted Charlie (stuck at epoch 1) cannot unseal epoch-2 group context
+        assert!(
+            charlie
+                .unseal_hidden_group_context(&group_id, bucket_id, &sealed_v2)
+                .is_err()
+        );
+        // Replaying epoch-1 context into epoch 2 fails both export key and AAD epoch check
+        assert!(
+            bob.unseal_hidden_group_context(&group_id, bucket_id, &sealed_v1)
+                .is_err()
+        );
+
+        // Direct AAD mismatch check under identical secret key
+        let fixed_key = [0x42u8; 32];
+        let direct_sealed =
+            seal_hidden_group_context_with_secret(&fixed_key, bucket_id, 7, &ctx_v2).unwrap();
+        assert_eq!(
+            unseal_hidden_group_context_with_secret(&fixed_key, bucket_id, 7, &direct_sealed)
+                .unwrap(),
+            ctx_v2
+        );
+        assert!(
+            unseal_hidden_group_context_with_secret(&fixed_key, bucket_id, 8, &direct_sealed)
+                .is_err(),
+            "epoch mismatch in AAD must fail authentication even with identical key"
+        );
+        assert!(
+            unseal_hidden_group_context_with_secret(
+                &fixed_key,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                7,
+                &direct_sealed
+            )
+            .is_err(),
+            "bucket_id mismatch in AAD must fail authentication even with identical key"
+        );
+
+        // Cross-language JS (hidden_mls_rooms.js) -> Rust (elektrine-wasm) EKHM01 vector
+        let js_sealed_b64 = "RUtITTAxEBESExQVFhcYGRobHB0eHyAhIiMkJSYnMst8QzwzE+aArbxvxOinRrbylUKpr0GYiHU6dAeIzTVei2Zheh4m1Jokrejz9QI8hx6mNykRQEvZc4Xy6aXcQwCaUXmwD+hvALAVfZEk9A7VKsVtrUwL7lAS/CL6HQdQ+xhsO/VSsbtlRbBtyOC1JxgRWy4qzjZQO8z7x6jQlJ6aiQfMcdyJ/U//MwhjPk9JECGy0Bcc2SnKO2CMMQplX7u5A5e6fE3yODPb1oA=";
+        let js_sealed_bytes = BASE64.decode(js_sealed_b64.as_bytes()).unwrap();
+        let unsealed_from_js =
+            unseal_hidden_group_context_with_secret(&fixed_key, bucket_id, 7, &js_sealed_bytes)
+                .expect("Rust must unseal JS-produced EKHM01 encrypted group context bit-for-bit");
+        assert_eq!(unsealed_from_js.name, "Zero-Roster Ops");
+        assert_eq!(
+            unsealed_from_js.avatar.as_deref(),
+            Some("https://cdn.example/room.png")
+        );
+        assert_eq!(unsealed_from_js.members.len(), 1);
+        assert_eq!(unsealed_from_js.members[0].device_id, "dev-alice");
+        assert_eq!(
+            unsealed_from_js.roles.get("dev-alice").map(String::as_str),
+            Some("admin")
         );
     }
 }
