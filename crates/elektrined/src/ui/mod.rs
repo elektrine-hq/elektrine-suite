@@ -1402,13 +1402,15 @@ async fn handle_ui_connection(
                         let (server_url, tor_enabled, tor_proxy, witnesses, quorum, iso_tok) = {
                             let c = config.read().await;
                             let st = state.read().await;
+                            let (_, _, eff_witnesses, eff_quorum) =
+                                c.effective_kt_settings_for_url(&c.server_url);
                             (
                                 c.server_url.clone(),
                                 c.tor_enabled
                                     || crate::config::url_uses_privacy_host(&c.server_url),
                                 c.tor_proxy,
-                                c.trusted_kt_witnesses.clone(),
-                                c.kt_witness_quorum,
+                                eff_witnesses,
+                                eff_quorum,
                                 st.tor_isolation_token.clone(),
                             )
                         };
@@ -1477,12 +1479,14 @@ async fn handle_ui_connection(
             let (server_url, tor_enabled, tor_proxy, witnesses, quorum, iso_tok) = {
                 let c = config.read().await;
                 let st = state.read().await;
+                let (_, _, eff_witnesses, eff_quorum) =
+                    c.effective_kt_settings_for_url(&c.server_url);
                 (
                     c.server_url.clone(),
                     c.tor_enabled || crate::config::url_uses_privacy_host(&c.server_url),
                     c.tor_proxy,
-                    c.trusted_kt_witnesses.clone(),
-                    c.kt_witness_quorum,
+                    eff_witnesses,
+                    eff_quorum,
                     st.tor_isolation_token.clone(),
                 )
             };

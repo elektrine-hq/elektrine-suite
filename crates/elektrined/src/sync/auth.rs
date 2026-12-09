@@ -23,10 +23,6 @@ pub async fn authenticate_remote_srp_bundle(
         cfg_server_url,
         tor_enabled,
         tor_proxy,
-        cfg_kt_pub,
-        cfg_kt_origin,
-        cfg_kt_witnesses,
-        cfg_kt_quorum,
         vault_path,
     ) = {
         let c = config.read().await;
@@ -34,10 +30,6 @@ pub async fn authenticate_remote_srp_bundle(
             c.server_url.clone(),
             c.tor_enabled,
             c.tor_proxy,
-            c.trusted_kt_pubkey_b64.clone(),
-            c.trusted_kt_origin.clone(),
-            c.trusted_kt_witnesses.clone(),
-            c.kt_witness_quorum,
             c.vault_path.clone(),
         )
     };
@@ -53,6 +45,11 @@ pub async fn authenticate_remote_srp_bundle(
             .trim_end_matches('/')
             .to_string(),
         None => cfg_server_url,
+    };
+
+    let (cfg_kt_pub, cfg_kt_origin, cfg_kt_witnesses, cfg_kt_quorum) = {
+        let c = config.read().await;
+        c.effective_kt_settings_for_url(&server_url)
     };
 
     let kt_origin = req
@@ -306,10 +303,6 @@ pub async fn start_browser_pairing(
         cfg_server_url,
         tor_enabled,
         tor_proxy,
-        cfg_kt_pub,
-        cfg_kt_origin,
-        cfg_kt_witnesses,
-        cfg_kt_quorum,
         vault_path,
     ) = {
         let c = config.read().await;
@@ -317,10 +310,6 @@ pub async fn start_browser_pairing(
             c.server_url.clone(),
             c.tor_enabled,
             c.tor_proxy,
-            c.trusted_kt_pubkey_b64.clone(),
-            c.trusted_kt_origin.clone(),
-            c.trusted_kt_witnesses.clone(),
-            c.kt_witness_quorum,
             c.vault_path.clone(),
         )
     };
@@ -336,6 +325,11 @@ pub async fn start_browser_pairing(
             .trim_end_matches('/')
             .to_string(),
         None => cfg_server_url,
+    };
+
+    let (cfg_kt_pub, cfg_kt_origin, cfg_kt_witnesses, cfg_kt_quorum) = {
+        let c = config.read().await;
+        c.effective_kt_settings_for_url(&server_url)
     };
 
     let kt_origin = req
@@ -499,11 +493,12 @@ pub async fn poll_and_complete_browser_pairing_opts(
 
     let (tor_enabled, tor_proxy, cfg_kt_witnesses, cfg_kt_quorum, vault_path) = {
         let c = config.read().await;
+        let (_, _, eff_witnesses, eff_quorum) = c.effective_kt_settings_for_url(&server_url);
         (
             c.tor_enabled,
             c.tor_proxy,
-            c.trusted_kt_witnesses.clone(),
-            c.kt_witness_quorum,
+            eff_witnesses,
+            eff_quorum,
             c.vault_path.clone(),
         )
     };

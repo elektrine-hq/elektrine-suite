@@ -1783,3 +1783,143 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(locked_imp["ok"], false);
     assert_eq!(locked_imp["code"], "EnclaveLocked");
 }
+
+#[test]
+fn test_attested_rln_v2_fp2_stark_rpc_and_tamper() {
+    let _guard = TEST_DISPATCH_LOCK.lock().unwrap();
+
+    use elektrine_core::attested_rln::{
+        RLN_PROTOCOL_VERSION, bytes_to_fe4, commit_identity, fe4_to_hex, merkle_root_and_path,
+        verify_rln,
+    };
+
+    let secret = bytes_to_fe4(b"enclave-rln-v2\0", b"alice");
+    let commit = commit_identity(&secret);
+    let (root, siblings, path_bits) = merkle_root_and_path(&[commit], 0).unwrap();
+
+    let prove_resp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "rln_v2_prove",
+            "cmd": "attested_rln_prove",
+            "payload": {
+                "secret_hex": fe4_to_hex(&secret),
+                "merkle_root_hex": fe4_to_hex(&root),
+                "merkle_siblings_hex": siblings.iter().map(fe4_to_hex).collect::<Vec<_>>(),
+                "merkle_path_bits": path_bits,
+                "domain": "enclave.example",
+                "epoch": "2026-12-08T00",
+                "slot": 0,
+                "message": "POST /v2"
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(prove_resp["ok"], true);
+    let proof_json = &prove_resp["data"];
+    assert_eq!(proof_json["version"], RLN_PROTOCOL_VERSION);
+    assert_eq!(proof_json["fri_roots"].as_array().unwrap().len(), 9);
+    assert_eq!(proof_json["fri_openings"].as_array().unwrap().len(), 9);
+    assert_eq!(proof_json["fri_final"].as_array().unwrap().len(), 2);
+
+    // Direct Rust core verification of RPC proof
+    let parsed: elektrine_core::attested_rln::AttestedRlnProof =
+        serde_json::from_value(proof_json.clone()).unwrap();
+    verify_rln(&parsed).expect("valid v2 proof");
+
+    // Compact JSON must fit well inside elektrine-edge's 192 KiB token cap
+    let serialized = serde_json::to_string(&parsed).unwrap();
+    assert!(
+        serialized.len() < 110 * 1024,
+        "expected compact v2 RLN proof JSON < 110 KiB, got {} bytes",
+        serialized.len()
+    );
+
+    // Tamper imaginary F_{p^2} OOD limb -> RPC verify must reject
+    let mut bad_ood = proof_json.clone();
+    bad_ood["ood_trace_cur"][0][1] = serde_json::json!("1");
+    let bad_resp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "rln_v2_bad_ood",
+            "cmd": "attested_rln_verify",
+            "payload": { "proof": bad_ood }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(bad_resp["ok"], true);
+    assert_eq!(bad_resp["data"]["valid"], false);
+
+    // Optional cross-language check if scratch proofs exist during local parity runs
+    if let Ok(path) = std::env::var("RLN_CROSS_VERIFY_JSON") {
+        let raw = std::fs::read_to_string(&path).expect("read cross-verify proof");
+        let ext_proof: elektrine_core::attested_rln::AttestedRlnProof =
+            serde_json::from_str(&raw).expect("parse external v2 proof");
+        verify_rln(&ext_proof).expect("Rust must verify JS/Elixir v2 proof");
+    }
+    if let Ok(out_path) = std::env::var("RLN_DUMP_RUST_PROOF_JSON") {
+        std::fs::write(&out_path, &serialized).expect("write Rust v2 proof");
+    }
+}
+
+#[test]
+fn test_kt_stark_v2_poseidon2_fp2_rpc_and_tamper() {
+    let _guard = TEST_DISPATCH_LOCK.lock().unwrap();
+
+    let empty_root_b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let new_root = [0x42u8; 32];
+    let prove_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "kt_v2_prove",
+            "cmd": "prove_kt_stark_transition",
+            "payload": {
+                "origin": "elektrine.com/kt/v1",
+                "old_size": 0,
+                "old_root": empty_root_b64,
+                "new_size": 11,
+                "new_root": encode_base64(&new_root),
+                "consistency_path": []
+            }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(prove_res["ok"], true);
+    let proof = &prove_res["data"];
+    assert_eq!(proof["version"], elektrine_wasm::kt_stark::PROTOCOL_VERSION);
+    assert_eq!(proof["extension_degree"], 2);
+    assert_eq!(proof["fri_rounds"], 7);
+    assert_eq!(proof["num_queries"], 40);
+    assert_eq!(proof["fri_pow_bits"], 12);
+    assert_eq!(proof["sponge_digest"].as_array().unwrap().len(), 4);
+
+    let verify_ok: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "kt_v2_verify",
+            "cmd": "verify_kt_stark_transition",
+            "payload": { "proof": proof }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(verify_ok["ok"], true);
+    assert_eq!(verify_ok["data"]["valid"], true);
+    assert_eq!(verify_ok["data"]["queries_checked"], 40);
+    assert_eq!(verify_ok["data"]["fri_rounds_checked"], 7);
+
+    // Tampered Poseidon2 sponge digest must be rejected
+    let mut bad_sponge = proof.clone();
+    bad_sponge["sponge_digest"][0] = serde_json::json!("0");
+    let verify_bad: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        &serde_json::json!({
+            "id": "kt_v2_bad_sponge",
+            "cmd": "verify_kt_stark_transition",
+            "payload": { "proof": bad_sponge }
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(verify_bad["ok"], true);
+    assert_eq!(verify_bad["data"]["valid"], false);
+    assert_eq!(verify_bad["data"]["reason"], "sponge_digest_mismatch");
+}

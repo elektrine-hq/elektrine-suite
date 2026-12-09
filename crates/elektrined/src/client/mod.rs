@@ -16,10 +16,18 @@ use crate::crypto::vault::{WrappedDek, unwrap_mdk};
 use elektrine_core::{XWING_PUBLIC_KEY_LEN, opaque_login_finish, opaque_login_start};
 use num_bigint::BigUint;
 use reqwest::Client;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError,
+    RootCertStore, SignatureScheme,
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -128,6 +136,192 @@ pub use auth::{
     recipient_key_fingerprint_string,
 };
 pub use types::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeIpTlsPin {
+    pub sni_host: String,
+    pub ip: IpAddr,
+    pub expected_spki_sha256: [u8; 32],
+}
+
+pub fn parse_spki_sha256_hex(hex_str: &str) -> Result<[u8; 32], String> {
+    let clean = hex_str.trim();
+    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid tls_spki_sha256: expected 64 hex characters".to_string());
+    }
+    let decoded = decode_hex_bytes(clean)?;
+    decoded
+        .try_into()
+        .map_err(|_| "invalid tls_spki_sha256 length".to_string())
+}
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    let len_byte = input[1];
+    let (header_len, val_len) = if len_byte < 0x80 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_len_bytes = (len_byte & 0x7f) as usize;
+        if num_len_bytes == 0 || num_len_bytes > 4 || input.len() < 2 + num_len_bytes {
+            return None;
+        }
+        // Reject non-canonical DER lengths with leading zero bytes.
+        if input[2] == 0 {
+            return None;
+        }
+        let mut len: usize = 0;
+        for &b in &input[2..2 + num_len_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        if len < 0x80 {
+            return None;
+        }
+        (2 + num_len_bytes, len)
+    };
+    let total_len = header_len.checked_add(val_len)?;
+    if total_len > input.len() {
+        return None;
+    }
+    Some((
+        tag,
+        &input[..total_len],
+        &input[header_len..total_len],
+        &input[total_len..],
+    ))
+}
+
+/// Extracts the exact DER-encoded `SubjectPublicKeyInfo` (RFC 5280 §4.1) from
+/// a DER-encoded X.509 certificate.
+pub fn extract_x509_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
+    let (cert_tag, _, cert_body, trailing) = read_der_tlv(cert_der)?;
+    if cert_tag != 0x30 || !trailing.is_empty() {
+        return None;
+    }
+    let (tbs_tag, _, mut cursor, _) = read_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional explicit [0] version tag (present in X.509 v2/v3 certificates).
+    if cursor.first() == Some(&0xA0) {
+        let (_, _, _, rest) = read_der_tlv(cursor)?;
+        cursor = rest;
+    }
+    // Skip serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE),
+    // validity (SEQUENCE), and subject (SEQUENCE).
+    for expected_tag in [0x02u8, 0x30, 0x30, 0x30, 0x30] {
+        let (tag, _, _, rest) = read_der_tlv(cursor)?;
+        if tag != expected_tag {
+            return None;
+        }
+        cursor = rest;
+    }
+    // Next field is subjectPublicKeyInfo (SEQUENCE).
+    let (spki_tag, spki_full_der, _, _) = read_der_tlv(cursor)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    Some(spki_full_der)
+}
+
+pub fn cert_spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
+    let spki = extract_x509_spki_der(cert_der)?;
+    let digest = Sha256::digest(spki);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
+#[derive(Debug)]
+struct SpkiPinnedCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    expected_spki_sha256: [u8; 32],
+}
+
+impl ServerCertVerifier for SpkiPinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        let actual_spki = cert_spki_sha256(end_entity.as_ref())
+            .ok_or(RustlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        if !bool::from(actual_spki.ct_eq(&self.expected_spki_sha256)) {
+            return Err(RustlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
+        self.inner.root_hint_subjects()
+    }
+}
+
+fn build_spki_pinned_rustls_config(expected_spki_sha256: [u8; 32]) -> Result<ClientConfig, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let inner = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(root_store),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(|e| format!("Failed to construct WebPKI verifier for SPKI pin: {e}"))?;
+
+    let verifier = Arc::new(SpkiPinnedCertVerifier {
+        inner,
+        expected_spki_sha256,
+    });
+
+    let mut tls_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to configure TLS versions for SPKI pin: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls_config)
+}
 
 #[derive(Clone)]
 pub struct ElektrineApiClient {
@@ -286,7 +480,7 @@ impl ElektrineApiClient {
     }
 
     pub fn new(base_url: &str) -> Self {
-        Self::try_new(base_url, false, None, None)
+        Self::try_new(base_url, false, None, None, None)
             .expect("ElektrineApiClient::new called with invalid URL")
     }
 
@@ -295,7 +489,7 @@ impl ElektrineApiClient {
         tor_enabled: bool,
         tor_proxy: SocketAddr,
     ) -> Result<Self, String> {
-        Self::try_new(base_url, tor_enabled, Some(tor_proxy), None)
+        Self::try_new(base_url, tor_enabled, Some(tor_proxy), None, None)
     }
 
     pub fn new_with_tor_isolated(
@@ -304,7 +498,40 @@ impl ElektrineApiClient {
         tor_proxy: SocketAddr,
         isolation_token: Option<&str>,
     ) -> Result<Self, String> {
-        Self::try_new(base_url, tor_enabled, Some(tor_proxy), isolation_token)
+        Self::try_new(
+            base_url,
+            tor_enabled,
+            Some(tor_proxy),
+            isolation_token,
+            None,
+        )
+    }
+
+    /// Builds an API client pinned to a continuity `pinned_edge_ips` address:
+    /// resolves `sni_host` (e.g. `elektrine.com`) directly to `SocketAddr::new(ip, 443)`
+    /// so TLS SNI and HTTP `Host` match the certificate, AND enforces a custom
+    /// `rustls::client::danger::ServerCertVerifier` checking
+    /// `SHA-256(leaf_spki_der) == tls_spki_sha256_hex`.
+    pub fn new_with_edge_ip_pin(
+        sni_host: &str,
+        ip: IpAddr,
+        tls_spki_sha256_hex: &str,
+        tor_enabled: bool,
+        tor_proxy: Option<SocketAddr>,
+        isolation_token: Option<&str>,
+    ) -> Result<Self, String> {
+        let host = sni_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.contains('/') || host.contains(':') {
+            return Err(format!("Invalid SNI host for edge IP pin: '{sni_host}'"));
+        }
+        let expected_spki_sha256 = parse_spki_sha256_hex(tls_spki_sha256_hex)?;
+        let base_url = format!("https://{host}");
+        let pin = EdgeIpTlsPin {
+            sni_host: host,
+            ip,
+            expected_spki_sha256,
+        };
+        Self::try_new(&base_url, tor_enabled, tor_proxy, isolation_token, Some(pin))
     }
 
     fn try_new(
@@ -312,6 +539,7 @@ impl ElektrineApiClient {
         tor_enabled: bool,
         tor_proxy: Option<SocketAddr>,
         isolation_token: Option<&str>,
+        edge_ip_pin: Option<EdgeIpTlsPin>,
     ) -> Result<Self, String> {
         let validated = validate_server_url(base_url, tor_enabled)?;
         let origin_host = validated
@@ -356,6 +584,13 @@ impl ElektrineApiClient {
             .pool_max_idle_per_host(4)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30));
+
+        if let Some(ref pin) = edge_ip_pin {
+            let tls_config = build_spki_pinned_rustls_config(pin.expected_spki_sha256)?;
+            builder = builder
+                .resolve(&pin.sni_host, SocketAddr::new(pin.ip, 443))
+                .use_preconfigured_tls(tls_config);
+        }
 
         let active_tor_proxy = if tor_enabled {
             let proxy_addr = tor_proxy
@@ -605,4 +840,125 @@ fn parse_retry_after_header(headers: &reqwest::header::HeaderMap, default_secs: 
     parse_retry_after_secs(headers)
         .unwrap_or(default_secs)
         .clamp(1, 900)
+}
+
+#[cfg(test)]
+mod spki_pin_tests {
+    use super::*;
+
+    fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push(((len >> 8) & 0xff) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn build_synthetic_x509(include_v3_version: bool, spki_payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let spki_der = der_wrap(0x30, spki_payload);
+        let mut tbs_body = Vec::new();
+        if include_v3_version {
+            // [0] EXPLICIT INTEGER 2 (v3)
+            tbs_body.extend_from_slice(&der_wrap(0xA0, &der_wrap(0x02, &[2])));
+        }
+        // serialNumber INTEGER 1
+        tbs_body.extend_from_slice(&der_wrap(0x02, &[1]));
+        // signature AlgorithmIdentifier SEQUENCE
+        tbs_body.extend_from_slice(&der_wrap(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]));
+        // issuer Name SEQUENCE
+        tbs_body.extend_from_slice(&der_wrap(0x30, &[]));
+        // validity Validity SEQUENCE
+        tbs_body.extend_from_slice(&der_wrap(0x30, &[]));
+        // subject Name SEQUENCE
+        tbs_body.extend_from_slice(&der_wrap(0x30, &[]));
+        // subjectPublicKeyInfo SEQUENCE
+        tbs_body.extend_from_slice(&spki_der);
+
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&der_wrap(0x30, &tbs_body));
+        cert_body.extend_from_slice(&der_wrap(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]));
+        cert_body.extend_from_slice(&der_wrap(0x03, &[0x00, 0xaa, 0xbb]));
+        (der_wrap(0x30, &cert_body), spki_der)
+    }
+
+    #[test]
+    fn extracts_x509_spki_der_and_sha256_for_v1_and_v3_and_rejects_malformed() {
+        let fake_ed25519_spki_inner = [
+            0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+            32,
+        ];
+
+        for include_v3 in [true, false] {
+            let (cert_der, expected_spki) =
+                build_synthetic_x509(include_v3, &fake_ed25519_spki_inner);
+            let extracted = extract_x509_spki_der(&cert_der).expect("extract spki");
+            assert_eq!(extracted, expected_spki.as_slice());
+
+            let actual_hash = cert_spki_sha256(&cert_der).expect("spki sha256");
+            let expected_hash: [u8; 32] = Sha256::digest(&expected_spki).into();
+            assert_eq!(actual_hash, expected_hash);
+        }
+
+        // Indefinite-length DER and truncated certs must return None.
+        assert!(extract_x509_spki_der(&[0x30, 0x80, 0x00, 0x00]).is_none());
+        assert!(extract_x509_spki_der(&[0x30, 0x05, 0x01, 0x02]).is_none());
+        assert!(extract_x509_spki_der(&[]).is_none());
+    }
+
+    #[test]
+    fn new_with_edge_ip_pin_builds_spki_pinned_client_and_rejects_invalid_pins() {
+        let ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let valid_spki = "a".repeat(64);
+        let client = ElektrineApiClient::new_with_edge_ip_pin(
+            "elektrine.com",
+            ip,
+            &valid_spki,
+            false,
+            None,
+            None,
+        )
+        .expect("valid SPKI-pinned edge client");
+        assert_eq!(client.base_url(), "https://elektrine.com");
+
+        // IPv6 edge IP also supported
+        let ipv6: IpAddr = "2001:db8::42".parse().unwrap();
+        assert!(
+            ElektrineApiClient::new_with_edge_ip_pin(
+                "elektrine.com",
+                ipv6,
+                &valid_spki,
+                false,
+                None,
+                None,
+            )
+            .is_ok()
+        );
+
+        // Missing/short/non-hex SPKI pin fails closed
+        assert!(
+            ElektrineApiClient::new_with_edge_ip_pin("elektrine.com", ip, "", false, None, None)
+                .is_err()
+        );
+        assert!(
+            ElektrineApiClient::new_with_edge_ip_pin(
+                "elektrine.com",
+                ip,
+                "not-hex",
+                false,
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
 }

@@ -65,6 +65,7 @@ struct CachedApiClientKey {
     tor_isolation_token: String,
     kt_witnesses_key: Vec<(String, String)>,
     kt_quorum: usize,
+    edge_ip_pin: Option<crate::client::EdgeIpTlsPin>,
 }
 
 fn preview_retry_backoff_secs(attempt: u32) -> u64 {
@@ -140,6 +141,7 @@ pub struct DaemonSyncState {
     pub consecutive_sync_failures: u32,
     pub retry_backoff_until: Option<Instant>,
     pub auth_expired: bool,
+    pub active_edge_ip_pin: Option<crate::client::EdgeIpTlsPin>,
     cached_api_client: Option<(CachedApiClientKey, ElektrineApiClient)>,
     pub tor_isolation_token: String,
     pub ui_bootstrap_nonce: Option<(String, Instant)>,
@@ -268,6 +270,7 @@ impl DaemonSyncState {
             consecutive_sync_failures: 0,
             retry_backoff_until: None,
             auth_expired: false,
+            active_edge_ip_pin: None,
             cached_api_client: None,
             tor_isolation_token: crate::tor::generate_tor_isolation_token(),
             ui_bootstrap_nonce: None,

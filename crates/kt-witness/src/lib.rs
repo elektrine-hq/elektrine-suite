@@ -609,6 +609,130 @@ fn read_sev_snp_report(_report_data: &[u8; 64]) -> Option<String> {
     None
 }
 
+fn normalize_abs_path(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir => parts.clear(),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
+fn unescape_proc_mount_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+fn find_mount_for_path<'a, 'b>(
+    target: &str,
+    mounts: &'a [(String, &'b str, &'b str)],
+) -> Option<&'a (String, &'b str, &'b str)> {
+    let mut best: Option<&'a (String, &'b str, &'b str)> = None;
+    let mut best_len: usize = 0;
+    for entry in mounts {
+        let mp = entry.0.as_str();
+        let matches = if mp == "/" {
+            target.starts_with('/')
+        } else {
+            target == mp
+                || (target.starts_with(mp) && target.as_bytes().get(mp.len()) == Some(&b'/'))
+        };
+        if matches && mp.len() >= best_len {
+            best = Some(entry);
+            best_len = mp.len();
+        }
+    }
+    best
+}
+
+pub fn is_path_on_volatile_mount(path: &Path, proc_mounts: &str) -> bool {
+    let Some(target) = normalize_abs_path(path) else {
+        return false;
+    };
+    let mounts: Vec<(String, &str, &str)> = proc_mounts
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let _src = cols.next()?;
+            let mp = unescape_proc_mount_field(cols.next()?);
+            let fstype = cols.next()?;
+            let opts = cols.next()?;
+            Some((mp, fstype, opts))
+        })
+        .collect();
+    let Some((_, fstype, opts)) = find_mount_for_path(&target, &mounts) else {
+        return false;
+    };
+    if matches!(*fstype, "tmpfs" | "ramfs") {
+        return true;
+    }
+    if *fstype == "overlay" {
+        let Some(upper_raw) = opts.split(',').find_map(|o| o.strip_prefix("upperdir=")) else {
+            return false;
+        };
+        let upper_candidates = [
+            Some(upper_raw.to_string()),
+            upper_raw.strip_prefix("/newroot").map(|rest| {
+                if rest.is_empty() {
+                    "/".to_string()
+                } else {
+                    rest.to_string()
+                }
+            }),
+        ];
+        for cand in upper_candidates.into_iter().flatten() {
+            let Some(norm) = normalize_abs_path(Path::new(&cand)) else {
+                continue;
+            };
+            let Some((_, u_fs, _)) = find_mount_for_path(&norm, &mounts) else {
+                continue;
+            };
+            if matches!(*u_fs, "tmpfs" | "ramfs") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_state_ram_only(state_file: Option<&Path>) -> bool {
+    let Some(path) = state_file else {
+        return true;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string("/proc/mounts") {
+            Ok(proc_mounts) => is_path_on_volatile_mount(path, &proc_mounts),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 async fn handle_attestation(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoResponse {
     let logs = rt.state.read().await.logs.clone();
     let pk_b64 = rt.public_key_b64();
@@ -622,7 +746,7 @@ async fn handle_attestation(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoR
         "report_data_sha512_hex": HEXLOWER.encode(&report_data),
         "sev_snp_report_present": rt.sev_snp_report_b64.is_some(),
         "sev_snp_report": rt.sev_snp_report_b64,
-        "ram_only": rt.state_file.is_none(),
+        "ram_only": is_state_ram_only(rt.state_file.as_deref()),
         "logs": logs
     }))
 }
@@ -1675,5 +1799,33 @@ mod tests {
         assert_eq!(json["sev_snp_report_present"], true);
         assert_eq!(json["sev_snp_report"], fake_report);
         assert_eq!(json["ram_only"], true);
+    }
+
+    #[test]
+    fn ram_only_detects_tmpfs_and_uki_volatile_overlay_mounts() {
+        let uki_mounts = "\
+/dev/loop0 / squashfs ro,relatime 0 0
+tmpfs /.uki tmpfs rw,nosuid,nodev,noexec,mode=700 0 0
+overlay /var overlay rw,nosuid,nodev,noexec,lowerdir=/newroot/var,upperdir=/newroot/.uki/rw/var/upper,workdir=/newroot/.uki/rw/var/work 0 0
+tmpfs /run tmpfs rw,nosuid,nodev 0 0
+";
+        assert!(is_state_ram_only(None));
+        assert!(is_path_on_volatile_mount(
+            Path::new("/var/lib/kt-witness/state.json"),
+            uki_mounts
+        ));
+        assert!(is_path_on_volatile_mount(
+            Path::new("/run/kt-witness/state.json"),
+            uki_mounts
+        ));
+
+        let disk_mounts = "\
+/dev/vda1 / ext4 rw,relatime 0 0
+overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-upper/work 0 0
+";
+        assert!(!is_path_on_volatile_mount(
+            Path::new("/var/lib/kt-witness/state.json"),
+            disk_mounts
+        ));
     }
 }

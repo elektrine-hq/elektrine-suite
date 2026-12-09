@@ -7,6 +7,27 @@ use std::path::PathBuf;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_KT_ORIGIN: &str = "elektrine.com/kt/v1";
+pub const DEFAULT_KT_WITNESS_QUORUM: usize = 1;
+pub const DEFAULT_KT_WITNESSES: &[(&str, &str)] = &[
+    (
+        "witness-bg.elektrine.com",
+        "8yHeMPDFaJuHXJynIKhPToB8LfWyFm5TvEfU23HulwA=",
+    ),
+    (
+        "witness-ns2.elektrine.com",
+        "bmgkxtNr2lNmgqpbZRl4KKjAbw2R0p17LG9p3C/xbhg=",
+    ),
+];
+
+pub fn default_kt_witnesses() -> Vec<TrustedWitnessConfig> {
+    DEFAULT_KT_WITNESSES
+        .iter()
+        .map(|(name, pubkey_b64)| TrustedWitnessConfig {
+            name: (*name).to_string(),
+            pubkey_b64: (*pubkey_b64).to_string(),
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedWitnessConfig {
@@ -150,6 +171,8 @@ pub struct Config {
     pub kt_origin_explicit: bool,
     pub trusted_kt_witnesses: Vec<TrustedWitnessConfig>,
     pub kt_witness_quorum: usize,
+    pub kt_witnesses_explicit: bool,
+    pub kt_quorum_explicit: bool,
     pub sync_interval_secs: u64,
     pub check_updates: bool,
     pub check_updates_explicit: bool,
@@ -180,6 +203,8 @@ impl std::fmt::Debug for Config {
             .field("kt_origin_explicit", &self.kt_origin_explicit)
             .field("trusted_kt_witnesses", &self.trusted_kt_witnesses)
             .field("kt_witness_quorum", &self.kt_witness_quorum)
+            .field("kt_witnesses_explicit", &self.kt_witnesses_explicit)
+            .field("kt_quorum_explicit", &self.kt_quorum_explicit)
             .field("sync_interval_secs", &self.sync_interval_secs)
             .field("check_updates", &self.check_updates)
             .field("check_updates_explicit", &self.check_updates_explicit)
@@ -196,6 +221,53 @@ fn generate_bridge_password() -> String {
 impl Config {
     pub fn zeroize_secrets(&mut self) {
         self.bridge_password.zeroize();
+    }
+
+    /// Resolves effective KT verification settings for `target_url`.
+    /// Official Elektrine hosts always receive the built-in pinned KT log key,
+    /// witnesses, and quorum (`1`) by default; non-official / self-hosted URLs
+    /// only use KT defaults when explicitly configured rather than inherited
+    /// verbatim from `Config::default()`.
+    pub fn effective_kt_settings_for_url(
+        &self,
+        target_url: &str,
+    ) -> (Option<String>, String, Vec<TrustedWitnessConfig>, usize) {
+        if url_uses_official_elektrine_host(target_url) {
+            return (
+                self.trusted_kt_pubkey_b64.clone(),
+                self.trusted_kt_origin.clone(),
+                self.trusted_kt_witnesses.clone(),
+                self.kt_witness_quorum,
+            );
+        }
+
+        let using_default_pub = !self.kt_pubkey_explicit
+            && self.trusted_kt_pubkey_b64.as_deref()
+                == Some(crate::crypto::continuity::DEFAULT_KT_LOG_PUBKEY_B64);
+        let using_default_witnesses =
+            !self.kt_witnesses_explicit && self.trusted_kt_witnesses == default_kt_witnesses();
+
+        let pubkey = if using_default_pub {
+            None
+        } else {
+            self.trusted_kt_pubkey_b64.clone()
+        };
+        let witnesses = if using_default_witnesses {
+            Vec::new()
+        } else {
+            self.trusted_kt_witnesses.clone()
+        };
+        let quorum = if !self.kt_quorum_explicit
+            && self.kt_witness_quorum == DEFAULT_KT_WITNESS_QUORUM
+            && using_default_witnesses
+            && (using_default_pub || self.trusted_kt_pubkey_b64.is_some())
+        {
+            0
+        } else {
+            self.kt_witness_quorum
+        };
+
+        (pubkey, self.trusted_kt_origin.clone(), witnesses, quorum)
     }
 }
 
@@ -235,12 +307,16 @@ impl Default for Config {
             vault_path,
             server_url: "https://elektrine.com".to_string(),
             username: None,
-            trusted_kt_pubkey_b64: None,
+            trusted_kt_pubkey_b64: Some(
+                crate::crypto::continuity::DEFAULT_KT_LOG_PUBKEY_B64.to_string(),
+            ),
             trusted_kt_origin: DEFAULT_KT_ORIGIN.to_string(),
             kt_pubkey_explicit: false,
             kt_origin_explicit: false,
-            trusted_kt_witnesses: Vec::new(),
-            kt_witness_quorum: 0,
+            trusted_kt_witnesses: default_kt_witnesses(),
+            kt_witness_quorum: DEFAULT_KT_WITNESS_QUORUM,
+            kt_witnesses_explicit: false,
+            kt_quorum_explicit: false,
             sync_interval_secs: 30,
             check_updates: true,
             check_updates_explicit: false,
@@ -348,6 +424,7 @@ impl Config {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 cfg.trusted_kt_witnesses = parse_trusted_witnesses_spec(trimmed)?;
+                cfg.kt_witnesses_explicit = true;
             }
         }
         if let Ok(val) = env::var("ELEKTRINE_KT_WITNESS_QUORUM") {
@@ -356,6 +433,7 @@ impl Config {
                 cfg.kt_witness_quorum = trimmed
                     .parse::<usize>()
                     .map_err(|e| format!("Invalid ELEKTRINE_KT_WITNESS_QUORUM: {e}"))?;
+                cfg.kt_quorum_explicit = true;
             }
         }
         if let Ok(val) = env::var("ELEKTRINE_SYNC_INTERVAL") {
@@ -542,6 +620,10 @@ impl Config {
                 "--kt-witness" => {
                     i += 1;
                     let w_str = args.get(i).ok_or("--kt-witness requires a value")?;
+                    if !cfg.kt_witnesses_explicit {
+                        cfg.trusted_kt_witnesses.clear();
+                        cfg.kt_witnesses_explicit = true;
+                    }
                     cfg.trusted_kt_witnesses
                         .extend(parse_trusted_witnesses_spec(w_str)?);
                 }
@@ -551,6 +633,7 @@ impl Config {
                     cfg.kt_witness_quorum = q_str
                         .parse::<usize>()
                         .map_err(|_| format!("Invalid --kt-witness-quorum: {q_str}"))?;
+                    cfg.kt_quorum_explicit = true;
                 }
                 "--sync-interval" => {
                     i += 1;
@@ -575,6 +658,10 @@ impl Config {
                                 cfg.kt_origin_explicit = true;
                             }
                             "--kt-witness" => {
+                                if !cfg.kt_witnesses_explicit {
+                                    cfg.trusted_kt_witnesses.clear();
+                                    cfg.kt_witnesses_explicit = true;
+                                }
                                 cfg.trusted_kt_witnesses
                                     .extend(parse_trusted_witnesses_spec(val)?);
                             }
@@ -582,6 +669,7 @@ impl Config {
                                 cfg.kt_witness_quorum = val
                                     .parse::<usize>()
                                     .map_err(|_| format!("Invalid --kt-witness-quorum: {val}"))?;
+                                cfg.kt_quorum_explicit = true;
                             }
                             "--ui-port" => {
                                 let port: u16 = val
@@ -616,6 +704,21 @@ impl Config {
 
         if !tor_explicit && (tor_proxy_set || url_uses_privacy_host(&cfg.server_url)) {
             cfg.tor_enabled = true;
+        }
+
+        // Built-in official Elektrine KT defaults apply automatically when
+        // targeting official elektrine.com/elektrine.org/elektrine.net/.onion
+        // hosts; clear non-explicit official defaults for custom/local servers.
+        if !url_uses_official_elektrine_host(&cfg.server_url) {
+            if !cfg.kt_pubkey_explicit {
+                cfg.trusted_kt_pubkey_b64 = None;
+            }
+            if !cfg.kt_witnesses_explicit {
+                cfg.trusted_kt_witnesses.clear();
+            }
+            if !cfg.kt_quorum_explicit {
+                cfg.kt_witness_quorum = 0;
+            }
         }
 
         if !cfg.ui_bind.ip().is_loopback() && !cfg.allow_non_loopback_ui {
@@ -798,9 +901,52 @@ pub fn url_uses_privacy_host(raw_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn url_uses_official_elektrine_host(raw_url: &str) -> bool {
+    reqwest::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(crate::crypto::continuity::is_official_elektrine_host)
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_config_enables_kt_and_witnesses_for_official_elektrine_domains() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.trusted_kt_pubkey_b64.as_deref(),
+            Some(crate::crypto::continuity::DEFAULT_KT_LOG_PUBKEY_B64)
+        );
+        assert_eq!(cfg.kt_witness_quorum, 1);
+        assert_eq!(cfg.trusted_kt_witnesses.len(), 2);
+        assert_eq!(cfg.trusted_kt_witnesses[0].name, "witness-bg.elektrine.com");
+        assert_eq!(
+            cfg.trusted_kt_witnesses[1].name,
+            "witness-ns2.elektrine.com"
+        );
+        assert!(TrustedWitnessConfig::resolve_all(&cfg.trusted_kt_witnesses).is_ok());
+
+        let local = Config::from_env_and_args(&["--server-url=http://127.0.0.1:4000".to_string()])
+            .expect("local server config");
+        assert_eq!(local.trusted_kt_pubkey_b64, None);
+        assert!(local.trusted_kt_witnesses.is_empty());
+        assert_eq!(local.kt_witness_quorum, 0);
+
+        let official_backup =
+            Config::from_env_and_args(&["--server-url=https://elektrine.org".to_string()])
+                .expect("official backup config");
+        assert_eq!(
+            official_backup.trusted_kt_pubkey_b64.as_deref(),
+            Some(crate::crypto::continuity::DEFAULT_KT_LOG_PUBKEY_B64)
+        );
+        assert_eq!(official_backup.kt_witness_quorum, 1);
+        assert_eq!(official_backup.trusted_kt_witnesses.len(), 2);
+    }
 
     #[test]
     fn r3_w3_08_config_zeroizes_bridge_password_on_drop() {

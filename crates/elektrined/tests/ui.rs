@@ -577,6 +577,8 @@ async fn eld04_06_08_10_13_tor_copy_only_pairing_remember_default_kt_unconfigure
         tor_enabled: false,
         tor_proxy: socks_addr,
         trusted_kt_pubkey_b64: None,
+        trusted_kt_witnesses: Vec::new(),
+        kt_witness_quorum: 0,
         ..Config::default()
     };
     let state = DaemonSyncState::new_shared(&cfg);

@@ -211,6 +211,7 @@ async fn apply_continuity_failover_switch(
     config: &SharedConfig,
     state: &SharedDaemonState,
     new_url: &str,
+    edge_ip_pin: Option<crate::client::EdgeIpTlsPin>,
 ) {
     let vault_path = {
         let mut c = config.write().await;
@@ -222,6 +223,7 @@ async fn apply_continuity_failover_switch(
     };
     {
         let mut st = state.write().await;
+        st.active_edge_ip_pin = edge_ip_pin;
         st.invalidate_cached_api_client();
         st.consecutive_sync_failures = 0;
         st.retry_backoff_until = None;
@@ -235,6 +237,21 @@ async fn apply_continuity_failover_switch(
         }
         let _ = save_daemon_session(&vault_path, &saved);
     }
+}
+
+fn pinned_primary_sni_host(vault_path: &std::path::Path) -> String {
+    crate::crypto::continuity::load_pinned_continuity_state(vault_path)
+        .ok()
+        .flatten()
+        .map(|p| {
+            p.manifest
+                .primary_domain
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "elektrine.com".to_string())
 }
 
 pub(super) async fn try_continuity_failover_with_probe<F, Fut>(
@@ -260,13 +277,11 @@ where
 
     let (current_url, kt_pub, vault_path) = {
         let c = config.read().await;
-        (
-            c.server_url.clone(),
-            c.trusted_kt_pubkey_b64.clone(),
-            c.vault_path.clone(),
-        )
+        let (eff_kt_pub, _, _, _) = c.effective_kt_settings_for_url(&c.server_url);
+        (c.server_url.clone(), eff_kt_pub, c.vault_path.clone())
     };
     let policy = build_continuity_policy_for_sync(api_client, &vault_path, kt_pub.as_deref());
+    let primary_sni_host = pinned_primary_sni_host(&vault_path);
 
     let failovers = match tokio::time::timeout(
         Duration::from_secs(8),
@@ -284,13 +299,34 @@ where
     };
 
     for ep in failovers {
-        if auth::same_server_url(&ep.url, &current_url) {
-            continue;
-        }
-        let candidate_url = ep.url.clone();
+        let (target_url, edge_ip_pin) =
+            if ep.kind == crate::crypto::continuity::FailoverEndpointKind::EdgeIp {
+                let Some(spki_hex) = ep.tls_spki_sha256.as_deref() else {
+                    continue;
+                };
+                let Ok(expected_spki_sha256) = crate::client::parse_spki_sha256_hex(spki_hex)
+                else {
+                    continue;
+                };
+                let Ok(ip) = ep.host.parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                let pin = crate::client::EdgeIpTlsPin {
+                    sni_host: primary_sni_host.clone(),
+                    ip,
+                    expected_spki_sha256,
+                };
+                (format!("https://{primary_sni_host}"), Some(pin))
+            } else {
+                if auth::same_server_url(&ep.url, &current_url) {
+                    continue;
+                }
+                (ep.url.clone(), None)
+            };
+
         if probe_endpoint(ep, policy.clone()).await {
-            apply_continuity_failover_switch(config, state, &candidate_url).await;
-            return Some(candidate_url);
+            apply_continuity_failover_switch(config, state, &target_url, edge_ip_pin).await;
+            return Some(target_url);
         }
     }
 
@@ -302,39 +338,63 @@ pub(super) async fn try_continuity_failover(
     config: &SharedConfig,
     state: &SharedDaemonState,
 ) -> Option<String> {
-    let (tor_enabled, tor_proxy, kt_pub, kt_origin, kt_witnesses, kt_quorum, vault_path) = {
+    let (tor_enabled, tor_proxy, vault_path) = {
         let c = config.read().await;
-        (
-            c.tor_enabled,
-            c.tor_proxy,
-            c.trusted_kt_pubkey_b64.clone(),
-            c.trusted_kt_origin.clone(),
-            c.trusted_kt_witnesses.clone(),
-            c.kt_witness_quorum,
-            c.vault_path.clone(),
-        )
+        (c.tor_enabled, c.tor_proxy, c.vault_path.clone())
     };
     let tor_iso_token = state.read().await.tor_isolation_token.clone();
+    let primary_sni_host = pinned_primary_sni_host(&vault_path);
 
     try_continuity_failover_with_probe(api_client, config, state, |ep, policy| {
-        let kt_pub = kt_pub.clone();
-        let kt_origin = kt_origin.clone();
-        let kt_witnesses = kt_witnesses.clone();
+        let config = config.clone();
         let vault_path = vault_path.clone();
         let tor_iso_token = tor_iso_token.clone();
+        let primary_sni_host = primary_sni_host.clone();
         async move {
-            let cand_tor = tor_enabled || crate::config::url_uses_privacy_host(&ep.url);
-            let Ok(cand_client) = ElektrineApiClient::new_with_tor_isolated(
-                &ep.url,
-                cand_tor,
-                tor_proxy,
-                Some(&tor_iso_token),
-            )
-            .map(|c| {
-                c.with_trust_state_dir(&vault_path)
-                    .with_kt_trust(kt_pub, kt_origin, None)
-            })
-            .and_then(|c| c.with_kt_witness_configs(&kt_witnesses, kt_quorum)) else {
+            let effective_url = if ep.kind == crate::crypto::continuity::FailoverEndpointKind::EdgeIp
+            {
+                format!("https://{primary_sni_host}")
+            } else {
+                ep.url.clone()
+            };
+            let (kt_pub, kt_origin, kt_witnesses, kt_quorum) = {
+                let c = config.read().await;
+                c.effective_kt_settings_for_url(&effective_url)
+            };
+
+            let cand_tor = tor_enabled || crate::config::url_uses_privacy_host(&effective_url);
+            let client_result =
+                if ep.kind == crate::crypto::continuity::FailoverEndpointKind::EdgeIp {
+                    let Some(spki_hex) = ep.tls_spki_sha256.as_deref() else {
+                        return false;
+                    };
+                    let Ok(ip) = ep.host.parse::<std::net::IpAddr>() else {
+                        return false;
+                    };
+                    ElektrineApiClient::new_with_edge_ip_pin(
+                        &primary_sni_host,
+                        ip,
+                        spki_hex,
+                        cand_tor,
+                        Some(tor_proxy),
+                        Some(&tor_iso_token),
+                    )
+                } else {
+                    ElektrineApiClient::new_with_tor_isolated(
+                        &ep.url,
+                        cand_tor,
+                        tor_proxy,
+                        Some(&tor_iso_token),
+                    )
+                };
+
+            let Ok(cand_client) = client_result
+                .map(|c| {
+                    c.with_trust_state_dir(&vault_path)
+                        .with_kt_trust(kt_pub, kt_origin, None)
+                })
+                .and_then(|c| c.with_kt_witness_configs(&kt_witnesses, kt_quorum))
+            else {
                 return false;
             };
 
@@ -435,19 +495,27 @@ pub(super) async fn sync_daemon_locked(
         vault_path,
     ) = {
         let c = config.read().await;
+        let (eff_pub, eff_origin, eff_witnesses, eff_quorum) =
+            c.effective_kt_settings_for_url(&c.server_url);
         (
             c.server_url.clone(),
             c.tor_enabled,
             c.tor_proxy,
-            c.trusted_kt_pubkey_b64.clone(),
-            c.trusted_kt_origin.clone(),
-            c.trusted_kt_witnesses.clone(),
-            c.kt_witness_quorum,
+            eff_pub,
+            eff_origin,
+            eff_witnesses,
+            eff_quorum,
             c.vault_path.clone(),
         )
     };
-    let tor_iso_token = state.read().await.tor_isolation_token.clone();
+    let (tor_iso_token, active_edge_ip_pin) = {
+        let st = state.read().await;
+        (st.tor_isolation_token.clone(), st.active_edge_ip_pin.clone())
+    };
     let effective_tor = tor_enabled || crate::config::url_uses_privacy_host(&server_url);
+    let applicable_edge_pin = active_edge_ip_pin.filter(|pin| {
+        auth::same_server_url(&server_url, &format!("https://{}", pin.sni_host))
+    });
 
     let client_key = CachedApiClientKey {
         server_url: server_url.clone(),
@@ -459,6 +527,7 @@ pub(super) async fn sync_daemon_locked(
             .map(|w| (w.name.clone(), w.pubkey_b64.clone()))
             .collect(),
         kt_quorum,
+        edge_ip_pin: applicable_edge_pin.clone(),
     };
 
     let cached_client = {
@@ -472,12 +541,25 @@ pub(super) async fn sync_daemon_locked(
     let mut newly_created_client = false;
     let mut api_client = match cached_client {
         Some(client) => client,
-        None => match ElektrineApiClient::new_with_tor_isolated(
-            &server_url,
-            effective_tor,
-            tor_proxy,
-            Some(&tor_iso_token),
-        )
+        None => match (match applicable_edge_pin {
+            Some(ref pin) => {
+                let spki_hex = data_encoding::HEXLOWER.encode(&pin.expected_spki_sha256);
+                ElektrineApiClient::new_with_edge_ip_pin(
+                    &pin.sni_host,
+                    pin.ip,
+                    &spki_hex,
+                    effective_tor,
+                    Some(tor_proxy),
+                    Some(&tor_iso_token),
+                )
+            }
+            None => ElektrineApiClient::new_with_tor_isolated(
+                &server_url,
+                effective_tor,
+                tor_proxy,
+                Some(&tor_iso_token),
+            ),
+        })
         .map(|c| {
             c.with_trust_state_dir(&vault_path).with_kt_trust(
                 kt_pub_opt.clone(),

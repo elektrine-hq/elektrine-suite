@@ -30,12 +30,15 @@ num-bigint.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rsa.workspace = true
+rustls = { version = "0.23.4", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.9.0", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, features = ["alloc", "zeroize"] }
 subtle.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+webpki-roots = "1"
 x25519-dalek.workspace = true
 zeroize.workspace = true
 

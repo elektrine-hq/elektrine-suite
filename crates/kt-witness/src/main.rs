@@ -77,8 +77,58 @@ fn run_keygen(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn harden_process_memory() {
+    #[repr(C)]
+    struct RLimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+
+    const RLIMIT_CORE: core::ffi::c_int = 4;
+    const PR_SET_DUMPABLE: core::ffi::c_int = 4;
+    const MCL_CURRENT: core::ffi::c_int = 1;
+    const MCL_FUTURE: core::ffi::c_int = 2;
+
+    unsafe extern "C" {
+        fn setrlimit(resource: core::ffi::c_int, rlim: *const RLimit) -> core::ffi::c_int;
+        fn prctl(option: core::ffi::c_int, ...) -> core::ffi::c_int;
+        fn mlockall(flags: core::ffi::c_int) -> core::ffi::c_int;
+    }
+
+    let zero_core = RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `zero_core` is a valid POD `rlimit` struct for the duration of the syscall.
+    if unsafe { setrlimit(RLIMIT_CORE, &zero_core) } != 0 {
+        eprintln!("warning: setrlimit(RLIMIT_CORE, 0) failed");
+    }
+    // SAFETY: `PR_SET_DUMPABLE` takes integer flag 0 and ignores remaining arguments.
+    if unsafe {
+        prctl(
+            PR_SET_DUMPABLE,
+            0 as core::ffi::c_ulong,
+            0 as core::ffi::c_ulong,
+            0 as core::ffi::c_ulong,
+            0 as core::ffi::c_ulong,
+        )
+    } != 0
+    {
+        eprintln!("warning: prctl(PR_SET_DUMPABLE, 0) failed");
+    }
+    // SAFETY: Best-effort memory locking; requires CAP_IPC_LOCK / LimitMEMLOCK=infinity on UKI.
+    if unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) } != 0 {
+        eprintln!("warning: mlockall(MCL_CURRENT | MCL_FUTURE) failed");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn harden_process_memory() {}
+
 #[tokio::main]
 async fn main() {
+    harden_process_memory();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("keygen") {
         if let Err(err) = run_keygen(&args[1..]) {

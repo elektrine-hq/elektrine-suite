@@ -4763,6 +4763,8 @@ async fn syncs_drafts_trash_archive_spam_and_custom_folders_bidirectionally_over
         tor_enabled: false,
         vault_path: unique_test_vault_path("daemon"),
         trusted_kt_pubkey_b64: None,
+        trusted_kt_witnesses: Vec::new(),
+        kt_witness_quorum: 0,
         ..Default::default()
     };
     let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
@@ -6193,6 +6195,8 @@ async fn draft_server_edits_mail_import_pagination_and_empty_soma_folders_sync_b
         tor_enabled: false,
         vault_path: unique_test_vault_path("daemon"),
         trusted_kt_pubkey_b64: None,
+        trusted_kt_witnesses: Vec::new(),
+        kt_witness_quorum: 0,
         ..Default::default()
     };
     let cfg_arc = Arc::new(RwLock::new(cfg.clone()));

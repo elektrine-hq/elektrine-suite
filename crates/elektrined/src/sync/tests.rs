@@ -496,6 +496,8 @@ async fn r3_w1_08_draft_email_same_day_quantized_edit_updates_vault() {
         server_url: base_url,
         tor_enabled: false,
         trusted_kt_pubkey_b64: None,
+        trusted_kt_witnesses: Vec::new(),
+        kt_witness_quorum: 0,
         vault_path: dir.clone(),
         ..Config::default()
     };
@@ -965,12 +967,32 @@ async fn continuity_manifest_pinned_on_sync_startup_and_fails_over_on_primary_ou
     manifest["ed25519_sig"] = serde_json::Value::String(BASE64_STANDARD.encode(sig.to_bytes()));
 
     let served_manifest = manifest.clone();
+    let kt_sk = ed_sk.clone();
     let app = Router::new()
         .route(
             CONTINUITY_WELL_KNOWN_PATH,
             get(move || {
                 let body = served_manifest.clone();
                 async move { Json(body) }
+            }),
+        )
+        .route(
+            "/api/kt/checkpoint",
+            get(move || {
+                let sk = kt_sk.clone();
+                async move {
+                    let origin = crate::config::DEFAULT_KT_ORIGIN;
+                    let body = format!("{origin}\n1\n{}\n", BASE64_STANDARD.encode([0x11u8; 32]));
+                    let kid = crate::crypto::kt::c2sp_cosig_key_id(
+                        origin,
+                        &sk.verifying_key().to_bytes(),
+                    );
+                    let sig = sk.sign(body.as_bytes());
+                    let mut blob = Vec::with_capacity(68);
+                    blob.extend_from_slice(&kid);
+                    blob.extend_from_slice(&sig.to_bytes());
+                    format!("{body}\n\u{2014} {origin} {}\n", BASE64_STANDARD.encode(&blob))
+                }
             }),
         )
         .route(
@@ -1014,6 +1036,9 @@ async fn continuity_manifest_pinned_on_sync_startup_and_fails_over_on_primary_ou
     let cfg = Config {
         server_url: primary_url.clone(),
         vault_path: dir.clone(),
+        trusted_kt_pubkey_b64: Some(ed_pk_b64.clone()),
+        trusted_kt_witnesses: Vec::new(),
+        kt_witness_quorum: 0,
         ..Config::default()
     };
     let state = DaemonSyncState::new_shared(&cfg);

@@ -2071,7 +2071,7 @@ mod tests {
         .unwrap();
         assert_eq!(prove_res["ok"], true);
         let proof = prove_res["data"].clone();
-        assert_eq!(proof["version"], "elektrine-kt-stark-goldilocks-v1");
+        assert_eq!(proof["version"], "elektrine-kt-stark-goldilocks-v2");
 
         // Verify wrapped in { proof: ... }
         let verify_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
@@ -2085,11 +2085,11 @@ mod tests {
         .unwrap();
         assert_eq!(verify_res["ok"], true);
         assert_eq!(verify_res["data"]["valid"], true);
-        assert_eq!(verify_res["data"]["queries_checked"], 16);
+        assert_eq!(verify_res["data"]["queries_checked"], 40);
 
         // Verify flat proof payload with tampered fri_final fails
         let mut tampered = proof.clone();
-        tampered["fri_final"] = serde_json::json!("0");
+        tampered["fri_final"] = serde_json::json!(["0", "0"]);
         let bad_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
             &serde_json::json!({
                 "id": "kt-v2",

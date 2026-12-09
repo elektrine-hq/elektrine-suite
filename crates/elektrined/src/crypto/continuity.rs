@@ -289,7 +289,13 @@ impl std::error::Error for ContinuityError {}
 
 pub fn is_official_elektrine_host(host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if lower == "elektrine.com" || lower.ends_with(".elektrine.com") {
+    if lower == "elektrine.com"
+        || lower.ends_with(".elektrine.com")
+        || lower == "elektrine.org"
+        || lower.ends_with(".elektrine.org")
+        || lower == "elektrine.net"
+        || lower.ends_with(".elektrine.net")
+    {
         return true;
     }
     OFFICIAL_ELEKTRINE_ONION_HOSTS
@@ -619,14 +625,17 @@ pub fn verify_continuity_manifest(
         return Err(ContinuityError::InvalidEd25519PublicKey);
     }
 
-    if !policy.trusted_ed25519_pubkeys.is_empty() {
-        let trusted = policy
-            .trusted_ed25519_pubkeys
-            .iter()
-            .any(|k| bool::from(k.ct_eq(&ed_pub_bytes)));
-        if !trusted {
-            return Err(ContinuityError::UntrustedSigner);
-        }
+    // Fail closed when no trusted Ed25519 signing keys are pinned; never accept
+    // arbitrary self-signed manifests.
+    if policy.trusted_ed25519_pubkeys.is_empty() {
+        return Err(ContinuityError::UntrustedSigner);
+    }
+    let trusted = policy
+        .trusted_ed25519_pubkeys
+        .iter()
+        .any(|k| bool::from(k.ct_eq(&ed_pub_bytes)));
+    if !trusted {
+        return Err(ContinuityError::UntrustedSigner);
     }
 
     let compact_ed_sig: String = manifest
@@ -1190,5 +1199,35 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_empty_trusted_ed25519_pubkeys_fail_closed() {
+        let ed_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+        let signed = sign_manifest(build_unsigned_json(1), &ed_sk, None);
+        let empty_policy = ContinuityTrustPolicy {
+            trusted_ed25519_pubkeys: Vec::new(),
+            trusted_pq_pubkeys: Vec::new(),
+            require_pq: false,
+            allow_local: false,
+            now_unix_secs: Some(FIXED_NOW),
+        };
+        assert_eq!(
+            verify_continuity_manifest(&signed, &empty_policy, None).unwrap_err(),
+            ContinuityError::UntrustedSigner
+        );
+    }
+
+    #[test]
+    fn official_elektrine_hosts_include_backup_domains_and_onion() {
+        assert!(is_official_elektrine_host("elektrine.com"));
+        assert!(is_official_elektrine_host("mail.elektrine.com"));
+        assert!(is_official_elektrine_host("elektrine.org"));
+        assert!(is_official_elektrine_host("api.elektrine.org"));
+        assert!(is_official_elektrine_host("elektrine.net"));
+        assert!(is_official_elektrine_host("edge.elektrine.net."));
+        assert!(is_official_elektrine_host(VALID_ONION));
+        assert!(!is_official_elektrine_host("evil-elektrine.org"));
+        assert!(!is_official_elektrine_host("example.com"));
     }
 }
