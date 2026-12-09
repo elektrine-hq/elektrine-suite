@@ -181,6 +181,174 @@ pub(super) async fn record_sync_auth_expired(state: &SharedDaemonState) {
     );
 }
 
+fn build_continuity_policy_for_sync(
+    api_client: &ElektrineApiClient,
+    vault_path: &std::path::Path,
+    kt_pub_opt: Option<&str>,
+) -> crate::crypto::continuity::ContinuityTrustPolicy {
+    let mut policy = api_client.default_continuity_policy();
+    if let Some(kt_pub) = kt_pub_opt.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(updated) = policy.clone().with_extra_ed25519_b64(kt_pub)
+    {
+        policy = updated;
+    }
+    if policy.trusted_ed25519_pubkeys.is_empty()
+        && let Ok(Some(pinned)) = crate::crypto::continuity::load_pinned_continuity_state(vault_path)
+    {
+        if let Ok(updated) = policy.clone().with_extra_ed25519_b64(&pinned.signed_by) {
+            policy = updated;
+        }
+        if let Some(ref pq_pub) = pinned.pq_signed_by
+            && let Ok(updated) = policy.clone().with_extra_pq_b64(pq_pub)
+        {
+            policy = updated;
+        }
+    }
+    policy
+}
+
+async fn apply_continuity_failover_switch(
+    config: &SharedConfig,
+    state: &SharedDaemonState,
+    new_url: &str,
+) {
+    let vault_path = {
+        let mut c = config.write().await;
+        c.server_url = new_url.to_string();
+        if crate::config::url_uses_privacy_host(new_url) {
+            c.tor_enabled = true;
+        }
+        c.vault_path.clone()
+    };
+    {
+        let mut st = state.write().await;
+        st.invalidate_cached_api_client();
+        st.consecutive_sync_failures = 0;
+        st.retry_backoff_until = None;
+        st.last_sync_error = None;
+        st.last_sync_status = format!("Switched to continuity failover ({new_url})");
+    }
+    if let Ok(Some(mut saved)) = load_daemon_session(&vault_path) {
+        saved.server_url = new_url.to_string();
+        if crate::config::url_uses_privacy_host(new_url) {
+            saved.tor_enabled = true;
+        }
+        let _ = save_daemon_session(&vault_path, &saved);
+    }
+}
+
+pub(super) async fn try_continuity_failover_with_probe<F, Fut>(
+    api_client: &ElektrineApiClient,
+    config: &SharedConfig,
+    state: &SharedDaemonState,
+    mut probe_endpoint: F,
+) -> Option<String>
+where
+    F: FnMut(
+        crate::crypto::continuity::FailoverEndpoint,
+        crate::crypto::continuity::ContinuityTrustPolicy,
+    ) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let has_pinned_failovers = api_client
+        .resolve_failover_urls()
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !has_pinned_failovers {
+        return None;
+    }
+
+    let (current_url, kt_pub, vault_path) = {
+        let c = config.read().await;
+        (
+            c.server_url.clone(),
+            c.trusted_kt_pubkey_b64.clone(),
+            c.vault_path.clone(),
+        )
+    };
+    let policy = build_continuity_policy_for_sync(api_client, &vault_path, kt_pub.as_deref());
+
+    let failovers = match tokio::time::timeout(
+        Duration::from_secs(8),
+        api_client.refresh_continuity_or_failover(&policy),
+    )
+    .await
+    {
+        Ok(Ok(Ok(_verified))) => return None,
+        Ok(Ok(Err(endpoints))) => endpoints,
+        Ok(Err(_)) => return None,
+        Err(_) => match api_client.resolve_failover_urls() {
+            Ok(endpoints) if !endpoints.is_empty() => endpoints,
+            _ => return None,
+        },
+    };
+
+    for ep in failovers {
+        if auth::same_server_url(&ep.url, &current_url) {
+            continue;
+        }
+        let candidate_url = ep.url.clone();
+        if probe_endpoint(ep, policy.clone()).await {
+            apply_continuity_failover_switch(config, state, &candidate_url).await;
+            return Some(candidate_url);
+        }
+    }
+
+    None
+}
+
+pub(super) async fn try_continuity_failover(
+    api_client: &ElektrineApiClient,
+    config: &SharedConfig,
+    state: &SharedDaemonState,
+) -> Option<String> {
+    let (tor_enabled, tor_proxy, kt_pub, kt_origin, kt_witnesses, kt_quorum, vault_path) = {
+        let c = config.read().await;
+        (
+            c.tor_enabled,
+            c.tor_proxy,
+            c.trusted_kt_pubkey_b64.clone(),
+            c.trusted_kt_origin.clone(),
+            c.trusted_kt_witnesses.clone(),
+            c.kt_witness_quorum,
+            c.vault_path.clone(),
+        )
+    };
+    let tor_iso_token = state.read().await.tor_isolation_token.clone();
+
+    try_continuity_failover_with_probe(api_client, config, state, |ep, policy| {
+        let kt_pub = kt_pub.clone();
+        let kt_origin = kt_origin.clone();
+        let kt_witnesses = kt_witnesses.clone();
+        let vault_path = vault_path.clone();
+        let tor_iso_token = tor_iso_token.clone();
+        async move {
+            let cand_tor = tor_enabled || crate::config::url_uses_privacy_host(&ep.url);
+            let Ok(cand_client) = ElektrineApiClient::new_with_tor_isolated(
+                &ep.url,
+                cand_tor,
+                tor_proxy,
+                Some(&tor_iso_token),
+            )
+            .map(|c| {
+                c.with_trust_state_dir(&vault_path)
+                    .with_kt_trust(kt_pub, kt_origin, None)
+            })
+            .and_then(|c| c.with_kt_witness_configs(&kt_witnesses, kt_quorum)) else {
+                return false;
+            };
+
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                cand_client.fetch_and_pin_continuity_manifest_with_policy(&policy),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok())
+        }
+    })
+    .await
+}
+
 pub(super) async fn sync_daemon_locked(
     vault: &SharedVault,
     config: &SharedConfig,
@@ -301,6 +469,7 @@ pub(super) async fn sync_daemon_locked(
             .map(|(_, c)| c.clone())
     };
 
+    let mut newly_created_client = false;
     let mut api_client = match cached_client {
         Some(client) => client,
         None => match ElektrineApiClient::new_with_tor_isolated(
@@ -309,10 +478,17 @@ pub(super) async fn sync_daemon_locked(
             tor_proxy,
             Some(&tor_iso_token),
         )
-        .map(|c| c.with_trust_state_dir(&vault_path))
+        .map(|c| {
+            c.with_trust_state_dir(&vault_path).with_kt_trust(
+                kt_pub_opt.clone(),
+                kt_origin.clone(),
+                prev_kt_size.zip(prev_kt_root.clone()),
+            )
+        })
         .and_then(|c| c.with_kt_witness_configs(&kt_witnesses, kt_quorum))
         {
             Ok(client) => {
+                newly_created_client = true;
                 state.write().await.cached_api_client = Some((client_key, client.clone()));
                 client
             }
@@ -377,6 +553,15 @@ pub(super) async fn sync_daemon_locked(
                         drop(st);
                         vault.read().await.notify_sync();
                         return Ok(since_version);
+                    }
+                    if is_transport_error(&err)
+                        && let Some(failover_url) =
+                            try_continuity_failover(&api_client, config, state).await
+                    {
+                        vault.read().await.notify_sync();
+                        return Err(format!(
+                            "Primary server unreachable; switched to continuity failover ({failover_url}): {err}"
+                        ));
                     }
                     record_sync_transport_or_transient_error(state, &err, is_transport_error(&err))
                         .await;
@@ -881,12 +1066,35 @@ pub(super) async fn sync_daemon_locked(
             if is_endpoint_unavailable_error(&err) {
                 None
             } else {
+                if is_transport_error(&err)
+                    && let Some(failover_url) =
+                        try_continuity_failover(&api_client, config, state).await
+                {
+                    vault.read().await.notify_sync();
+                    return Err(format!(
+                        "Primary server unreachable; switched to continuity failover ({failover_url}): {err}"
+                    ));
+                }
                 record_sync_transport_or_transient_error(state, &err, is_transport_error(&err))
                     .await;
                 return Err(err);
             }
         }
     };
+
+    if newly_created_client {
+        if let Err(err) = api_client.fetch_and_pin_continuity_manifest().await
+            && err.contains("continuity_manifest_verification_failed")
+        {
+            eprintln!("elektrined warning: {err}");
+            if try_continuity_failover(&api_client, config, state)
+                .await
+                .is_some()
+            {
+                vault.read().await.notify_sync();
+            }
+        }
+    }
 
     let server_mail_token = changes_opt
         .as_ref()
@@ -1248,6 +1456,14 @@ pub(super) async fn sync_daemon_locked(
                         return Err(e);
                     }
                     if is_transport_error(&e) {
+                        if let Some(failover_url) =
+                            try_continuity_failover(&api_client, config, state).await
+                        {
+                            vault.read().await.notify_sync();
+                            return Err(format!(
+                                "Primary server unreachable; switched to continuity failover ({failover_url}): {e}"
+                            ));
+                        }
                         record_sync_transport_or_transient_error(state, &e, true).await;
                         return Err(e);
                     }

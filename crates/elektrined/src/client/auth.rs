@@ -643,6 +643,30 @@ impl ElektrineApiClient {
         Err("kt_consistency_proof_unavailable".to_string())
     }
 
+    async fn try_pin_continuity_manifest_after_auth(&self, kt_pubkey_b64: Option<&str>) {
+        if self.trust_state_dir.is_none() {
+            return;
+        }
+        let extra_kt = kt_pubkey_b64
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let res = if let Some(kt_pub) = extra_kt {
+            let mut policy = self.default_continuity_policy();
+            if let Ok(updated) = policy.clone().with_extra_ed25519_b64(kt_pub) {
+                policy = updated;
+            }
+            self.fetch_and_pin_continuity_manifest_with_policy(&policy)
+                .await
+        } else {
+            self.fetch_and_pin_continuity_manifest().await
+        };
+        if let Err(err) = res
+            && err.contains("continuity_manifest_verification_failed")
+        {
+            eprintln!("elektrined warning: {err}");
+        }
+    }
+
     pub async fn authenticate_srp(
         &self,
         username: &str,
@@ -745,6 +769,9 @@ impl ElektrineApiClient {
             } else if self.kt_witness_quorum > 0 {
                 return Err("kt_witness_quorum_requires_trusted_kt_pubkey".to_string());
             }
+
+            self.try_pin_continuity_manifest_after_auth(opts.trusted_kt_pubkey_b64)
+                .await;
 
             return Ok(RemoteSrpAuth {
                 token: token.to_string(),
@@ -896,6 +923,9 @@ impl ElektrineApiClient {
         } else if self.kt_witness_quorum > 0 {
             return Err("kt_witness_quorum_requires_trusted_kt_pubkey".to_string());
         }
+
+        self.try_pin_continuity_manifest_after_auth(opts.trusted_kt_pubkey_b64)
+            .await;
 
         Ok(RemoteSrpAuth {
             token: token.to_string(),

@@ -932,3 +932,152 @@ fn med22_soma_chunked_download_clamps_huge_total_size_without_oom() {
         decrypt_soma_chunked_bytes(&key, &tiny_packed, "fid-chunks", 1_000_000, Some(64)).is_none()
     );
 }
+
+#[tokio::test]
+async fn continuity_manifest_pinned_on_sync_startup_and_fails_over_on_primary_outage() {
+    use crate::crypto::continuity::{
+        CONTINUITY_MANIFEST_VERSION, CONTINUITY_WELL_KNOWN_PATH, canonical_payload_from_value,
+        load_pinned_continuity_state,
+    };
+    use axum::{Json, Router, routing::get};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let ed_sk = SigningKey::from_bytes(&[0x5au8; 32]);
+    let ed_pk_b64 = BASE64_STANDARD.encode(ed_sk.verifying_key().to_bytes());
+
+    let mut manifest = serde_json::json!({
+        "version": CONTINUITY_MANIFEST_VERSION,
+        "sequence": 7,
+        "issued_at": "2025-01-01T00:00:00Z",
+        "expires_at": "2099-01-01T00:00:00Z",
+        "primary_domain": "localhost",
+        "backup_domains": ["backup1.elektrine.org", "backup2.elektrine.net"],
+        "onion_hosts": [],
+        "i2p_hosts": [],
+        "pinned_edge_ips": [],
+        "dnssec_ds_pins": [],
+        "mirrors": {},
+        "signed_by": ed_pk_b64,
+        "ed25519_sig": ""
+    });
+    let payload = canonical_payload_from_value(&manifest).expect("canonical payload");
+    let sig = ed_sk.sign(&payload);
+    manifest["ed25519_sig"] = serde_json::Value::String(BASE64_STANDARD.encode(sig.to_bytes()));
+
+    let served_manifest = manifest.clone();
+    let app = Router::new()
+        .route(
+            CONTINUITY_WELL_KNOWN_PATH,
+            get(move || {
+                let body = served_manifest.clone();
+                async move { Json(body) }
+            }),
+        )
+        .route(
+            "/api/sync/changes",
+            get(|| async { Json(serde_json::json!({ "latest_version": 1, "changes": [] })) }),
+        )
+        .route(
+            "/api/emails/folders",
+            get(|| async { Json(serde_json::json!({ "folders": [], "categories": [] })) }),
+        )
+        .route(
+            "/api/emails",
+            get(|| async { Json(serde_json::json!({ "emails": [], "has_next": false })) }),
+        )
+        .route(
+            "/api/auth/me",
+            get(|| async { Json(serde_json::json!({ "user": { "username": "alice" } })) }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let primary_url = format!("http://{addr}");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "elektrined-sync-continuity-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut store = VaultStore::new_locked();
+    store
+        .initialize_with_passphrase("ContinuitySyncTestPass!")
+        .unwrap();
+    let vault = Arc::new(RwLock::new(store));
+
+    let cfg = Config {
+        server_url: primary_url.clone(),
+        vault_path: dir.clone(),
+        ..Config::default()
+    };
+    let state = DaemonSyncState::new_shared(&cfg);
+    {
+        let mut st = state.write().await;
+        st.auth_token = Some("test-session-token".to_string());
+        st.authenticated_user = Some("alice".to_string());
+    }
+    let config = Arc::new(RwLock::new(cfg));
+
+    // 1. Initial sync startup fetches and pins the continuity manifest into vault_path.
+    sync_daemon_once(&vault, &config, &state)
+        .await
+        .expect("initial sync should succeed");
+    let pinned = load_pinned_continuity_state(&dir)
+        .expect("load pinned manifest")
+        .expect("continuity manifest must be pinned on sync startup");
+    assert_eq!(pinned.sequence, 7);
+    assert_eq!(
+        pinned.manifest.backup_domains,
+        vec![
+            "backup1.elektrine.org".to_string(),
+            "backup2.elektrine.net".to_string()
+        ]
+    );
+
+    // 2. Shut down the primary server to simulate a primary outage/seizure.
+    server_task.abort();
+    let _ = server_task.await;
+
+    let dead_client = ElektrineApiClient::new(&primary_url).with_trust_state_dir(&dir);
+
+    // 2a. When all failover candidates are unreachable (offline), server_url stays unchanged.
+    let offline = try_continuity_failover_with_probe(&dead_client, &config, &state, |_, _| async {
+        false
+    })
+    .await;
+    assert!(offline.is_none());
+    assert_eq!(config.read().await.server_url, primary_url);
+
+    // 2b. When backup2 responds & verifies, failover switches config.server_url and clears cache.
+    let mut probed = Vec::new();
+    let switched = try_continuity_failover_with_probe(&dead_client, &config, &state, |ep, _| {
+        probed.push(ep.url.clone());
+        let ok = ep.url == "https://backup2.elektrine.net";
+        async move { ok }
+    })
+    .await;
+    assert_eq!(switched.as_deref(), Some("https://backup2.elektrine.net"));
+    assert_eq!(
+        probed,
+        vec![
+            "https://backup1.elektrine.org".to_string(),
+            "https://backup2.elektrine.net".to_string()
+        ]
+    );
+    assert_eq!(config.read().await.server_url, "https://backup2.elektrine.net");
+    assert!(
+        state
+            .read()
+            .await
+            .last_sync_status
+            .contains("https://backup2.elektrine.net")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

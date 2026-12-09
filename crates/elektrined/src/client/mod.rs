@@ -459,7 +459,7 @@ impl ElektrineApiClient {
         self.tor_proxy.is_some()
     }
 
-    fn default_continuity_policy(&self) -> crate::crypto::continuity::ContinuityTrustPolicy {
+    pub fn default_continuity_policy(&self) -> crate::crypto::continuity::ContinuityTrustPolicy {
         let parsed_host = reqwest::Url::parse(&self.base_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
