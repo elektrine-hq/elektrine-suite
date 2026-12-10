@@ -222,6 +222,29 @@ async fn main() {
                 std::process::exit(1);
             }
         },
+        CliAction::VerifyTransparency { json } => {
+            match elektrined::verify::run_transparency_audit(&cfg).await {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        report.print_human();
+                    }
+                    if report.summary.fail > 0 {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         CliAction::RunDaemon => {}
     }
 

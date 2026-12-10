@@ -13,4 +13,5 @@ pub mod tor;
 pub mod ui;
 pub mod update;
 pub mod vault;
+pub mod verify;
 pub mod webdav;

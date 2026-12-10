@@ -143,6 +143,9 @@ pub enum CliAction {
         pq_pubkey: Option<String>,
         allow_classical_only: bool,
     },
+    VerifyTransparency {
+        json: bool,
+    },
     PrintHelp,
     PrintVersion,
 }
@@ -328,6 +331,9 @@ impl Config {
     pub fn from_env_and_args(args: &[String]) -> Result<Self, String> {
         if args.first().map(String::as_str) == Some("verify-release") {
             return Self::parse_verify_release_subcommand(&args[1..]);
+        }
+        if args.first().map(String::as_str) == Some("verify") {
+            return Self::parse_verify_subcommand(&args[1..]);
         }
 
         let mut cfg = Self::default();
@@ -765,6 +771,70 @@ impl Config {
         }
     }
 
+    fn parse_verify_subcommand(sub_args: &[String]) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        let mut json = false;
+        let mut i = 0;
+        while i < sub_args.len() {
+            match sub_args[i].as_str() {
+                "-h" | "--help" => {
+                    cfg.action = CliAction::PrintHelp;
+                    return Ok(cfg);
+                }
+                "--json" => json = true,
+                "--tor" => {
+                    cfg.tor_enabled = true;
+                    cfg.tor_explicit = true;
+                }
+                "--no-tor" => {
+                    cfg.tor_enabled = false;
+                    cfg.tor_explicit = true;
+                }
+                "--server" | "--server-url" => {
+                    i += 1;
+                    let val = sub_args
+                        .get(i)
+                        .ok_or("--server-url requires a URL")?;
+                    cfg.server_url = val.trim().to_string();
+                }
+                "--tor-proxy" => {
+                    i += 1;
+                    let val = sub_args
+                        .get(i)
+                        .ok_or("--tor-proxy requires HOST:PORT")?;
+                    cfg.tor_proxy = val
+                        .parse()
+                        .map_err(|e| format!("Invalid --tor-proxy: {e}"))?;
+                    cfg.tor_proxy_explicit = true;
+                }
+                other => {
+                    if let Some((flag, val)) = other.split_once('=') {
+                        match flag {
+                            "--server" | "--server-url" => cfg.server_url = val.trim().to_string(),
+                            "--tor-proxy" => {
+                                cfg.tor_proxy = val
+                                    .parse()
+                                    .map_err(|e| format!("Invalid --tor-proxy: {e}"))?;
+                                cfg.tor_proxy_explicit = true;
+                            }
+                            _ => return Err(format!("Unknown verify argument: {other}")),
+                        }
+                    } else {
+                        return Err(format!("Unknown verify argument: {other}"));
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !url_uses_official_elektrine_host(&cfg.server_url) {
+            cfg.trusted_kt_pubkey_b64 = None;
+            cfg.trusted_kt_witnesses.clear();
+            cfg.kt_witness_quorum = 0;
+        }
+        cfg.action = CliAction::VerifyTransparency { json };
+        Ok(cfg)
+    }
+
     fn parse_verify_release_subcommand(sub_args: &[String]) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut sums: Option<PathBuf> = None;
@@ -867,6 +937,7 @@ impl Config {
             "  elektrined bridge-password\n",
             "  elektrined mount-drive\n",
             "  elektrined unmount-drive\n",
+            "  elektrined verify [--server-url <URL>] [--tor] [--json]\n",
             "  elektrined verify-release --sums <SHA256SUMS> --sig <SHA256SUMS.sig> [--pq-sig <SHA256SUMS.mldsa65.sig>] [--file <artifact>] [--pubkey <base64_ed25519_pub>] [--pq-pubkey <base64_mldsa65_pub>]\n\n",
             "OPTIONS:\n",
             "  --server-url <URL>          Remote Elektrine server URL (default: https://elektrine.com)\n",
