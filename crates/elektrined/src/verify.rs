@@ -100,7 +100,7 @@ pub struct AuditReport {
 impl AuditReport {
     pub fn print_human(&self) {
         println!(
-            "Elektrine Transparency Audit — {} ({}ms)",
+            "Elektrine Transparency Audit - {} ({}ms)",
             self.origin, self.duration_ms
         );
         println!(
@@ -113,7 +113,7 @@ impl AuditReport {
                 CheckStatus::Warn => "WARN",
                 CheckStatus::Fail => "FAIL",
             };
-            println!("  [{tag}] {} — {}", check.title, check.summary);
+            println!("  [{tag}] {} - {}", check.title, check.summary);
         }
     }
 }

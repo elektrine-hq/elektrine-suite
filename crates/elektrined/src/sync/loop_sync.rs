@@ -174,7 +174,7 @@ pub(super) async fn record_sync_auth_expired(state: &SharedDaemonState) {
     st.retry_backoff_until = None;
     st.rate_limited_until = None;
     st.invalidate_cached_api_client();
-    st.last_sync_status = "Session expired — sign in again to resume syncing".to_string();
+    st.last_sync_status = "Session expired - sign in again to resume syncing".to_string();
     st.last_sync_error = Some(
         "Session expired or revoked (HTTP 401). Sign in again in elektrined to resume syncing."
             .to_string(),
