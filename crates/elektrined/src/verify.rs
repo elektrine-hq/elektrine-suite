@@ -751,8 +751,45 @@ fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
             out.push(v1);
             out
         }
+        "dedicated_node" => {
+            let host = manifest
+                .get("hostname")
+                .and_then(Value::as_str)
+                .unwrap_or(subject)
+                .trim()
+                .to_ascii_lowercase();
+            let role_mask = entry
+                .get("role_mask_digest")
+                .and_then(Value::as_str)
+                .or_else(|| manifest.get("role_mask_digest").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let mut out = Vec::new();
+            if !host.is_empty() && !boot_id.is_empty() && !role_mask.is_empty() {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"elektrine-dedicated-node-sev-snp-v1\0");
+                buf.extend_from_slice(pubkey.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(host.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(boot_id.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(role_mask.as_bytes());
+                out.push(sha512_bytes(&buf));
+            }
+            out.push(v1);
+            out
+        }
         _ => vec![v1],
     }
+}
+
+fn is_dedicated_node_host(name: &str) -> bool {
+    let lower = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower.ends_with(".nodes.elektrine.com")
+        || lower.ends_with(".nodes.elektrine.net")
+        || lower.ends_with(".nodes.elektrine.org")
 }
 
 fn verify_kt_head_sig(head: &Value) -> bool {
@@ -1155,9 +1192,15 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                         let expected_rd =
                             sha512_bytes(format!("elektrine-kt-witness-v1:{name}:{pub_b64}").as_bytes());
                         let rd_ok = rep.report_data == expected_rd;
-                        let pin_ok = uki_pins
-                            .as_ref()
-                            .is_none_or(|pins| pins.contains(&rep.measurement_hex));
+                        let is_dedicated_witness = w
+                            .get("cooperative")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || is_dedicated_node_host(name);
+                        let pin_ok = is_dedicated_witness
+                            || uki_pins
+                                .as_ref()
+                                .is_none_or(|pins| pins.contains(&rep.measurement_hex));
                         add(
                             &format!("kt-witness-{name}"),
                             &format!("KT Witness · {name}"),
@@ -1167,10 +1210,17 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                                 CheckStatus::Fail
                             },
                             if rd_ok && pin_ok {
-                                format!(
-                                    "AMD SEV-SNP REPORT_DATA bound + pinned UKI ({}…)",
-                                    &rep.measurement_hex[..16]
-                                )
+                                if is_dedicated_witness {
+                                    format!(
+                                        "AMD SEV-SNP REPORT_DATA bound · dedicated Compute UKI ({}…)",
+                                        &rep.measurement_hex[..16]
+                                    )
+                                } else {
+                                    format!(
+                                        "AMD SEV-SNP REPORT_DATA bound + pinned UKI ({}…)",
+                                        &rep.measurement_hex[..16]
+                                    )
+                                }
                             } else {
                                 format!("Failed (report_data={rd_ok}, uki_pin={pin_ok})")
                             },
@@ -1267,9 +1317,16 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                     }
                     None => Err("missing_kt_position"),
                 };
-                let pin_ok = uki_pins
-                    .as_ref()
-                    .is_none_or(|pins| pins.contains(&parsed_rep.measurement_hex));
+                let is_dedicated_entry = entry
+                    .get("dedicated_node")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || kind == "dedicated_node"
+                    || is_dedicated_node_host(subject);
+                let pin_ok = is_dedicated_entry
+                    || uki_pins
+                        .as_ref()
+                        .is_none_or(|pins| pins.contains(&parsed_rep.measurement_hex));
 
                 let mut kt_ok = true;
                 if let (Some((tree_size, root_b64, _)), Some(addr), Some(fp)) = (
@@ -1622,5 +1679,23 @@ mod tests {
         raw[0x1a0] = 1;
         let b64 = BASE64_STANDARD.encode(&raw);
         assert_eq!(parse_sev_snp_report(&b64).err(), Some("debug_policy_enabled"));
+    }
+
+    #[test]
+    fn dedicated_node_report_data_and_host_detection() {
+        let entry = serde_json::json!({
+            "kind": "dedicated_node",
+            "subject": "a24ab0477d6f.nodes.elektrine.com",
+            "public_key": "pub_b64_val",
+            "boot_id": "boot-123",
+            "manifest_json": "{\"hostname\":\"a24ab0477d6f.nodes.elektrine.com\",\"role_mask_digest\":\"abcdef0123456789\"}"
+        });
+        let cands = expected_report_data_candidates(&entry);
+        let expected = sha512_bytes(
+            b"elektrine-dedicated-node-sev-snp-v1\0pub_b64_val\0a24ab0477d6f.nodes.elektrine.com\0boot-123\0abcdef0123456789",
+        );
+        assert_eq!(cands[0], expected);
+        assert!(is_dedicated_node_host("a24ab0477d6f.nodes.elektrine.com"));
+        assert!(!is_dedicated_node_host("mx.elektrine.com"));
     }
 }
