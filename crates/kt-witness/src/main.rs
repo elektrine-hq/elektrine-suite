@@ -121,6 +121,75 @@ fn harden_process_memory() {
     if unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) } != 0 {
         eprintln!("warning: mlockall(MCL_CURRENT | MCL_FUTURE) failed");
     }
+
+    // Irreversibly block `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (0xC0205301) across all
+    // threads (`SECCOMP_FILTER_FLAG_TSYNC`) while allowing `SNP_GET_REPORT` (0xC0205300).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+        const PR_SET_NO_NEW_PRIVS: core::ffi::c_int = 38;
+        const PR_SET_SECCOMP: core::ffi::c_int = 22;
+        const SECCOMP_MODE_FILTER: core::ffi::c_ulong = 2;
+        const SECCOMP_SET_MODE_FILTER: core::ffi::c_long = 1;
+        const SECCOMP_FILTER_FLAG_TSYNC: core::ffi::c_long = 1;
+        #[cfg(target_arch = "x86_64")]
+        const ARCH_AND_SYSCALLS: (u32, u32, core::ffi::c_long) = (0xC000_003E, 16, 317);
+        #[cfg(target_arch = "aarch64")]
+        const ARCH_AND_SYSCALLS: (u32, u32, core::ffi::c_long) = (0xC000_00B7, 29, 277);
+        let (audit_arch, sys_ioctl, sys_seccomp) = ARCH_AND_SYSCALLS;
+        let filter = [
+            SockFilter { code: 0x20, jt: 0, jf: 0, k: 4 },
+            SockFilter { code: 0x15, jt: 1, jf: 0, k: audit_arch },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0001 },
+            SockFilter { code: 0x20, jt: 0, jf: 0, k: 0 },
+            SockFilter { code: 0x15, jt: 0, jf: 3, k: sys_ioctl },
+            SockFilter { code: 0x20, jt: 0, jf: 0, k: 24 },
+            SockFilter { code: 0x15, jt: 0, jf: 1, k: 0xC020_5301 },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0001 },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x7FFF_0000 },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        unsafe extern "C" {
+            fn syscall(num: core::ffi::c_long, ...) -> core::ffi::c_long;
+        }
+        // SAFETY: Standard Linux seccomp filter installation with stack-valid BPF array.
+        unsafe {
+            let _ = prctl(
+                PR_SET_NO_NEW_PRIVS,
+                1 as core::ffi::c_ulong,
+                0 as core::ffi::c_ulong,
+                0 as core::ffi::c_ulong,
+                0 as core::ffi::c_ulong,
+            );
+            if syscall(
+                sys_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC,
+                (&prog as *const SockFprog) as core::ffi::c_long,
+            ) != 0
+            {
+                let _ = prctl(
+                    PR_SET_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    (&prog as *const SockFprog) as core::ffi::c_ulong,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
