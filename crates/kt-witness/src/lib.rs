@@ -123,6 +123,17 @@ impl Drop for WitnessConfig {
 type PersistHook =
     Arc<dyn Fn(Option<PathBuf>, PersistedWitnessState) -> Result<(), String> + Send + Sync>;
 
+#[derive(Clone, Debug, Default)]
+pub struct AntiRollbackPolicy {
+    /// Minimum allowed tree_size per log origin (or `"*"` wildcard for all pinned logs).
+    pub min_tree_sizes: BTreeMap<String, u64>,
+    /// When true, refuse startup if `state_file` is configured but missing or has no logs.
+    pub require_existing_state: bool,
+    /// Optional peer-seeded verified log states (`origin -> LogStateEntry`) to prevent
+    /// host disk snapshot rollback or deletion amnesia on boot.
+    pub peer_floor_logs: BTreeMap<String, LogStateEntry>,
+}
+
 pub struct WitnessRuntime {
     pub witness_name: String,
     pub signing_key: SigningKey,
@@ -131,6 +142,7 @@ pub struct WitnessRuntime {
     pub state_file: Option<PathBuf>,
     pub state: Arc<RwLock<PersistedWitnessState>>,
     pub sev_snp_report_b64: Option<String>,
+    pub min_tree_sizes: BTreeMap<String, u64>,
     add_checkpoint_semaphore: Arc<Semaphore>,
     persist_hook: PersistHook,
 }
@@ -149,6 +161,13 @@ impl WitnessRuntime {
     }
 
     pub fn new(config: WitnessConfig) -> Result<Arc<Self>, String> {
+        Self::new_with_anti_rollback(config, AntiRollbackPolicy::default())
+    }
+
+    pub fn new_with_anti_rollback(
+        config: WitnessConfig,
+        anti_rollback: AntiRollbackPolicy,
+    ) -> Result<Arc<Self>, String> {
         validate_c2sp_name(&config.witness_name).map_err(|_| {
             "witness_name must be a valid C2SP name without spaces, '+', or control characters"
                 .to_string()
@@ -165,18 +184,55 @@ impl WitnessRuntime {
             pinned_logs.insert(origin.clone(), vk);
         }
 
-        let initial_state = if let Some(ref path) = config.state_file {
+        let mut initial_state = if let Some(ref path) = config.state_file {
             if path.exists() {
                 let raw = std::fs::read_to_string(path)
                     .map_err(|e| format!("failed to read state file {}: {e}", path.display()))?;
                 serde_json::from_str::<PersistedWitnessState>(&raw)
                     .map_err(|e| format!("failed to parse state file {}: {e}", path.display()))?
+            } else if anti_rollback.require_existing_state {
+                return Err(format!(
+                    "refusing startup: state file {} is missing while KT_WITNESS_REQUIRE_EXISTING_STATE is enabled (possible host disk deletion rollback)",
+                    path.display()
+                ));
             } else {
                 PersistedWitnessState::default()
             }
         } else {
             PersistedWitnessState::default()
         };
+
+        if anti_rollback.require_existing_state
+            && config.state_file.is_some()
+            && initial_state.logs.is_empty()
+            && anti_rollback.peer_floor_logs.is_empty()
+        {
+            return Err(
+                "refusing startup: state file contains no witnessed log entries while KT_WITNESS_REQUIRE_EXISTING_STATE is enabled"
+                    .to_string(),
+            );
+        }
+
+        let mut min_tree_sizes = BTreeMap::new();
+        let wildcard_floor = anti_rollback.min_tree_sizes.get("*").copied().unwrap_or(0);
+        for origin in pinned_logs.keys() {
+            let mut floor = wildcard_floor;
+            if let Some(&specific) = anti_rollback.min_tree_sizes.get(origin) {
+                floor = floor.max(specific);
+            }
+            if let Some(peer_entry) = anti_rollback.peer_floor_logs.get(origin) {
+                floor = floor.max(peer_entry.tree_size);
+                match initial_state.logs.get(origin) {
+                    Some(local) if local.tree_size >= peer_entry.tree_size => {}
+                    _ => {
+                        initial_state.logs.insert(origin.clone(), peer_entry.clone());
+                    }
+                }
+            }
+            if floor > 0 {
+                min_tree_sizes.insert(origin.clone(), floor);
+            }
+        }
 
         let public_key_b64 = BASE64.encode(verifying_key.as_bytes());
         let report_data = attestation_report_data(&config.witness_name, &public_key_b64);
@@ -190,9 +246,14 @@ impl WitnessRuntime {
             state_file: config.state_file.clone(),
             state: Arc::new(RwLock::new(initial_state)),
             sev_snp_report_b64,
+            min_tree_sizes,
             add_checkpoint_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ADD_CHECKPOINT)),
             persist_hook: Arc::new(|path, snapshot| persist_state_to_path(path, &snapshot)),
         }))
+    }
+
+    pub fn min_tree_size_for(&self, origin: &str) -> u64 {
+        self.min_tree_sizes.get(origin).copied().unwrap_or(0)
     }
 
     pub fn public_key_b64(&self) -> String {
@@ -747,6 +808,7 @@ async fn handle_attestation(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoR
         "sev_snp_report_present": rt.sev_snp_report_b64.is_some(),
         "sev_snp_report": rt.sev_snp_report_b64,
         "ram_only": is_state_ram_only(rt.state_file.as_deref()),
+        "anti_rollback_floors": rt.min_tree_sizes,
         "logs": logs
     }))
 }
@@ -1003,6 +1065,13 @@ async fn process_add_checkpoint_parsed(
         .ok_or(WitnessError::Forbidden("unknown log origin"))?;
 
     verify_log_checkpoint_signature(&parsed, log_vk)?;
+
+    let floor = rt.min_tree_size_for(&parsed.origin);
+    if floor > 0 && parsed.tree_size < floor {
+        return Err(WitnessError::Unprocessable(
+            "anti-rollback floor violation: checkpoint tree_size is below configured minimum",
+        ));
+    }
 
     if parsed.tree_size == 0 {
         let empty_root: [u8; 32] = Sha256::digest([]).into();
@@ -1435,6 +1504,101 @@ pub fn parse_pinned_logs_spec(spec: &str) -> Result<BTreeMap<String, [u8; 32]>, 
     Ok(map)
 }
 
+/// Parses `KT_WITNESS_MIN_TREE_SIZE` (either a single integer applying to all
+/// pinned logs or semicolon-separated `origin=size` pairs).
+pub fn parse_min_tree_sizes_spec(raw: &str) -> Result<BTreeMap<String, u64>, String> {
+    let mut out = BTreeMap::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(out);
+    }
+    if let Ok(global_size) = trimmed.parse::<u64>() {
+        out.insert("*".to_string(), global_size);
+        return Ok(out);
+    }
+    for item in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (origin, size_str) = item
+            .split_once('=')
+            .ok_or_else(|| format!("invalid min-tree-size entry '{item}' (expected origin=size)"))?;
+        let origin = origin.trim();
+        validate_c2sp_name(origin)
+            .map_err(|_| format!("invalid log origin '{origin}' in min-tree-size"))?;
+        let size = size_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid integer tree size in '{item}'"))?;
+        out.insert(origin.to_string(), size);
+    }
+    Ok(out)
+}
+
+/// Fetches `/pubkey` JSON over HTTP (e.g., over the encrypted WireGuard mesh)
+/// from peer `kt-witness` nodes and merges the highest observed `LogStateEntry`
+/// per pinned log origin to prevent host disk snapshot rollback amnesia.
+pub async fn fetch_peer_floor_logs(
+    peer_urls: &[String],
+    pinned_logs: &BTreeMap<String, [u8; 32]>,
+    timeout: Duration,
+) -> BTreeMap<String, LogStateEntry> {
+    let mut merged: BTreeMap<String, LogStateEntry> = BTreeMap::new();
+    for raw_url in peer_urls {
+        let trimmed = raw_url.trim();
+        let Some(rest) = trimmed.strip_prefix("http://") else {
+            continue;
+        };
+        let (host_port, path) = match rest.split_once('/') {
+            Some((hp, p)) => (hp, format!("/{p}")),
+            None => (rest, "/pubkey".to_string()),
+        };
+        let fetch_res = tokio::time::timeout(timeout, async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = TcpStream::connect(host_port).await.ok()?;
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.ok()?;
+            let mut buf = Vec::with_capacity(4096);
+            stream.take(256 * 1024).read_to_end(&mut buf).await.ok()?;
+            let text = String::from_utf8(buf).ok()?;
+            let (head, body) = text.split_once("\r\n\r\n")?;
+            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+                return None;
+            }
+            let json: serde_json::Value = serde_json::from_str(body).ok()?;
+            let logs_obj = json.get("logs")?.as_object()?;
+            let mut entries = Vec::new();
+            for (origin, val) in logs_obj {
+                if !pinned_logs.contains_key(origin) {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_value::<LogStateEntry>(val.clone())
+                    && entry.tree_size > 0
+                    && BASE64
+                        .decode(entry.root_hash_b64.as_bytes())
+                        .map(|b| b.len() == 32)
+                        .unwrap_or(false)
+                {
+                    entries.push((origin.clone(), entry));
+                }
+            }
+            Some(entries)
+        })
+        .await;
+
+        if let Ok(Some(entries)) = fetch_res {
+            for (origin, entry) in entries {
+                match merged.get(&origin) {
+                    Some(cur) if cur.tree_size >= entry.tree_size => {}
+                    _ => {
+                        merged.insert(origin, entry);
+                    }
+                }
+            }
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1827,5 +1991,105 @@ overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-
             Path::new("/var/lib/kt-witness/state.json"),
             disk_mounts
         ));
+    }
+
+    #[tokio::test]
+    async fn anti_rollback_floor_and_peer_seeding_reject_downgraded_or_missing_state() {
+        let log_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let origin = "elektrine.com/kt/v1".to_string();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(origin.clone(), log_key.verifying_key().to_bytes());
+
+        // 1. Missing state fails closed when require_existing_state is enabled.
+        let missing_path = std::env::temp_dir().join(format!(
+            "kt-witness-missing-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing_path);
+        let err = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-bg.elektrine.com".to_string(),
+                signing_seed: [0x33u8; 32],
+                pinned_logs: pinned.clone(),
+                state_file: Some(missing_path.clone()),
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: BTreeMap::new(),
+                require_existing_state: true,
+                peer_floor_logs: BTreeMap::new(),
+            },
+        )
+        .err()
+        .expect("missing state must fail closed");
+        assert!(err.contains("missing"));
+
+        // 2. Peer floor seeding prevents amnesia/rollback after state deletion.
+        let peer_root = [0x99u8; 32];
+        let peer_rt = WitnessRuntime::new(WitnessConfig {
+            witness_name: "witness-nl.elektrine.com".to_string(),
+            signing_seed: [0x44u8; 32],
+            pinned_logs: pinned.clone(),
+            state_file: None,
+        })
+        .unwrap();
+        {
+            let mut st = peer_rt.state.write().await;
+            st.logs.insert(
+                origin.clone(),
+                LogStateEntry {
+                    tree_size: 42,
+                    root_hash_b64: BASE64.encode(&peer_root),
+                },
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(peer_rt)).await;
+        });
+        let peer_floors = fetch_peer_floor_logs(
+            &[format!("http://{peer_addr}/pubkey")],
+            &pinned,
+            Duration::from_secs(2),
+        )
+        .await;
+        peer_srv.abort();
+        assert_eq!(peer_floors.get(&origin).unwrap().tree_size, 42);
+
+        let rt = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-bg.elektrine.com".to_string(),
+                signing_seed: [0x33u8; 32],
+                pinned_logs: pinned,
+                state_file: None,
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: parse_min_tree_sizes_spec("elektrine.com/kt/v1=10").unwrap(),
+                require_existing_state: false,
+                peer_floor_logs: peer_floors,
+            },
+        )
+        .unwrap();
+        assert_eq!(rt.min_tree_size_for(&origin), 42);
+
+        // Attempting to cosign a rolled-back tree size (e.g. size=5) must fail with Unprocessable.
+        let forged_root = [0x11u8; 32];
+        let body = format!("{origin}\n5\n{}\n", BASE64.encode(&forged_root));
+        let log_sig = log_key.sign(body.as_bytes());
+        let log_kid = c2sp_key_id(&origin, log_key.verifying_key().as_bytes(), 0x01);
+        let mut sig_payload = Vec::with_capacity(68);
+        sig_payload.extend_from_slice(&log_kid);
+        sig_payload.extend_from_slice(&log_sig.to_bytes());
+        let req_text = format!(
+            "old 0\n\n{body}\n\u{2014} {origin} {}\n",
+            BASE64.encode(&sig_payload)
+        );
+        let res = process_add_checkpoint(&rt, &req_text, 1_700_000_000).await;
+        assert_eq!(
+            res,
+            Err(WitnessError::Unprocessable(
+                "anti-rollback floor violation: checkpoint tree_size is below configured minimum"
+            ))
+        );
     }
 }

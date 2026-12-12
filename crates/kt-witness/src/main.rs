@@ -1,7 +1,8 @@
 use data_encoding::BASE64;
 use ed25519_dalek::SigningKey;
 use kt_witness::{
-    WitnessConfig, WitnessRuntime, c2sp_key_id, load_or_generate_key_file, parse_ed25519_seed_b64,
+    AntiRollbackPolicy, WitnessConfig, WitnessRuntime, c2sp_key_id, fetch_peer_floor_logs,
+    load_or_generate_key_file, parse_ed25519_seed_b64, parse_min_tree_sizes_spec,
     parse_pinned_logs_spec, validate_c2sp_name,
 };
 use std::collections::BTreeMap;
@@ -16,10 +17,14 @@ fn usage() -> ! {
            kt-witness keygen --name <witness.example.com> [--key-file <path>]\n  \
            kt-witness serve [--listen 0.0.0.0:8090] [--name <witness.example.com>]\n                   \
                             [--key-file <path>] [--state-file <path> | --ephemeral-state]\n                   \
-                            [--log-origin <origin> --log-pubkey <b64> | --logs <origin|b64;...>]\n\n\
+                            [--log-origin <origin> --log-pubkey <b64> | --logs <origin|b64;...>]\n                   \
+                            [--min-tree-size <size|origin=size;...>] [--require-existing-state]\n                   \
+                            [--peer-floor-urls <http://host:port/pubkey,...>]\n\n\
          Env vars: KT_WITNESS_NAME, KT_WITNESS_LISTEN, KT_WITNESS_KEY_FILE,\n\
                    KT_WITNESS_PRIVATE_KEY, KT_WITNESS_STATE_FILE, KT_WITNESS_EPHEMERAL_STATE,\n\
-                   KT_WITNESS_LOG_ORIGIN, KT_WITNESS_LOG_PUBKEY, KT_WITNESS_LOGS"
+                   KT_WITNESS_LOG_ORIGIN, KT_WITNESS_LOG_PUBKEY, KT_WITNESS_LOGS,\n\
+                   KT_WITNESS_MIN_TREE_SIZE, KT_WITNESS_REQUIRE_EXISTING_STATE,\n\
+                   KT_WITNESS_PEER_FLOOR_URLS"
     );
     std::process::exit(2);
 }
@@ -313,12 +318,56 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let rt = WitnessRuntime::new(WitnessConfig {
-        witness_name: witness_name.clone(),
-        signing_seed: *signing_seed,
-        pinned_logs,
-        state_file,
-    })
+    let min_tree_sizes = match arg_value(serve_args, "--min-tree-size")
+        .or_else(|| std::env::var("KT_WITNESS_MIN_TREE_SIZE").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(spec) => parse_min_tree_sizes_spec(&spec).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }),
+        None => BTreeMap::new(),
+    };
+
+    let require_existing_state = serve_args.iter().any(|a| a == "--require-existing-state")
+        || std::env::var("KT_WITNESS_REQUIRE_EXISTING_STATE")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
+    let peer_floor_urls: Vec<String> = arg_value(serve_args, "--peer-floor-urls")
+        .or_else(|| std::env::var("KT_WITNESS_PEER_FLOOR_URLS").ok())
+        .unwrap_or_default()
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+
+    let peer_floor_logs = if peer_floor_urls.is_empty() {
+        BTreeMap::new()
+    } else {
+        fetch_peer_floor_logs(
+            &peer_floor_urls,
+            &pinned_logs,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+    };
+
+    let rt = WitnessRuntime::new_with_anti_rollback(
+        WitnessConfig {
+            witness_name: witness_name.clone(),
+            signing_seed: *signing_seed,
+            pinned_logs,
+            state_file,
+        },
+        AntiRollbackPolicy {
+            min_tree_sizes,
+            require_existing_state,
+            peer_floor_logs,
+        },
+    )
     .unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(1);
