@@ -99,6 +99,8 @@ pub fn validate_c2sp_name(name: &str) -> Result<(), &'static str> {
 pub struct LogStateEntry {
     pub tree_size: u64,
     pub root_hash_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_signature_b64: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -185,18 +187,34 @@ impl WitnessRuntime {
         }
 
         let mut initial_state = if let Some(ref path) = config.state_file {
-            if path.exists() {
-                let raw = std::fs::read_to_string(path)
-                    .map_err(|e| format!("failed to read state file {}: {e}", path.display()))?;
-                serde_json::from_str::<PersistedWitnessState>(&raw)
-                    .map_err(|e| format!("failed to parse state file {}: {e}", path.display()))?
-            } else if anti_rollback.require_existing_state {
-                return Err(format!(
-                    "refusing startup: state file {} is missing while KT_WITNESS_REQUIRE_EXISTING_STATE is enabled (possible host disk deletion rollback)",
-                    path.display()
-                ));
-            } else {
-                PersistedWitnessState::default()
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing symlink state file {}",
+                            path.display()
+                        ));
+                    }
+                    let raw = read_regular_file_nofollow(path)
+                        .map_err(|e| format!("failed to read state file {}: {e}", path.display()))?;
+                    serde_json::from_str::<PersistedWitnessState>(&raw)
+                        .map_err(|e| format!("failed to parse state file {}: {e}", path.display()))?
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if anti_rollback.require_existing_state {
+                        return Err(format!(
+                            "refusing startup: state file {} is missing while KT_WITNESS_REQUIRE_EXISTING_STATE is enabled (possible host disk deletion rollback)",
+                            path.display()
+                        ));
+                    }
+                    PersistedWitnessState::default()
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to stat state file {}: {e}",
+                        path.display()
+                    ));
+                }
             }
         } else {
             PersistedWitnessState::default()
@@ -214,24 +232,34 @@ impl WitnessRuntime {
         }
 
         let mut min_tree_sizes = BTreeMap::new();
+        let mut peer_seeded = false;
         let wildcard_floor = anti_rollback.min_tree_sizes.get("*").copied().unwrap_or(0);
-        for origin in pinned_logs.keys() {
+        for (origin, log_vk) in &pinned_logs {
             let mut floor = wildcard_floor;
             if let Some(&specific) = anti_rollback.min_tree_sizes.get(origin) {
                 floor = floor.max(specific);
             }
-            if let Some(peer_entry) = anti_rollback.peer_floor_logs.get(origin) {
+            if let Some(peer_entry) = anti_rollback.peer_floor_logs.get(origin)
+                && verify_peer_log_entry_signature(origin, peer_entry, log_vk)
+            {
                 floor = floor.max(peer_entry.tree_size);
                 match initial_state.logs.get(origin) {
                     Some(local) if local.tree_size >= peer_entry.tree_size => {}
                     _ => {
                         initial_state.logs.insert(origin.clone(), peer_entry.clone());
+                        peer_seeded = true;
                     }
                 }
             }
             if floor > 0 {
                 min_tree_sizes.insert(origin.clone(), floor);
             }
+        }
+
+        if peer_seeded
+            && let Some(ref state_path) = config.state_file
+        {
+            persist_state_to_path(Some(state_path.clone()), &initial_state)?;
         }
 
         let public_key_b64 = BASE64.encode(verifying_key.as_bytes());
@@ -1064,7 +1092,7 @@ async fn process_add_checkpoint_parsed(
         .get(&parsed.origin)
         .ok_or(WitnessError::Forbidden("unknown log origin"))?;
 
-    verify_log_checkpoint_signature(&parsed, log_vk)?;
+    let verified_log_sig_b64 = verify_log_checkpoint_signature(&parsed, log_vk)?;
 
     let floor = rt.min_tree_size_for(&parsed.origin);
     if floor > 0 && parsed.tree_size < floor {
@@ -1172,6 +1200,7 @@ async fn process_add_checkpoint_parsed(
                     LogStateEntry {
                         tree_size,
                         root_hash_b64: root_hash_b64.clone(),
+                        log_signature_b64: Some(verified_log_sig_b64.clone()),
                     },
                 );
                 let persist_snapshot = next_state.clone();
@@ -1233,6 +1262,7 @@ async fn process_add_checkpoint_parsed(
                         LogStateEntry {
                             tree_size,
                             root_hash_b64: root_hash_b64.clone(),
+                            log_signature_b64: Some(verified_log_sig_b64.clone()),
                         },
                     );
                     let persist_snapshot = next_state.clone();
@@ -1263,7 +1293,7 @@ async fn process_add_checkpoint_parsed(
 fn verify_log_checkpoint_signature(
     parsed: &ParsedAddCheckpoint,
     log_vk: &VerifyingKey,
-) -> Result<(), WitnessError> {
+) -> Result<String, WitnessError> {
     if log_vk.is_weak() {
         return Err(WitnessError::Forbidden("weak log verifying key"));
     }
@@ -1286,12 +1316,62 @@ fn verify_log_checkpoint_signature(
             .verify_strict(parsed.checkpoint_body.as_bytes(), &sig)
             .is_ok()
         {
-            return Ok(());
+            return Ok(BASE64.encode(&sig_arr));
         }
     }
     Err(WitnessError::Unprocessable(
         "invalid primary log checkpoint signature",
     ))
+}
+
+fn verify_peer_log_entry_signature(
+    origin: &str,
+    entry: &LogStateEntry,
+    log_vk: &VerifyingKey,
+) -> bool {
+    if entry.tree_size == 0 || log_vk.is_weak() {
+        return false;
+    }
+    if BASE64
+        .decode(entry.root_hash_b64.as_bytes())
+        .map(|b| b.len() != 32)
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let Some(sig_b64) = entry.log_signature_b64.as_deref() else {
+        return false;
+    };
+    let Ok(sig_raw) = BASE64.decode(sig_b64.trim().as_bytes()) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_raw.try_into() else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&sig_arr);
+    let body = format!("{origin}\n{}\n{}\n", entry.tree_size, entry.root_hash_b64);
+    log_vk.verify_strict(body.as_bytes(), &sig).is_ok()
+}
+
+fn read_regular_file_nofollow(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state file is not a regular file",
+        ));
+    }
+    let mut out = String::new();
+    file.take(4 * 1024 * 1024).read_to_string(&mut out)?;
+    Ok(out)
 }
 
 pub fn sign_c2sp_cosignature_v1(
@@ -1532,6 +1612,109 @@ pub fn parse_min_tree_sizes_spec(raw: &str) -> Result<BTreeMap<String, u64>, Str
     Ok(out)
 }
 
+/// Outcome of fetching peer anti-rollback floor state over HTTP.
+#[derive(Debug, Clone, Default)]
+pub struct PeerFloorFetchReport {
+    pub logs: BTreeMap<String, LogStateEntry>,
+    pub responded_peers: usize,
+}
+
+async fn fetch_single_peer_floor(
+    raw_url: &str,
+    pinned_logs: &BTreeMap<String, [u8; 32]>,
+    timeout: Duration,
+) -> Option<Vec<(String, LogStateEntry)>> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed.strip_prefix("http://")?;
+    let (host_port, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, "/pubkey".to_string()),
+    };
+    tokio::time::timeout(timeout, async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(host_port).await.ok()?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.ok()?;
+        let mut buf = Vec::with_capacity(4096);
+        stream.take(256 * 1024).read_to_end(&mut buf).await.ok()?;
+        let text = String::from_utf8(buf).ok()?;
+        let (head, body) = text.split_once("\r\n\r\n")?;
+        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+            return None;
+        }
+        let json: serde_json::Value = serde_json::from_str(body).ok()?;
+        let logs_obj = json.get("logs")?.as_object()?;
+        let mut entries = Vec::new();
+        for (origin, val) in logs_obj {
+            let Some(pk_bytes) = pinned_logs.get(origin) else {
+                continue;
+            };
+            let Ok(log_vk) = VerifyingKey::from_bytes(pk_bytes) else {
+                continue;
+            };
+            if let Ok(entry) = serde_json::from_value::<LogStateEntry>(val.clone())
+                && verify_peer_log_entry_signature(origin, &entry, &log_vk)
+            {
+                entries.push((origin.clone(), entry));
+            }
+        }
+        if !pinned_logs.is_empty() && entries.is_empty() {
+            return None;
+        }
+        Some(entries)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Fetches `/pubkey` JSON over HTTP (e.g., over the encrypted WireGuard mesh)
+/// from peer `kt-witness` nodes with bounded retries so early-boot WireGuard
+/// handshake latency does not silently bypass anti-rollback floor enforcement.
+pub async fn fetch_peer_floor_logs_with_retries(
+    peer_urls: &[String],
+    pinned_logs: &BTreeMap<String, [u8; 32]>,
+    timeout: Duration,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> PeerFloorFetchReport {
+    let attempts = max_attempts.max(1);
+    let mut report = PeerFloorFetchReport::default();
+
+    for attempt in 0..attempts {
+        let mut merged: BTreeMap<String, LogStateEntry> = BTreeMap::new();
+        let mut responded_peers = 0usize;
+
+        for raw_url in peer_urls {
+            if let Some(entries) = fetch_single_peer_floor(raw_url, pinned_logs, timeout).await {
+                responded_peers += 1;
+                for (origin, entry) in entries {
+                    match merged.get(&origin) {
+                        Some(cur) if cur.tree_size >= entry.tree_size => {}
+                        _ => {
+                            merged.insert(origin, entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        if responded_peers > 0 {
+            report.logs = merged;
+            report.responded_peers = responded_peers;
+            return report;
+        }
+
+        if attempt + 1 < attempts && !retry_delay.is_zero() {
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
+
+    report
+}
+
 /// Fetches `/pubkey` JSON over HTTP (e.g., over the encrypted WireGuard mesh)
 /// from peer `kt-witness` nodes and merges the highest observed `LogStateEntry`
 /// per pinned log origin to prevent host disk snapshot rollback amnesia.
@@ -1540,63 +1723,9 @@ pub async fn fetch_peer_floor_logs(
     pinned_logs: &BTreeMap<String, [u8; 32]>,
     timeout: Duration,
 ) -> BTreeMap<String, LogStateEntry> {
-    let mut merged: BTreeMap<String, LogStateEntry> = BTreeMap::new();
-    for raw_url in peer_urls {
-        let trimmed = raw_url.trim();
-        let Some(rest) = trimmed.strip_prefix("http://") else {
-            continue;
-        };
-        let (host_port, path) = match rest.split_once('/') {
-            Some((hp, p)) => (hp, format!("/{p}")),
-            None => (rest, "/pubkey".to_string()),
-        };
-        let fetch_res = tokio::time::timeout(timeout, async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut stream = TcpStream::connect(host_port).await.ok()?;
-            let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-            );
-            stream.write_all(req.as_bytes()).await.ok()?;
-            let mut buf = Vec::with_capacity(4096);
-            stream.take(256 * 1024).read_to_end(&mut buf).await.ok()?;
-            let text = String::from_utf8(buf).ok()?;
-            let (head, body) = text.split_once("\r\n\r\n")?;
-            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-                return None;
-            }
-            let json: serde_json::Value = serde_json::from_str(body).ok()?;
-            let logs_obj = json.get("logs")?.as_object()?;
-            let mut entries = Vec::new();
-            for (origin, val) in logs_obj {
-                if !pinned_logs.contains_key(origin) {
-                    continue;
-                }
-                if let Ok(entry) = serde_json::from_value::<LogStateEntry>(val.clone())
-                    && entry.tree_size > 0
-                    && BASE64
-                        .decode(entry.root_hash_b64.as_bytes())
-                        .map(|b| b.len() == 32)
-                        .unwrap_or(false)
-                {
-                    entries.push((origin.clone(), entry));
-                }
-            }
-            Some(entries)
-        })
-        .await;
-
-        if let Ok(Some(entries)) = fetch_res {
-            for (origin, entry) in entries {
-                match merged.get(&origin) {
-                    Some(cur) if cur.tree_size >= entry.tree_size => {}
-                    _ => {
-                        merged.insert(origin, entry);
-                    }
-                }
-            }
-        }
-    }
-    merged
+    fetch_peer_floor_logs_with_retries(peer_urls, pinned_logs, timeout, 1, Duration::ZERO)
+        .await
+        .logs
 }
 
 #[cfg(test)]
@@ -2023,8 +2152,11 @@ overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-
         .expect("missing state must fail closed");
         assert!(err.contains("missing"));
 
-        // 2. Peer floor seeding prevents amnesia/rollback after state deletion.
+        // 2. Peer floor seeding prevents amnesia/rollback after state deletion (and rejects unsigned/forged peers).
         let peer_root = [0x99u8; 32];
+        let peer_root_b64 = BASE64.encode(&peer_root);
+        let peer_body = format!("{origin}\n42\n{peer_root_b64}\n");
+        let peer_log_sig = BASE64.encode(&log_key.sign(peer_body.as_bytes()).to_bytes());
         let peer_rt = WitnessRuntime::new(WitnessConfig {
             witness_name: "witness-nl.elektrine.com".to_string(),
             signing_seed: [0x44u8; 32],
@@ -2038,7 +2170,8 @@ overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-
                 origin.clone(),
                 LogStateEntry {
                     tree_size: 42,
-                    root_hash_b64: BASE64.encode(&peer_root),
+                    root_hash_b64: peer_root_b64,
+                    log_signature_b64: Some(peer_log_sig),
                 },
             );
         }
@@ -2091,5 +2224,106 @@ overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-
                 "anti-rollback floor violation: checkpoint tree_size is below configured minimum"
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_peer_floor_logs_with_retries_reports_unreachable_vs_reachable_peers() {
+        let origin = "elektrine.com/kt/v1".to_string();
+        let log_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let mut pinned = BTreeMap::new();
+        pinned.insert(origin.clone(), *log_key.verifying_key().as_bytes());
+
+        // Bind then drop a local port so connect fails immediately.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let unreachable = fetch_peer_floor_logs_with_retries(
+            &[format!("http://{closed_addr}/pubkey")],
+            &pinned,
+            Duration::from_millis(200),
+            2,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(unreachable.responded_peers, 0);
+        assert!(unreachable.logs.is_empty());
+
+        let peer_rt = WitnessRuntime::new(WitnessConfig {
+            witness_name: "peer-retry.elektrine.com".to_string(),
+            signing_seed: [0x66u8; 32],
+            pinned_logs: pinned.clone(),
+            state_file: None,
+        })
+        .unwrap();
+        let peer_root_b64 = BASE64.encode(&[0x77u8; 32]);
+        let peer_body = format!("{origin}\n77\n{peer_root_b64}\n");
+        let peer_log_sig = BASE64.encode(&log_key.sign(peer_body.as_bytes()).to_bytes());
+        {
+            let mut st = peer_rt.state.write().await;
+            st.logs.insert(
+                origin.clone(),
+                LogStateEntry {
+                    tree_size: 77,
+                    root_hash_b64: peer_root_b64,
+                    log_signature_b64: Some(peer_log_sig),
+                },
+            );
+        }
+        // Also verify an unsigned/empty peer cannot satisfy peer floor seeding or poison height.
+        let rogue_rt = WitnessRuntime::new(WitnessConfig {
+            witness_name: "peer-rogue.elektrine.com".to_string(),
+            signing_seed: [0x88u8; 32],
+            pinned_logs: pinned.clone(),
+            state_file: None,
+        })
+        .unwrap();
+        {
+            let mut st = rogue_rt.state.write().await;
+            st.logs.insert(
+                origin.clone(),
+                LogStateEntry {
+                    tree_size: u64::MAX,
+                    root_hash_b64: BASE64.encode(&[0x00u8; 32]),
+                    log_signature_b64: None,
+                },
+            );
+        }
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_addr = rogue_listener.local_addr().unwrap();
+        let rogue_srv = tokio::spawn(async move {
+            let _ = axum::serve(rogue_listener, build_router(rogue_rt)).await;
+        });
+        let rogue_res = fetch_peer_floor_logs_with_retries(
+            &[format!("http://{rogue_addr}/pubkey")],
+            &pinned,
+            Duration::from_secs(1),
+            1,
+            Duration::ZERO,
+        )
+        .await;
+        rogue_srv.abort();
+        assert_eq!(rogue_res.responded_peers, 0);
+        assert!(rogue_res.logs.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(peer_rt)).await;
+        });
+
+        let reachable = fetch_peer_floor_logs_with_retries(
+            &[
+                format!("http://{closed_addr}/pubkey"),
+                format!("http://{peer_addr}/pubkey"),
+            ],
+            &pinned,
+            Duration::from_secs(1),
+            2,
+            Duration::from_millis(10),
+        )
+        .await;
+        peer_srv.abort();
+        assert_eq!(reachable.responded_peers, 1);
+        assert_eq!(reachable.logs.get(&origin).unwrap().tree_size, 77);
     }
 }

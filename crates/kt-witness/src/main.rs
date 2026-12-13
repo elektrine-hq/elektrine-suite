@@ -1,9 +1,9 @@
 use data_encoding::BASE64;
 use ed25519_dalek::SigningKey;
 use kt_witness::{
-    AntiRollbackPolicy, WitnessConfig, WitnessRuntime, c2sp_key_id, fetch_peer_floor_logs,
-    load_or_generate_key_file, parse_ed25519_seed_b64, parse_min_tree_sizes_spec,
-    parse_pinned_logs_spec, validate_c2sp_name,
+    AntiRollbackPolicy, WitnessConfig, WitnessRuntime, c2sp_key_id,
+    fetch_peer_floor_logs_with_retries, load_or_generate_key_file, parse_ed25519_seed_b64,
+    parse_min_tree_sizes_spec, parse_pinned_logs_spec, validate_c2sp_name,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -19,12 +19,12 @@ fn usage() -> ! {
                             [--key-file <path>] [--state-file <path> | --ephemeral-state]\n                   \
                             [--log-origin <origin> --log-pubkey <b64> | --logs <origin|b64;...>]\n                   \
                             [--min-tree-size <size|origin=size;...>] [--require-existing-state]\n                   \
-                            [--peer-floor-urls <http://host:port/pubkey,...>]\n\n\
+                            [--peer-floor-urls <http://host:port/pubkey,...>] [--require-peer-floor]\n\n\
          Env vars: KT_WITNESS_NAME, KT_WITNESS_LISTEN, KT_WITNESS_KEY_FILE,\n\
                    KT_WITNESS_PRIVATE_KEY, KT_WITNESS_STATE_FILE, KT_WITNESS_EPHEMERAL_STATE,\n\
                    KT_WITNESS_LOG_ORIGIN, KT_WITNESS_LOG_PUBKEY, KT_WITNESS_LOGS,\n\
                    KT_WITNESS_MIN_TREE_SIZE, KT_WITNESS_REQUIRE_EXISTING_STATE,\n\
-                   KT_WITNESS_PEER_FLOOR_URLS"
+                   KT_WITNESS_PEER_FLOOR_URLS, KT_WITNESS_REQUIRE_PEER_FLOOR"
     );
     std::process::exit(2);
 }
@@ -83,7 +83,7 @@ fn run_keygen(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn harden_process_memory() {
+fn harden_process_memory() -> Result<(), String> {
     #[repr(C)]
     struct RLimit {
         rlim_cur: u64,
@@ -105,9 +105,17 @@ fn harden_process_memory() {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    let on_sev_snp = std::path::Path::new("/dev/sev-guest").exists();
     // SAFETY: `zero_core` is a valid POD `rlimit` struct for the duration of the syscall.
     if unsafe { setrlimit(RLIMIT_CORE, &zero_core) } != 0 {
-        eprintln!("warning: setrlimit(RLIMIT_CORE, 0) failed");
+        let msg = format!(
+            "setrlimit(RLIMIT_CORE, 0) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        if on_sev_snp {
+            return Err(msg);
+        }
+        eprintln!("warning: {msg}");
     }
     // SAFETY: `PR_SET_DUMPABLE` takes integer flag 0 and ignores remaining arguments.
     if unsafe {
@@ -120,15 +128,34 @@ fn harden_process_memory() {
         )
     } != 0
     {
-        eprintln!("warning: prctl(PR_SET_DUMPABLE, 0) failed");
+        let msg = format!(
+            "prctl(PR_SET_DUMPABLE, 0) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        if on_sev_snp {
+            return Err(msg);
+        }
+        eprintln!("warning: {msg}");
     }
-    // SAFETY: Best-effort memory locking; requires CAP_IPC_LOCK / LimitMEMLOCK=infinity on UKI.
+    // SAFETY: Requires CAP_IPC_LOCK / LimitMEMLOCK=infinity on UKI; fail closed on SEV-SNP hosts.
     if unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) } != 0 {
-        eprintln!("warning: mlockall(MCL_CURRENT | MCL_FUTURE) failed");
+        let msg = format!(
+            "mlockall(MCL_CURRENT | MCL_FUTURE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        if on_sev_snp {
+            return Err(msg);
+        }
+        eprintln!("warning: {msg}");
     }
 
-    // Irreversibly block `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (0xC0205301) across all
-    // threads (`SECCOMP_FILTER_FLAG_TSYNC`) while allowing `SNP_GET_REPORT` (0xC0205300).
+    // Irreversibly block `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (0xC0205301) and x32 ABI
+    // across all threads (`SECCOMP_FILTER_FLAG_TSYNC`) while allowing `SNP_GET_REPORT`.
+    // Runs before Tokio spawns worker threads and fails closed on SEV-SNP hosts.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        return Err("unsupported Linux architecture for SEV-SNP seccomp filter".to_string());
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         #[repr(C)]
@@ -158,6 +185,8 @@ fn harden_process_memory() {
             SockFilter { code: 0x15, jt: 1, jf: 0, k: audit_arch },
             SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0001 },
             SockFilter { code: 0x20, jt: 0, jf: 0, k: 0 },
+            SockFilter { code: 0x35, jt: 0, jf: 1, k: 0x4000_0000 },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0001 },
             SockFilter { code: 0x15, jt: 0, jf: 3, k: sys_ioctl },
             SockFilter { code: 0x20, jt: 0, jf: 0, k: 24 },
             SockFilter { code: 0x15, jt: 0, jf: 1, k: 0xC020_5301 },
@@ -171,38 +200,78 @@ fn harden_process_memory() {
         unsafe extern "C" {
             fn syscall(num: core::ffi::c_long, ...) -> core::ffi::c_long;
         }
+        let single_threaded = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|line| line.strip_prefix("Threads:"))
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            })
+            == Some(1);
         // SAFETY: Standard Linux seccomp filter installation with stack-valid BPF array.
         unsafe {
-            let _ = prctl(
+            if prctl(
                 PR_SET_NO_NEW_PRIVS,
                 1 as core::ffi::c_ulong,
                 0 as core::ffi::c_ulong,
                 0 as core::ffi::c_ulong,
                 0 as core::ffi::c_ulong,
-            );
-            if syscall(
+            ) != 0
+            {
+                return Err(format!(
+                    "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let rc = syscall(
                 sys_seccomp,
                 SECCOMP_SET_MODE_FILTER,
                 SECCOMP_FILTER_FLAG_TSYNC,
                 (&prog as *const SockFprog) as core::ffi::c_long,
-            ) != 0
-            {
-                let _ = prctl(
-                    PR_SET_SECCOMP,
-                    SECCOMP_MODE_FILTER,
-                    (&prog as *const SockFprog) as core::ffi::c_ulong,
-                );
+            );
+            if rc != 0 {
+                let fallback_ok = single_threaded
+                    && prctl(
+                        PR_SET_SECCOMP,
+                        SECCOMP_MODE_FILTER,
+                        (&prog as *const SockFprog) as core::ffi::c_ulong,
+                    ) == 0;
+                if !fallback_ok {
+                    return Err(format!(
+                        "failed to install seccomp SNP_GET_DERIVED_KEY filter (tsync rc={rc}, err={})",
+                        std::io::Error::last_os_error()
+                    ));
+                }
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn harden_process_memory() {}
+fn harden_process_memory() -> Result<(), String> {
+    Ok(())
+}
 
-#[tokio::main]
-async fn main() {
-    harden_process_memory();
+fn main() {
+    if let Err(err) = harden_process_memory() {
+        if std::path::Path::new("/dev/sev-guest").exists() {
+            eprintln!("error: refusing startup on SEV-SNP host: {err}");
+            std::process::exit(1);
+        }
+        eprintln!("warning: {err}");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to build Tokio runtime: {e}");
+            std::process::exit(1);
+        });
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("keygen") {
         if let Err(err) = run_keygen(&args[1..]) {
@@ -344,15 +413,42 @@ async fn main() {
         .map(String::from)
         .collect();
 
+    let require_peer_floor = serve_args.iter().any(|a| a == "--require-peer-floor")
+        || std::env::var("KT_WITNESS_REQUIRE_PEER_FLOOR")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
+    if require_peer_floor && peer_floor_urls.is_empty() {
+        eprintln!(
+            "error: --require-peer-floor / KT_WITNESS_REQUIRE_PEER_FLOOR requires --peer-floor-urls / KT_WITNESS_PEER_FLOOR_URLS"
+        );
+        std::process::exit(1);
+    }
+
     let peer_floor_logs = if peer_floor_urls.is_empty() {
         BTreeMap::new()
     } else {
-        fetch_peer_floor_logs(
+        let report = fetch_peer_floor_logs_with_retries(
             &peer_floor_urls,
             &pinned_logs,
             std::time::Duration::from_secs(3),
+            5,
+            std::time::Duration::from_secs(1),
         )
-        .await
+        .await;
+        if report.responded_peers == 0 || (!pinned_logs.is_empty() && report.logs.is_empty()) {
+            if require_peer_floor {
+                eprintln!(
+                    "error: refusing startup: no peer witness returned verified anti-rollback floor entries (KT_WITNESS_REQUIRE_PEER_FLOOR enabled)"
+                );
+                std::process::exit(1);
+            }
+            eprintln!(
+                "warning: no peer witness returned verified anti-rollback floor entries; continuing without peer floor"
+            );
+        }
+        report.logs
     };
 
     let rt = WitnessRuntime::new_with_anti_rollback(
