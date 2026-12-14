@@ -1164,17 +1164,16 @@ pub(super) async fn sync_daemon_locked(
         }
     };
 
-    if newly_created_client {
-        if let Err(err) = api_client.fetch_and_pin_continuity_manifest().await
-            && err.contains("continuity_manifest_verification_failed")
+    if newly_created_client
+        && let Err(err) = api_client.fetch_and_pin_continuity_manifest().await
+        && err.contains("continuity_manifest_verification_failed")
+    {
+        eprintln!("elektrined warning: {err}");
+        if try_continuity_failover(&api_client, config, state)
+            .await
+            .is_some()
         {
-            eprintln!("elektrined warning: {err}");
-            if try_continuity_failover(&api_client, config, state)
-                .await
-                .is_some()
-            {
-                vault.read().await.notify_sync();
-            }
+            vault.read().await.notify_sync();
         }
     }
 

@@ -155,7 +155,9 @@ pub fn parse_spki_sha256_hex(hex_str: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "invalid tls_spki_sha256 length".to_string())
 }
 
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
     if input.len() < 2 {
         return None;
     }
