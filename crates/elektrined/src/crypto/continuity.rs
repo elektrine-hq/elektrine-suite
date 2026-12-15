@@ -672,14 +672,15 @@ pub fn verify_continuity_manifest(
             if pq_pub_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN {
                 return Err(ContinuityError::InvalidPqPublicKey);
             }
-            if !policy.trusted_pq_pubkeys.is_empty() {
-                let trusted = policy.trusted_pq_pubkeys.iter().any(|k| {
-                    k.len() == pq_pub_bytes.len()
-                        && bool::from(k.as_slice().ct_eq(pq_pub_bytes.as_slice()))
-                });
-                if !trusted {
-                    return Err(ContinuityError::UntrustedPqSigner);
-                }
+            if policy.trusted_pq_pubkeys.is_empty() {
+                return Err(ContinuityError::UntrustedPqSigner);
+            }
+            let trusted = policy.trusted_pq_pubkeys.iter().any(|k| {
+                k.len() == pq_pub_bytes.len()
+                    && bool::from(k.as_slice().ct_eq(pq_pub_bytes.as_slice()))
+            });
+            if !trusted {
+                return Err(ContinuityError::UntrustedPqSigner);
             }
 
             let pq_vk = MlDsa65VerifyingKey::<MlDsa65>::new_from_slice(&pq_pub_bytes)
@@ -1215,6 +1216,24 @@ mod tests {
         assert_eq!(
             verify_continuity_manifest(&signed, &empty_policy, None).unwrap_err(),
             ContinuityError::UntrustedSigner
+        );
+    }
+
+    #[test]
+    fn m7_rejects_empty_trusted_pq_pubkeys_fail_closed() {
+        let ed_sk = SigningKey::from_bytes(&[0x56u8; 32]);
+        let pq_sk = ExpandedSigningKey::<MlDsa65>::from_seed(&B32::from([0x66u8; 32]));
+        let signed = sign_manifest(build_unsigned_json(1), &ed_sk, Some(&pq_sk));
+        let policy_without_pq = ContinuityTrustPolicy {
+            trusted_ed25519_pubkeys: vec![*ed_sk.verifying_key().as_bytes()],
+            trusted_pq_pubkeys: Vec::new(),
+            require_pq: false,
+            allow_local: false,
+            now_unix_secs: Some(FIXED_NOW),
+        };
+        assert_eq!(
+            verify_continuity_manifest(&signed, &policy_without_pq, None).unwrap_err(),
+            ContinuityError::UntrustedPqSigner
         );
     }
 

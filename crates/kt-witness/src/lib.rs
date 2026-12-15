@@ -235,20 +235,49 @@ impl WitnessRuntime {
         let mut peer_seeded = false;
         let wildcard_floor = anti_rollback.min_tree_sizes.get("*").copied().unwrap_or(0);
         for (origin, log_vk) in &pinned_logs {
-            let mut floor = wildcard_floor;
+            let mut static_floor = wildcard_floor;
             if let Some(&specific) = anti_rollback.min_tree_sizes.get(origin) {
-                floor = floor.max(specific);
+                static_floor = static_floor.max(specific);
             }
+            let mut floor = static_floor;
+            let mut peer_satisfies_static_floor = false;
             if let Some(peer_entry) = anti_rollback.peer_floor_logs.get(origin)
                 && verify_peer_log_entry_signature(origin, peer_entry, log_vk)
             {
+                if static_floor > 0 && peer_entry.tree_size >= static_floor {
+                    peer_satisfies_static_floor = true;
+                }
                 floor = floor.max(peer_entry.tree_size);
                 match initial_state.logs.get(origin) {
-                    Some(local) if local.tree_size >= peer_entry.tree_size => {}
+                    Some(local) if local.tree_size == peer_entry.tree_size => {
+                        if local.root_hash_b64 != peer_entry.root_hash_b64 {
+                            return Err(format!(
+                                "refusing startup: equivocation detected for origin '{origin}' at tree_size {}: local root '{}' disagrees with verified peer root '{}'",
+                                local.tree_size, local.root_hash_b64, peer_entry.root_hash_b64
+                            ));
+                        }
+                    }
+                    Some(local) if local.tree_size > peer_entry.tree_size => {}
                     _ => {
                         initial_state.logs.insert(origin.clone(), peer_entry.clone());
                         peer_seeded = true;
                     }
+                }
+            }
+            if static_floor > 0 && !peer_satisfies_static_floor {
+                match initial_state.logs.get(origin) {
+                    None => {
+                        return Err(format!(
+                            "refusing startup: missing persisted state for origin '{origin}' while static min_tree_size floor {static_floor} is configured and no verified peer supplies tree_size >= {static_floor}"
+                        ));
+                    }
+                    Some(local) if local.tree_size < static_floor => {
+                        return Err(format!(
+                            "refusing startup: persisted state for origin '{origin}' has tree_size {} < configured static min_tree_size floor {static_floor} (possible rollback)",
+                            local.tree_size
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
             if floor > 0 {
@@ -612,14 +641,60 @@ async fn handle_healthz(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoRespo
     }))
 }
 
-async fn handle_pubkey(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoResponse {
+pub fn peer_floor_signing_payload(
+    witness_name: &str,
+    logs: &BTreeMap<String, LogStateEntry>,
+) -> String {
+    peer_floor_signing_payload_with_nonce(witness_name, logs, None)
+}
+
+pub fn peer_floor_signing_payload_with_nonce(
+    witness_name: &str,
+    logs: &BTreeMap<String, LogStateEntry>,
+    nonce: Option<&str>,
+) -> String {
+    let mut out = format!("elektrine-kt-peer-floor-v1\n{witness_name}\n");
+    if let Some(n) = nonce {
+        out.push_str(&format!("nonce={n}\n"));
+    }
+    for (origin, entry) in logs {
+        out.push_str(&format!(
+            "{origin}\t{}\t{}\n",
+            entry.tree_size, entry.root_hash_b64
+        ));
+    }
+    out
+}
+
+fn valid_peer_floor_nonce(raw: &str) -> bool {
+    (16..=64).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn handle_pubkey(
+    State(rt): State<Arc<WitnessRuntime>>,
+    uri: axum::http::Uri,
+) -> impl IntoResponse {
     let logs = rt.state.read().await.logs.clone();
-    Json(serde_json::json!({
+    let nonce = uri
+        .query()
+        .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("nonce=")))
+        .map(|s| s.trim())
+        .filter(|s| valid_peer_floor_nonce(s));
+    let payload = peer_floor_signing_payload_with_nonce(&rt.witness_name, &logs, nonce);
+    let floor_sig = rt.signing_key.sign(payload.as_bytes());
+    let mut body = serde_json::json!({
         "witness_name": rt.witness_name,
         "public_key_b64": rt.public_key_b64(),
         "c2sp_verifier_key": rt.c2sp_verifier_key(),
+        "peer_floor_signature_b64": BASE64.encode(&floor_sig.to_bytes()),
         "logs": logs
-    }))
+    });
+    if let Some(n) = nonce
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("peer_floor_nonce".to_string(), serde_json::Value::String(n.to_string()));
+    }
+    Json(body)
 }
 
 pub fn attestation_binding_string(witness_name: &str, public_key_b64: &str) -> String {
@@ -1619,16 +1694,82 @@ pub struct PeerFloorFetchReport {
     pub responded_peers: usize,
 }
 
+/// Validates peer-floor startup configuration (M10):
+/// - `--require-peer-floor` requires non-empty `peer_floor_urls`.
+/// - Whenever `peer_floor_urls` is configured (with or without `--require-peer-floor`),
+///   non-empty `pinned_peer_witnesses` (`KT_WITNESS_PEER_PUBKEYS`) is mandatory so
+///   unauthenticated peer floor responses can never be accepted.
+pub fn validate_peer_floor_config(
+    peer_floor_urls: &[String],
+    pinned_peer_witnesses: &BTreeMap<String, [u8; 32]>,
+    require_peer_floor: bool,
+) -> Result<(), String> {
+    if require_peer_floor && peer_floor_urls.is_empty() {
+        return Err(
+            "--require-peer-floor / KT_WITNESS_REQUIRE_PEER_FLOOR requires --peer-floor-urls / KT_WITNESS_PEER_FLOOR_URLS"
+                .to_string(),
+        );
+    }
+    if !peer_floor_urls.is_empty() && pinned_peer_witnesses.is_empty() {
+        return Err(
+            "--peer-floor-urls / KT_WITNESS_PEER_FLOOR_URLS requires non-empty --peer-pubkeys / KT_WITNESS_PEER_PUBKEYS"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates that a peer-floor fetch report covers every pinned log origin (M10).
+/// Returns the list of missing pinned origins if any.
+pub fn missing_peer_floor_origins(
+    pinned_logs: &BTreeMap<String, [u8; 32]>,
+    report: &PeerFloorFetchReport,
+) -> Vec<String> {
+    pinned_logs
+        .keys()
+        .filter(|origin| !report.logs.contains_key(*origin))
+        .cloned()
+        .collect()
+}
+
+/// Enforces peer-floor coverage when `--require-peer-floor` is enabled.
+pub fn validate_peer_floor_coverage(
+    pinned_logs: &BTreeMap<String, [u8; 32]>,
+    report: &PeerFloorFetchReport,
+    require_peer_floor: bool,
+) -> Result<(), String> {
+    if !require_peer_floor {
+        return Ok(());
+    }
+    let missing = missing_peer_floor_origins(pinned_logs, report);
+    if report.responded_peers == 0 || !missing.is_empty() {
+        return Err(format!(
+            "refusing startup: peer witness anti-rollback floor did not cover all pinned log origins (responded_peers={}, missing={missing:?})",
+            report.responded_peers
+        ));
+    }
+    Ok(())
+}
+
 async fn fetch_single_peer_floor(
     raw_url: &str,
     pinned_logs: &BTreeMap<String, [u8; 32]>,
+    pinned_peer_witnesses: &BTreeMap<String, [u8; 32]>,
     timeout: Duration,
 ) -> Option<Vec<(String, LogStateEntry)>> {
     let trimmed = raw_url.trim();
     let rest = trimmed.strip_prefix("http://")?;
-    let (host_port, path) = match rest.split_once('/') {
+    let (host_port, base_path) = match rest.split_once('/') {
         Some((hp, p)) => (hp, format!("/{p}")),
         None => (rest, "/pubkey".to_string()),
+    };
+    let mut nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut nonce_bytes).ok()?;
+    let nonce_hex: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let path = if base_path.contains('?') {
+        format!("{base_path}&nonce={nonce_hex}")
+    } else {
+        format!("{base_path}?nonce={nonce_hex}")
     };
     tokio::time::timeout(timeout, async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1646,18 +1787,47 @@ async fn fetch_single_peer_floor(
         }
         let json: serde_json::Value = serde_json::from_str(body).ok()?;
         let logs_obj = json.get("logs")?.as_object()?;
-        let mut entries = Vec::new();
+        let mut raw_logs_map: BTreeMap<String, LogStateEntry> = BTreeMap::new();
         for (origin, val) in logs_obj {
-            let Some(pk_bytes) = pinned_logs.get(origin) else {
+            if let Ok(entry) = serde_json::from_value::<LogStateEntry>(val.clone()) {
+                raw_logs_map.insert(origin.clone(), entry);
+            }
+        }
+        // When peer witness keys are pinned, require a fresh nonce-bound Ed25519
+        // signature from a pinned peer witness over the full peer floor payload
+        // so neither the log operator nor an on-path MITM can spoof or replay a
+        // stale lower tree size.
+        if !pinned_peer_witnesses.is_empty() {
+            let peer_name = json.get("witness_name").and_then(|v| v.as_str())?;
+            let echoed_nonce = json.get("peer_floor_nonce").and_then(|v| v.as_str())?;
+            if echoed_nonce != nonce_hex {
+                return None;
+            }
+            let pk_bytes = pinned_peer_witnesses.get(peer_name)?;
+            let peer_vk = VerifyingKey::from_bytes(pk_bytes).ok()?;
+            if peer_vk.is_weak() {
+                return None;
+            }
+            let sig_b64 = json
+                .get("peer_floor_signature_b64")
+                .and_then(|v| v.as_str())?;
+            let sig_raw = BASE64.decode(sig_b64.trim().as_bytes()).ok()?;
+            let sig_arr: [u8; 64] = sig_raw.try_into().ok()?;
+            let sig = Signature::from_bytes(&sig_arr);
+            let payload =
+                peer_floor_signing_payload_with_nonce(peer_name, &raw_logs_map, Some(&nonce_hex));
+            peer_vk.verify_strict(payload.as_bytes(), &sig).ok()?;
+        }
+        let mut entries = Vec::new();
+        for (origin, entry) in raw_logs_map {
+            let Some(pk_bytes) = pinned_logs.get(&origin) else {
                 continue;
             };
             let Ok(log_vk) = VerifyingKey::from_bytes(pk_bytes) else {
                 continue;
             };
-            if let Ok(entry) = serde_json::from_value::<LogStateEntry>(val.clone())
-                && verify_peer_log_entry_signature(origin, &entry, &log_vk)
-            {
-                entries.push((origin.clone(), entry));
+            if verify_peer_log_entry_signature(&origin, &entry, &log_vk) {
+                entries.push((origin, entry));
             }
         }
         if !pinned_logs.is_empty() && entries.is_empty() {
@@ -1680,6 +1850,26 @@ pub async fn fetch_peer_floor_logs_with_retries(
     max_attempts: usize,
     retry_delay: Duration,
 ) -> PeerFloorFetchReport {
+    let empty_peers = BTreeMap::new();
+    fetch_peer_floor_logs_with_witness_keys(
+        peer_urls,
+        pinned_logs,
+        &empty_peers,
+        timeout,
+        max_attempts,
+        retry_delay,
+    )
+    .await
+}
+
+pub async fn fetch_peer_floor_logs_with_witness_keys(
+    peer_urls: &[String],
+    pinned_logs: &BTreeMap<String, [u8; 32]>,
+    pinned_peer_witnesses: &BTreeMap<String, [u8; 32]>,
+    timeout: Duration,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> PeerFloorFetchReport {
     let attempts = max_attempts.max(1);
     let mut report = PeerFloorFetchReport::default();
 
@@ -1688,7 +1878,9 @@ pub async fn fetch_peer_floor_logs_with_retries(
         let mut responded_peers = 0usize;
 
         for raw_url in peer_urls {
-            if let Some(entries) = fetch_single_peer_floor(raw_url, pinned_logs, timeout).await {
+            if let Some(entries) =
+                fetch_single_peer_floor(raw_url, pinned_logs, pinned_peer_witnesses, timeout).await
+            {
                 responded_peers += 1;
                 for (origin, entry) in entries {
                     match merged.get(&origin) {
@@ -2325,5 +2517,172 @@ overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-
         peer_srv.abort();
         assert_eq!(reachable.responded_peers, 1);
         assert_eq!(reachable.logs.get(&origin).unwrap().tree_size, 77);
+    }
+
+    #[test]
+    fn m9_startup_rejects_missing_or_rolled_back_state_under_static_floor_and_peer_equivocation() {
+        let log_key = SigningKey::from_bytes(&[0x71u8; 32]);
+        let origin = "elektrine.com/kt/m9".to_string();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(origin.clone(), *log_key.verifying_key().as_bytes());
+
+        // 1. Static floor > 0 with missing local state and no peer entry -> fail closed
+        let err_missing = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-m9.elektrine.com".to_string(),
+                signing_seed: [0x72u8; 32],
+                pinned_logs: pinned.clone(),
+                state_file: None,
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: parse_min_tree_sizes_spec("elektrine.com/kt/m9=25").unwrap(),
+                require_existing_state: false,
+                peer_floor_logs: BTreeMap::new(),
+            },
+        )
+        .err()
+        .expect("missing state under static floor must fail closed");
+        assert!(err_missing.contains("missing persisted state"), "got: {err_missing}");
+
+        // 2. Static floor > 0 with local state below floor -> fail closed
+        let state_path = std::env::temp_dir().join(format!(
+            "kt-witness-m9-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root_a_b64 = BASE64.encode(&[0xAAu8; 32]);
+        let root_b_b64 = BASE64.encode(&[0xBBu8; 32]);
+        let mut persisted = PersistedWitnessState::default();
+        persisted.logs.insert(
+            origin.clone(),
+            LogStateEntry {
+                tree_size: 10,
+                root_hash_b64: root_a_b64.clone(),
+                log_signature_b64: None,
+            },
+        );
+        persist_state_to_path(Some(state_path.clone()), &persisted).unwrap();
+
+        let err_below = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-m9.elektrine.com".to_string(),
+                signing_seed: [0x72u8; 32],
+                pinned_logs: pinned.clone(),
+                state_file: Some(state_path.clone()),
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: parse_min_tree_sizes_spec("elektrine.com/kt/m9=25").unwrap(),
+                require_existing_state: false,
+                peer_floor_logs: BTreeMap::new(),
+            },
+        )
+        .err()
+        .expect("state below static floor must fail closed");
+        assert!(err_below.contains("< configured static min_tree_size floor"), "got: {err_below}");
+
+        // 3. Local state at same tree_size as verified peer but different root_hash -> fail closed (equivocation)
+        let peer_body = format!("{origin}\n10\n{root_b_b64}\n");
+        let peer_sig = BASE64.encode(&log_key.sign(peer_body.as_bytes()).to_bytes());
+        let mut peer_floors = BTreeMap::new();
+        peer_floors.insert(
+            origin.clone(),
+            LogStateEntry {
+                tree_size: 10,
+                root_hash_b64: root_b_b64,
+                log_signature_b64: Some(peer_sig),
+            },
+        );
+        let err_equiv = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-m9.elektrine.com".to_string(),
+                signing_seed: [0x72u8; 32],
+                pinned_logs: pinned.clone(),
+                state_file: Some(state_path.clone()),
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: BTreeMap::new(),
+                require_existing_state: false,
+                peer_floor_logs: peer_floors,
+            },
+        )
+        .err()
+        .expect("root mismatch at same tree_size must fail closed");
+        assert!(err_equiv.contains("equivocation detected"), "got: {err_equiv}");
+
+        // 4. Local state matching static floor succeeds
+        let ok_rt = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-m9.elektrine.com".to_string(),
+                signing_seed: [0x72u8; 32],
+                pinned_logs: pinned,
+                state_file: Some(state_path.clone()),
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: parse_min_tree_sizes_spec("elektrine.com/kt/m9=10").unwrap(),
+                require_existing_state: false,
+                peer_floor_logs: BTreeMap::new(),
+            },
+        );
+        assert!(
+            ok_rt.is_ok(),
+            "state meeting static floor should succeed: {:?}",
+            ok_rt.err()
+        );
+
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn m10_peer_floor_requires_peer_pubkeys_and_full_origin_coverage() {
+        let urls = vec!["http://100.64.0.2:8090/pubkey".to_string()];
+        let empty_peers = BTreeMap::new();
+        let mut valid_peers = BTreeMap::new();
+        valid_peers.insert("peer-a.elektrine.com".to_string(), [0x11u8; 32]);
+
+        // Even without require_peer_floor, peer_floor_urls with empty peer pubkeys must fail closed.
+        let err = validate_peer_floor_config(&urls, &empty_peers, false).unwrap_err();
+        assert!(err.contains("KT_WITNESS_PEER_PUBKEYS"), "got: {err}");
+        assert!(validate_peer_floor_config(&urls, &valid_peers, false).is_ok());
+        assert!(validate_peer_floor_config(&[], &empty_peers, false).is_ok());
+        assert!(validate_peer_floor_config(&[], &valid_peers, true).is_err());
+
+        // When require_peer_floor is enabled, peer_logs must cover ALL pinned origins.
+        let mut pinned = BTreeMap::new();
+        pinned.insert("elektrine.com/kt/v1".to_string(), [0x01u8; 32]);
+        pinned.insert("elektrine.com/kt/v2".to_string(), [0x02u8; 32]);
+
+        let mut partial_logs = BTreeMap::new();
+        partial_logs.insert(
+            "elektrine.com/kt/v1".to_string(),
+            LogStateEntry {
+                tree_size: 5,
+                root_hash_b64: BASE64.encode(&[0xAAu8; 32]),
+                log_signature_b64: None,
+            },
+        );
+        let partial_report = PeerFloorFetchReport {
+            logs: partial_logs.clone(),
+            responded_peers: 1,
+        };
+        let cov_err = validate_peer_floor_coverage(&pinned, &partial_report, true).unwrap_err();
+        assert!(cov_err.contains("elektrine.com/kt/v2"), "got: {cov_err}");
+
+        let mut full_logs = partial_logs;
+        full_logs.insert(
+            "elektrine.com/kt/v2".to_string(),
+            LogStateEntry {
+                tree_size: 3,
+                root_hash_b64: BASE64.encode(&[0xBBu8; 32]),
+                log_signature_b64: None,
+            },
+        );
+        let full_report = PeerFloorFetchReport {
+            logs: full_logs,
+            responded_peers: 1,
+        };
+        assert!(validate_peer_floor_coverage(&pinned, &full_report, true).is_ok());
     }
 }

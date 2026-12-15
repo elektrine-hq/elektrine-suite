@@ -23,7 +23,8 @@ use crate::config::Config;
 use crate::crypto::b64::*;
 use crate::crypto::continuity::canonical_payload_from_value;
 use crate::crypto::kt::{
-    TrustedWitness, rfc6962_leaf_hash, verify_checkpoint_with_witnesses, verify_inclusion_proof,
+    TrustedWitness, rfc6962_leaf_hash, verify_checkpoint_with_witnesses, verify_consistency_proof,
+    verify_inclusion_proof,
 };
 use crate::crypto::release_verify::{
     DEFAULT_RELEASE_PQ_PUBKEY_B64, DEFAULT_RELEASE_PUBKEY_B64, ML_DSA_65_PUBLIC_KEY_LEN,
@@ -35,9 +36,9 @@ use ml_dsa::{
     KeyInit, MlDsa65, Signature as MlDsa65Signature, VerifyingKey as MlDsa65VerifyingKey,
 };
 use ring::signature::{
-    ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_FIXED, RSA_PKCS1_2048_8192_SHA384,
-    RSA_PSS_2048_8192_SHA256, RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512,
-    UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_FIXED,
+    RSA_PKCS1_2048_8192_SHA384, RSA_PSS_2048_8192_SHA256, RSA_PSS_2048_8192_SHA384,
+    RSA_PSS_2048_8192_SHA512, UnparsedPublicKey,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -63,7 +64,396 @@ const OID_AMD_BL_SPL: &str = "1.3.6.1.4.1.3704.1.3.1";
 const OID_AMD_TEE_SPL: &str = "1.3.6.1.4.1.3704.1.3.2";
 const OID_AMD_SNP_SPL: &str = "1.3.6.1.4.1.3704.1.3.3";
 const OID_AMD_UCODE_SPL: &str = "1.3.6.1.4.1.3704.1.3.8";
+const OID_AMD_FMC_SPL: &str = "1.3.6.1.4.1.3704.1.3.9";
 const OID_AMD_HWID: &str = "1.3.6.1.4.1.3704.1.4";
+
+const REKOR_DEFAULT_PUBLIC_KEY_SPKI_B64: &str =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwrkBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==";
+const REKOR_DEFAULT_LOG_ID: &str =
+    "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d";
+
+#[derive(Debug, Default)]
+struct UkiPins {
+    all: HashSet<String>,
+    by_profile: HashMap<String, HashSet<String>>,
+}
+
+impl UkiPins {
+    fn from_value(parsed: &Value) -> Self {
+        let mut out = Self::default();
+        if let Some(arr) = parsed.get("measurements").and_then(Value::as_array) {
+            for item in arr {
+                let Some(m) = item.get("measurement").and_then(Value::as_str) else {
+                    continue;
+                };
+                let hex = m.trim().to_ascii_lowercase();
+                if hex.len() != 96 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                out.all.insert(hex.clone());
+                if let Some(profile) = item.get("profile").and_then(Value::as_str) {
+                    let norm_p = profile.trim().to_ascii_lowercase();
+                    if !norm_p.is_empty() {
+                        out.by_profile.entry(norm_p).or_default().insert(hex);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn is_pinned_for_kind(&self, kind: &str, measurement_hex: &str) -> bool {
+        let norm = measurement_hex.trim().to_ascii_lowercase();
+        let allowed: &[&str] = match kind {
+            "mta_relay" | "mta_outbound_relay" => &["mx"],
+            "edge_node" => &["edge"],
+            "maid_node" => &["maid", "mx"],
+            "kt_witness" => &["mx", "edge", "witness"],
+            "dedicated_node" => &["node"],
+            _ => return false,
+        };
+        if !self.by_profile.is_empty() {
+            return allowed
+                .iter()
+                .any(|p| self.by_profile.get(*p).is_some_and(|s| s.contains(&norm)));
+        }
+        self.all.contains(&norm)
+    }
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_iso_date_end_unix(s: &str) -> Option<u64> {
+    let parts: Vec<&str> = s.trim().split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let y: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    let d: i64 = parts[2].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let secs = days_from_civil(y, m, d) * 86_400 + 86_399;
+    u64::try_from(secs).ok()
+}
+
+fn parse_rfc3339_unix(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    let (date_part, time_raw) = trimmed.split_once('T')?;
+    let time_part = time_raw
+        .strip_suffix('Z')
+        .or_else(|| time_raw.strip_suffix('z'))
+        .or_else(|| time_raw.split_once('+').map(|(t, _)| t))?;
+    let time_main = time_part.split('.').next()?;
+    let dparts: Vec<&str> = date_part.split('-').collect();
+    let tparts: Vec<&str> = time_main.split(':').collect();
+    if dparts.len() != 3 || tparts.len() != 3 {
+        return None;
+    }
+    let y: i64 = dparts[0].parse().ok()?;
+    let mo: i64 = dparts[1].parse().ok()?;
+    let da: i64 = dparts[2].parse().ok()?;
+    let hh: i64 = tparts[0].parse().ok()?;
+    let mm: i64 = tparts[1].parse().ok()?;
+    let ss: i64 = tparts[2].parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let secs = days_from_civil(y, mo, da) * 86_400 + hh * 3600 + mm * 60 + ss;
+    u64::try_from(secs).ok()
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn verify_kt_manifest_leaf(leaf: &[u8], address: &str, fingerprint: &str) -> bool {
+    if leaf.len() != 75 || leaf[0] != 1 || leaf[33] != 4 || leaf[34] != 32 {
+        return false;
+    }
+    let Some(fp_hex) = fingerprint.trim().strip_prefix("manifest:") else {
+        return false;
+    };
+    let Some(fp_bytes) = hex_decode(fp_hex) else {
+        return false;
+    };
+    if fp_bytes.len() != 32 {
+        return false;
+    }
+    let mut addr_hasher = Sha256::new();
+    addr_hasher.update(b"elektrine-kt:");
+    addr_hasher.update(address.trim().to_ascii_lowercase().as_bytes());
+    let expected_addr_hash = addr_hasher.finalize();
+    leaf[1..33] == expected_addr_hash[..] && leaf[35..67] == fp_bytes[..]
+}
+
+fn verify_rekor_anchor(
+    anchor: &Value,
+    head_origin: Option<&str>,
+    head_size: u64,
+    head_root_b64: &str,
+) -> Result<(u64, String, u64), &'static str> {
+    let log_id = anchor
+        .get("log_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if log_id != REKOR_DEFAULT_LOG_ID {
+        return Err("rekor_log_id_mismatch");
+    }
+
+    let spki = decode_b64_loose(REKOR_DEFAULT_PUBLIC_KEY_SPKI_B64).ok_or("invalid_rekor_spki")?;
+    let spki_hash = Sha256::digest(&spki);
+    if hex_encode(&spki_hash) != REKOR_DEFAULT_LOG_ID || spki.len() < 65 {
+        return Err("invalid_rekor_spki");
+    }
+    let raw_p256_pub = &spki[spki.len() - 65..];
+    let expected_key_id = &spki_hash[0..4];
+
+    let proof = anchor
+        .get("inclusion_proof")
+        .ok_or("missing_inclusion_proof")?;
+    let proof_root_hex = proof
+        .get("rootHash")
+        .and_then(Value::as_str)
+        .ok_or("missing_proof_root_hash")?;
+    let proof_root = hex_decode(proof_root_hex).ok_or("invalid_proof_root_hash")?;
+    if proof_root.len() != 32 {
+        return Err("invalid_proof_root_hash");
+    }
+    let proof_tree_size = proof
+        .get("treeSize")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .ok_or("invalid_proof_tree_size")?;
+    let proof_index = proof
+        .get("logIndex")
+        .and_then(Value::as_u64)
+        .filter(|&i| i < proof_tree_size)
+        .ok_or("invalid_proof_log_index")?;
+    let proof_hashes = proof
+        .get("hashes")
+        .and_then(Value::as_array)
+        .ok_or("missing_proof_hashes")?;
+
+    let checkpoint_note = proof
+        .get("checkpoint")
+        .and_then(Value::as_str)
+        .ok_or("missing_rekor_checkpoint")?;
+    let (body_no_lf, sig_block) = checkpoint_note
+        .split_once("\n\n")
+        .ok_or("malformed_rekor_checkpoint")?;
+    let lines: Vec<&str> = body_no_lf.split('\n').collect();
+    if lines.len() < 3 {
+        return Err("malformed_rekor_checkpoint");
+    }
+    let cp_size: u64 = lines[1].parse().map_err(|_| "malformed_rekor_checkpoint")?;
+    let cp_root = decode_b64_loose(lines[2]).ok_or("malformed_rekor_checkpoint")?;
+    if cp_size != proof_tree_size || cp_root != proof_root {
+        return Err("rekor_checkpoint_root_mismatch");
+    }
+    let signed_body = format!("{body_no_lf}\n");
+
+    let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, raw_p256_pub);
+    let mut cp_sig_ok = false;
+    for raw_line in sig_block.lines() {
+        let line = raw_line.trim();
+        let rest = line
+            .strip_prefix('\u{2014}')
+            .or_else(|| line.strip_prefix("--"))
+            .map(str::trim_start);
+        let Some(rest) = rest else { continue };
+        let Some((_name, sig_b64)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some(decoded) = decode_b64_loose(sig_b64.trim()) else {
+            continue;
+        };
+        if decoded.len() > 4
+            && &decoded[0..4] == expected_key_id
+            && verifier
+                .verify(signed_body.as_bytes(), &decoded[4..])
+                .is_ok()
+        {
+            cp_sig_ok = true;
+            break;
+        }
+    }
+    if !cp_sig_ok {
+        return Err("invalid_rekor_checkpoint_signature");
+    }
+
+    // Bind DSSE entry body to this Elektrine KT checkpoint and verify RFC 6962 inclusion.
+    let entry_body_b64 = anchor
+        .get("entry_body")
+        .and_then(Value::as_str)
+        .or_else(|| proof.get("entryBody").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing_rekor_entry_body")?;
+    let raw_entry = decode_b64_loose(entry_body_b64).ok_or("invalid_rekor_entry_body")?;
+    let entry_json: Value =
+        serde_json::from_slice(&raw_entry).map_err(|_| "invalid_rekor_entry_body")?;
+    if entry_json.get("kind").and_then(Value::as_str) != Some("dsse") {
+        return Err("rekor_entry_not_dsse");
+    }
+
+    let anchor_origin_raw = anchor
+        .get("origin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let head_origin_clean = head_origin.map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(ao), Some(ho)) = (anchor_origin_raw, head_origin_clean)
+        && ao != ho
+    {
+        return Err("rekor_origin_mismatch");
+    }
+    let anchor_origin = anchor_origin_raw
+        .or(head_origin_clean)
+        .ok_or("missing_anchor_origin")?;
+    let anchor_size = anchor
+        .get("tree_size")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .ok_or("invalid_anchor_tree_size")?;
+    let anchor_root = anchor
+        .get("root_hash")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing_anchor_root_hash")?;
+    if anchor_size > head_size {
+        return Err("rekor_anchor_exceeds_head_size");
+    }
+    if anchor_size == head_size && anchor_root != head_root_b64.trim() {
+        return Err("rekor_anchor_root_mismatch");
+    }
+
+    let expected_cp = format!("{anchor_origin}\n{anchor_size}\n{anchor_root}\n");
+    let spec = entry_json.get("spec").ok_or("rekor_entry_not_dsse")?;
+    let mut binds_cp = false;
+    if let Some(env_val) = spec
+        .get("proposedContent")
+        .and_then(|pc| pc.get("envelope"))
+    {
+        let env_obj: Option<Value> = match env_val {
+            Value::String(s) => serde_json::from_str(s).ok(),
+            Value::Object(_) => Some(env_val.clone()),
+            _ => None,
+        };
+        let ptype_ok = env_obj
+            .as_ref()
+            .and_then(|o| o.get("payloadType"))
+            .and_then(Value::as_str)
+            .is_none_or(|pt| pt == "text/plain");
+        if ptype_ok
+            && let Some(payload_b64) = env_obj
+                .as_ref()
+                .and_then(|o| o.get("payload"))
+                .and_then(Value::as_str)
+            && let Some(payload) = decode_b64_loose(payload_b64)
+            && payload == expected_cp.as_bytes()
+        {
+            binds_cp = true;
+        }
+    } else if spec
+        .get("payloadHash")
+        .and_then(|ph| ph.get("algorithm"))
+        .and_then(Value::as_str)
+        == Some("sha256")
+        && spec
+            .get("payloadType")
+            .and_then(Value::as_str)
+            .is_none_or(|pt| pt == "text/plain")
+        && let Some(val) = spec
+            .get("payloadHash")
+            .and_then(|ph| ph.get("value"))
+            .and_then(Value::as_str)
+        && val.trim().eq_ignore_ascii_case(&sha256_hex(expected_cp.as_bytes()))
+    {
+        binds_cp = true;
+    }
+    if !binds_cp {
+        return Err("rekor_entry_checkpoint_mismatch");
+    }
+
+    let mut path_b64 = Vec::with_capacity(proof_hashes.len());
+    for h in proof_hashes {
+        let hs = h.as_str().ok_or("invalid_proof_hashes")?;
+        let hb = hex_decode(hs).ok_or("invalid_proof_hashes")?;
+        if hb.len() != 32 {
+            return Err("invalid_proof_hashes");
+        }
+        path_b64.push(BASE64_STANDARD.encode(&hb));
+    }
+    let rekor_leaf_hash = rfc6962_leaf_hash(&raw_entry);
+    let proof_root_b64 = BASE64_STANDARD.encode(&proof_root);
+    verify_inclusion_proof(
+        &rekor_leaf_hash,
+        proof_index,
+        proof_tree_size,
+        &path_b64,
+        &proof_root_b64,
+    )
+    .map_err(|_| "rekor_merkle_inclusion_failed")?;
+
+    if let Some(set_b64) = anchor
+        .get("signed_entry_timestamp")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let int_time = anchor
+            .get("integrated_time")
+            .and_then(Value::as_i64)
+            .ok_or("invalid_rekor_set_metadata")?;
+        let entry_idx = anchor
+            .get("log_index")
+            .and_then(Value::as_u64)
+            .ok_or("invalid_rekor_set_metadata")?;
+        let set_sig = decode_b64_loose(set_b64).ok_or("invalid_rekor_set_signature")?;
+        let body_json = serde_json::to_string(entry_body_b64).map_err(|_| "invalid_rekor_set_metadata")?;
+        let log_id_json = serde_json::to_string(anchor.get("log_id").and_then(Value::as_str).unwrap_or(""))
+            .map_err(|_| "invalid_rekor_set_metadata")?;
+        let canonical_set = format!(
+            r#"{{"body":{body_json},"integratedTime":{int_time},"logID":{log_id_json},"logIndex":{entry_idx}}}"#
+        );
+        verifier
+            .verify(canonical_set.as_bytes(), &set_sig)
+            .map_err(|_| "invalid_rekor_set_signature")?;
+    }
+
+    Ok((anchor_size, anchor_root.to_string(), proof_index))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -315,7 +705,43 @@ struct ParsedX509<'a> {
     pss_hash_oid: String,
     sig_bytes: &'a [u8],
     is_ca: bool,
+    not_before_unix: u64,
+    not_after_unix: u64,
     extensions: HashMap<String, &'a [u8]>,
+}
+
+fn parse_asn1_time_unix(tlv: &DerTlv<'_>) -> Result<u64, &'static str> {
+    let s = std::str::from_utf8(tlv.value).map_err(|_| "x509_time_utf8")?;
+    let (year, rest): (i64, &str) = match tlv.tag {
+        0x17 if s.len() >= 13 && s.ends_with('Z') => {
+            let yy: i64 = s[0..2].parse().map_err(|_| "x509_time_parse")?;
+            let yr = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (yr, &s[2..12])
+        }
+        0x18 if s.len() >= 15 && s.ends_with('Z') => {
+            let yr: i64 = s[0..4].parse().map_err(|_| "x509_time_parse")?;
+            (yr, &s[4..14])
+        }
+        _ => return Err("x509_time_tag"),
+    };
+    let month: i64 = rest[0..2].parse().map_err(|_| "x509_time_parse")?;
+    let day: i64 = rest[2..4].parse().map_err(|_| "x509_time_parse")?;
+    let hour: i64 = rest[4..6].parse().map_err(|_| "x509_time_parse")?;
+    let minute: i64 = rest[6..8].parse().map_err(|_| "x509_time_parse")?;
+    let second: i64 = rest[8..10].parse().map_err(|_| "x509_time_parse")?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return Err("x509_time_range");
+    }
+    // Howard Hinnant civil-from-days inverse (UTC days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second;
+    u64::try_from(secs).map_err(|_| "x509_time_before_epoch")
 }
 
 fn parse_x509(der: &[u8]) -> Result<ParsedX509<'_>, &'static str> {
@@ -348,6 +774,13 @@ fn parse_x509(der: &[u8]) -> Result<ParsedX509<'_>, &'static str> {
 
     let tbs_fields = read_der_children(top[0].value)?;
     let idx = usize::from(tbs_fields.first().is_some_and(|f| f.tag == 0xa0));
+    let validity = tbs_fields.get(idx + 3).ok_or("x509_validity")?;
+    let validity_fields = read_der_children(validity.value)?;
+    if validity_fields.len() != 2 {
+        return Err("x509_validity");
+    }
+    let not_before_unix = parse_asn1_time_unix(&validity_fields[0])?;
+    let not_after_unix = parse_asn1_time_unix(&validity_fields[1])?;
     let spki = tbs_fields.get(idx + 5).ok_or("x509_spki")?;
     let spki_children = read_der_children(spki.value)?;
     let spki_bitstr = spki_children.get(1).ok_or("x509_spki_bits")?;
@@ -388,6 +821,8 @@ fn parse_x509(der: &[u8]) -> Result<ParsedX509<'_>, &'static str> {
         pss_hash_oid,
         sig_bytes: &top[2].value[1..],
         is_ca,
+        not_before_unix,
+        not_after_unix,
         extensions,
     })
 }
@@ -421,42 +856,59 @@ fn verify_x509_sig(cert: &ParsedX509<'_>, issuer: &ParsedX509<'_>) -> bool {
 
 #[derive(Debug, Clone, Copy)]
 struct Tcb {
+    fmc: u8,
     bl: u8,
     tee: u8,
     snp: u8,
     ucode: u8,
 }
 
-fn decode_tcb(bytes: &[u8], off: usize) -> Option<Tcb> {
+fn decode_tcb_for_gen(bytes: &[u8], off: usize, generation: &str) -> Option<Tcb> {
     let s = bytes.get(off..off + 8)?;
     if s.iter().all(|&b| b == 0) {
         return None;
     }
-    Some(Tcb {
-        bl: s[0],
-        tee: s[1],
-        snp: s[6],
-        ucode: s[7],
-    })
+    if generation == "Turin" {
+        Some(Tcb {
+            fmc: s[0],
+            bl: s[1],
+            tee: s[2],
+            snp: s[3],
+            ucode: s[7],
+        })
+    } else {
+        Some(Tcb {
+            fmc: 0,
+            bl: s[0],
+            tee: s[1],
+            snp: s[6],
+            ucode: s[7],
+        })
+    }
 }
 
 fn tcb_meets(tcb: Option<Tcb>, floor: Tcb) -> bool {
     match tcb {
         None => true,
         Some(t) => {
-            t.bl >= floor.bl && t.tee >= floor.tee && t.snp >= floor.snp && t.ucode >= floor.ucode
+            t.fmc >= floor.fmc
+                && t.bl >= floor.bl
+                && t.tee >= floor.tee
+                && t.snp >= floor.snp
+                && t.ucode >= floor.ucode
         }
     }
 }
 
 pub struct ParsedSevSnpReport {
     pub raw: Vec<u8>,
+    pub version: u32,
     pub report_data: [u8; 64],
     pub measurement_hex: String,
     pub chip_id: [u8; 64],
-    reported_tcb: Tcb,
-    committed_tcb: Option<Tcb>,
-    launch_tcb: Option<Tcb>,
+    pub smt_allowed: bool,
+    pub platform_smt_enabled: bool,
+    pub smt_disabled_verified: bool,
 }
 
 pub fn parse_sev_snp_report(report_b64: &str) -> Result<ParsedSevSnpReport, &'static str> {
@@ -469,6 +921,10 @@ pub fn parse_sev_snp_report(report_b64: &str) -> Result<ParsedSevSnpReport, &'st
         return Err("unsupported_report_version");
     }
     let policy = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let platform_info = u64::from_le_bytes(raw[0x40..0x48].try_into().unwrap());
+    let smt_allowed = ((policy >> 16) & 1) != 0;
+    let platform_smt_enabled = (platform_info & 1) != 0;
+    let smt_disabled_verified = !smt_allowed && !platform_smt_enabled;
     let vmpl = u32::from_le_bytes(raw[48..52].try_into().unwrap());
     let sig_algo = u32::from_le_bytes(raw[52..56].try_into().unwrap());
     let flags = u32::from_le_bytes(raw[72..76].try_into().unwrap());
@@ -492,19 +948,14 @@ pub fn parse_sev_snp_report(report_b64: &str) -> Result<ParsedSevSnpReport, &'st
     if chip_id.iter().all(|&b| b == 0) {
         return Err("zero_chip_id");
     }
-    let reported_tcb = Tcb {
-        bl: raw[0x180],
-        tee: raw[0x181],
-        snp: raw[0x186],
-        ucode: raw[0x187],
-    };
     Ok(ParsedSevSnpReport {
+        version,
         measurement_hex: hex_encode(measurement),
         report_data,
         chip_id,
-        reported_tcb,
-        committed_tcb: decode_tcb(&raw, 0x1e0),
-        launch_tcb: decode_tcb(&raw, 0x1f0),
+        smt_allowed,
+        platform_smt_enabled,
+        smt_disabled_verified,
         raw,
     })
 }
@@ -513,6 +964,13 @@ fn verify_sev_snp_chain(
     parsed: &ParsedSevSnpReport,
     certs: &Value,
 ) -> Result<String, &'static str> {
+    if std::env::var("ELEKTRINED_REQUIRE_SMT_DISABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+        && !parsed.smt_disabled_verified
+    {
+        return Err("smt_enabled");
+    }
     let generation = certs
         .get("generation")
         .and_then(Value::as_str)
@@ -521,6 +979,7 @@ fn verify_sev_snp_chain(
         "Milan" => (
             ARK_MILAN_SHA256,
             Tcb {
+                fmc: 0,
                 bl: 4,
                 tee: 0,
                 snp: 24,
@@ -530,6 +989,7 @@ fn verify_sev_snp_chain(
         "Genoa" => (
             ARK_GENOA_SHA256,
             Tcb {
+                fmc: 0,
                 bl: 10,
                 tee: 0,
                 snp: 24,
@@ -539,6 +999,7 @@ fn verify_sev_snp_chain(
         "Turin" => (
             ARK_TURIN_SHA256,
             Tcb {
+                fmc: 0,
                 bl: 4,
                 tee: 0,
                 snp: 4,
@@ -548,19 +1009,33 @@ fn verify_sev_snp_chain(
         _ => return Err("unpinned_generation"),
     };
 
-    if !tcb_meets(parsed.committed_tcb, floor) || !tcb_meets(parsed.launch_tcb, floor) {
+    let current_tcb = decode_tcb_for_gen(&parsed.raw, 0x38, generation);
+    let reported_tcb = decode_tcb_for_gen(&parsed.raw, 0x180, generation).unwrap_or(Tcb {
+        fmc: 0,
+        bl: 0,
+        tee: 0,
+        snp: 0,
+        ucode: 0,
+    });
+    let committed_tcb = decode_tcb_for_gen(&parsed.raw, 0x1e0, generation);
+    let launch_tcb = decode_tcb_for_gen(&parsed.raw, 0x1f0, generation);
+
+    if !tcb_meets(current_tcb, floor) {
+        return Err("current_tcb_below_minimum_floor");
+    }
+    if !tcb_meets(committed_tcb, floor) || !tcb_meets(launch_tcb, floor) {
         return Err("tcb_below_minimum_floor");
     }
     let reported_floor = if generation == "Milan"
-        && parsed.committed_tcb.is_some()
-        && parsed.launch_tcb.is_some()
+        && committed_tcb.is_some()
+        && launch_tcb.is_some()
         && floor.snp == 24
     {
         Tcb { snp: 23, ..floor }
     } else {
         floor
     };
-    if !tcb_meets(Some(parsed.reported_tcb), reported_floor) {
+    if !tcb_meets(Some(reported_tcb), reported_floor) {
         return Err("reported_tcb_below_minimum_floor");
     }
 
@@ -578,8 +1053,17 @@ fn verify_sev_snp_chain(
     let ark = parse_x509(&ark_der)?;
     let ask = parse_x509(&ask_der)?;
     let vcek = parse_x509(&vcek_der)?;
-    if !ark.is_ca || !ask.is_ca {
+    if !ark.is_ca || !ask.is_ca || vcek.is_ca {
         return Err("invalid_ca_constraints");
+    }
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for c in [&ark, &ask, &vcek] {
+        if now_unix < c.not_before_unix || now_unix > c.not_after_unix {
+            return Err("cert_expired_or_not_yet_valid");
+        }
     }
     if !verify_x509_sig(&ark, &ark) || !verify_x509_sig(&ask, &ark) || !verify_x509_sig(&vcek, &ask)
     {
@@ -590,7 +1074,15 @@ fn verify_sev_snp_chain(
         .extensions
         .get(OID_AMD_HWID)
         .ok_or("missing_vcek_hwid")?;
-    if *hwid != &parsed.chip_id[..] {
+    if generation == "Turin" && parsed.chip_id[8..].iter().any(|&b| b != 0) {
+        return Err("invalid_turin_chip_id_padding");
+    }
+    let expected_hwid: &[u8] = if generation == "Turin" {
+        &parsed.chip_id[..8]
+    } else {
+        &parsed.chip_id[..]
+    };
+    if *hwid != expected_hwid {
         return Err("hwid_mismatch");
     }
     let check_oid = |oid: &str, expected: u8| -> bool {
@@ -599,10 +1091,11 @@ fn verify_sev_snp_chain(
             .and_then(|d| parse_der_uint(d).ok())
             .is_some_and(|v| v == u64::from(expected))
     };
-    if !check_oid(OID_AMD_BL_SPL, parsed.reported_tcb.bl)
-        || !check_oid(OID_AMD_TEE_SPL, parsed.reported_tcb.tee)
-        || !check_oid(OID_AMD_SNP_SPL, parsed.reported_tcb.snp)
-        || !check_oid(OID_AMD_UCODE_SPL, parsed.reported_tcb.ucode)
+    if !check_oid(OID_AMD_BL_SPL, reported_tcb.bl)
+        || !check_oid(OID_AMD_TEE_SPL, reported_tcb.tee)
+        || !check_oid(OID_AMD_SNP_SPL, reported_tcb.snp)
+        || !check_oid(OID_AMD_UCODE_SPL, reported_tcb.ucode)
+        || (generation == "Turin" && !check_oid(OID_AMD_FMC_SPL, reported_tcb.fmc))
     {
         return Err("vcek_tcb_oid_mismatch");
     }
@@ -635,6 +1128,11 @@ fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Value::Null);
     let role = manifest.get("role").and_then(Value::as_str).unwrap_or("");
+    let is_explicit_v1 = match entry.get("sev_snp_report_data_version") {
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("v1"),
+        _ => false,
+    };
     let v1 = sha512_bytes(pubkey.as_bytes());
 
     match kind {
@@ -657,41 +1155,55 @@ fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 buf.extend_from_slice(ap.as_bytes());
                 buf.push(0);
                 buf.extend_from_slice(bin.as_bytes());
-                vec![sha512_bytes(&buf), v1]
-            } else {
+                vec![sha512_bytes(&buf)]
+            } else if is_explicit_v1 {
                 vec![v1]
+            } else {
+                Vec::new()
             }
         }
         "mta_relay" => {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"mta-inbound-sev-snp-v2\0");
-            buf.extend_from_slice(pubkey.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(subject.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(role.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(boot_id.as_bytes());
-            vec![sha512_bytes(&buf), v1]
+            if !boot_id.is_empty() {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"mta-inbound-sev-snp-v2\0");
+                buf.extend_from_slice(pubkey.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(subject.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(role.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(boot_id.as_bytes());
+                vec![sha512_bytes(&buf)]
+            } else if is_explicit_v1 {
+                vec![v1]
+            } else {
+                Vec::new()
+            }
         }
         "mta_outbound_relay" => {
-            let seal = entry
-                .get("seal_key_sha256")
-                .and_then(Value::as_str)
-                .or_else(|| manifest.get("seal_key_sha256").and_then(Value::as_str))
-                .unwrap_or("");
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"mta-outbound-sev-snp-v2\0");
-            buf.extend_from_slice(pubkey.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(subject.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(role.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(boot_id.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(seal.as_bytes());
-            vec![sha512_bytes(&buf), v1]
+            if !boot_id.is_empty() {
+                let seal = entry
+                    .get("seal_key_sha256")
+                    .and_then(Value::as_str)
+                    .or_else(|| manifest.get("seal_key_sha256").and_then(Value::as_str))
+                    .unwrap_or("");
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"mta-outbound-sev-snp-v2\0");
+                buf.extend_from_slice(pubkey.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(subject.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(role.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(boot_id.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(seal.as_bytes());
+                vec![sha512_bytes(&buf)]
+            } else if is_explicit_v1 {
+                vec![v1]
+            } else {
+                Vec::new()
+            }
         }
         "edge_node" => {
             let zero = "0".repeat(64);
@@ -719,7 +1231,6 @@ fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 .or_else(|| manifest.get("tls_spki_sha256").and_then(Value::as_str))
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let mut out = Vec::new();
             if !tls.is_empty() {
                 let mut v3 = Vec::new();
                 v3.extend_from_slice(b"elektrine-edge-sev-snp-v3\0");
@@ -734,22 +1245,25 @@ fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 v3.extend_from_slice(ohttp.as_bytes());
                 v3.push(0);
                 v3.extend_from_slice(tls.as_bytes());
-                out.push(sha512_bytes(&v3));
+                vec![sha512_bytes(&v3)]
+            } else if !boot_id.is_empty() || ech != zero || ohttp != zero {
+                let mut v2 = Vec::new();
+                v2.extend_from_slice(b"elektrine-edge-sev-snp-v2\0");
+                v2.extend_from_slice(pubkey.as_bytes());
+                v2.push(0);
+                v2.extend_from_slice(site.as_bytes());
+                v2.push(0);
+                v2.extend_from_slice(boot_id.as_bytes());
+                v2.push(0);
+                v2.extend_from_slice(ech.as_bytes());
+                v2.push(0);
+                v2.extend_from_slice(ohttp.as_bytes());
+                vec![sha512_bytes(&v2)]
+            } else if is_explicit_v1 {
+                vec![v1]
+            } else {
+                Vec::new()
             }
-            let mut v2 = Vec::new();
-            v2.extend_from_slice(b"elektrine-edge-sev-snp-v2\0");
-            v2.extend_from_slice(pubkey.as_bytes());
-            v2.push(0);
-            v2.extend_from_slice(site.as_bytes());
-            v2.push(0);
-            v2.extend_from_slice(boot_id.as_bytes());
-            v2.push(0);
-            v2.extend_from_slice(ech.as_bytes());
-            v2.push(0);
-            v2.extend_from_slice(ohttp.as_bytes());
-            out.push(sha512_bytes(&v2));
-            out.push(v1);
-            out
         }
         "dedicated_node" => {
             let host = manifest
@@ -765,7 +1279,6 @@ fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let mut out = Vec::new();
             if !host.is_empty() && !boot_id.is_empty() && !role_mask.is_empty() {
                 let mut buf = Vec::new();
                 buf.extend_from_slice(b"elektrine-dedicated-node-sev-snp-v1\0");
@@ -776,12 +1289,14 @@ fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 buf.extend_from_slice(boot_id.as_bytes());
                 buf.push(0);
                 buf.extend_from_slice(role_mask.as_bytes());
-                out.push(sha512_bytes(&buf));
+                vec![sha512_bytes(&buf)]
+            } else if is_explicit_v1 {
+                vec![v1]
+            } else {
+                Vec::new()
             }
-            out.push(v1);
-            out
         }
-        _ => vec![v1],
+        _ => Vec::new(),
     }
 }
 
@@ -822,7 +1337,13 @@ fn verify_kt_head_sig(head: &Value) -> bool {
     verify_ed25519_b64(pub_b64, &msg, sig_b64)
 }
 
-async fn get_bytes(client: &reqwest::Client, origin: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
+const MAX_VERIFY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn get_bytes(
+    client: &reqwest::Client,
+    origin: &str,
+    path: &str,
+) -> Result<(u16, Vec<u8>), String> {
     let url = format!("{origin}{path}");
     let resp = client
         .get(&url)
@@ -831,12 +1352,44 @@ async fn get_bytes(client: &reqwest::Client, origin: &str, path: &str) -> Result
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    let bytes = crate::client::read_bounded_bytes(resp, MAX_VERIFY_RESPONSE_BYTES).await?;
     Ok((status, bytes))
 }
 
-fn build_http_client(cfg: &Config) -> Result<reqwest::Client, String> {
+fn build_http_client(
+    cfg: &Config,
+    validated_origin: &reqwest::Url,
+) -> Result<reqwest::Client, String> {
+    let origin_host = validated_origin
+        .host_str()
+        .ok_or_else(|| "Server URL missing host".to_string())?
+        .to_ascii_lowercase();
+    let origin_scheme = validated_origin.scheme().to_string();
+    let origin_port = validated_origin.port_or_known_default();
+
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url();
+        let next_scheme = next.scheme();
+        let Some(next_host) = next.host_str() else {
+            return attempt.error("redirect target missing host");
+        };
+        if !next_host.eq_ignore_ascii_case(&origin_host) {
+            return attempt.error("cross-origin redirect blocked");
+        }
+        if next.port_or_known_default() != origin_port {
+            return attempt.error("cross-port redirect blocked");
+        }
+        if origin_scheme == "https" && next_scheme != "https" {
+            return attempt.error("HTTPS downgrade redirect blocked");
+        }
+        attempt.follow()
+    });
+
     let mut builder = reqwest::Client::builder()
+        .redirect(redirect_policy)
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10));
     if cfg.tor_enabled {
@@ -850,8 +1403,9 @@ fn build_http_client(cfg: &Config) -> Result<reqwest::Client, String> {
 }
 
 pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String> {
-    let origin = cfg.server_url.trim().trim_end_matches('/').to_string();
-    let client = build_http_client(cfg)?;
+    let validated = crate::client::validate_server_url(&cfg.server_url, cfg.tor_enabled)?;
+    let origin = validated.as_str().trim_end_matches('/').to_string();
+    let client = build_http_client(cfg, &validated)?;
     let started = Instant::now();
     let mut checks = Vec::new();
     let mut add = |id: &str, title: &str, status: CheckStatus, summary: String| {
@@ -957,9 +1511,9 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 CheckStatus::Fail
             },
             if pq_ok && asc_ok {
-                "ML-DSA-65 verified + OpenPGP .asc present".into()
+                "ML-DSA-65 verified · OpenPGP .asc armor present".into()
             } else {
-                format!("Failed (mldsa65={pq_ok}, asc={asc_ok})")
+                format!("Failed (mldsa65={pq_ok}, asc_armor={asc_ok})")
             },
         );
     } else {
@@ -972,7 +1526,7 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
     }
 
     // 3. Pinned UKI Measurements
-    let mut uki_pins: Option<HashSet<String>> = None;
+    let mut uki_pins: Option<UkiPins> = None;
     if let (Ok((200, pins_bytes)), Ok((asc_code, asc_bytes)), Ok((pq_code, pq_bytes))) = (
         get_bytes(&client, &origin, "/api/attestations/uki-pins").await,
         get_bytes(&client, &origin, "/api/attestations/uki-pins.asc").await,
@@ -983,21 +1537,10 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 .as_deref()
                 .is_some_and(|pk| verify_mldsa65_raw(&pins_bytes, &pq_bytes, pk));
         let asc_ok = asc_code == 200 && has_pgp_signature_armor(&asc_bytes);
-        if pq_ok
-            && let Ok(parsed) = serde_json::from_slice::<Value>(&pins_bytes)
-            && let Some(arr) = parsed.get("measurements").and_then(Value::as_array)
-        {
-            let mut set = HashSet::new();
-            for item in arr {
-                if let Some(m) = item.get("measurement").and_then(Value::as_str)
-                    && m.len() == 96
-                {
-                    set.insert(m.to_ascii_lowercase());
-                }
-            }
-            uki_pins = Some(set);
+        if pq_ok && let Ok(parsed) = serde_json::from_slice::<Value>(&pins_bytes) {
+            uki_pins = Some(UkiPins::from_value(&parsed));
         }
-        let count = uki_pins.as_ref().map_or(0, HashSet::len);
+        let count = uki_pins.as_ref().map_or(0, |p| p.all.len());
         let ok = pq_ok && asc_ok && count > 0;
         add(
             "uki-pins",
@@ -1008,9 +1551,9 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 CheckStatus::Fail
             },
             if ok {
-                format!("{count} pinned UKI launch digest(s) verified")
+                format!("{count} pinned UKI launch digest(s) verified (ML-DSA-65 · .asc armor present)")
             } else {
-                format!("Failed (mldsa65={pq_ok}, asc={asc_ok}, count={count})")
+                format!("Failed (mldsa65={pq_ok}, asc_armor={asc_ok}, count={count})")
             },
         );
     } else {
@@ -1032,16 +1575,23 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
             && canary_pq_pub
                 .as_deref()
                 .is_some_and(|pk| verify_mldsa65_raw(&canary_bytes, &pq_bytes, pk));
-        let mut active_ok = true;
+        let mut active_ok = false;
         if log_code == 200
             && let Ok(parsed) = serde_json::from_slice::<Value>(&log_bytes)
             && let Some(cur) = parsed.get("current")
         {
-            active_ok = cur.get("status").and_then(Value::as_str) == Some("active")
-                && cur
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .is_none_or(|s| s.eq_ignore_ascii_case(&sha256_hex(&canary_bytes)));
+            let status_ok = cur.get("status").and_then(Value::as_str) == Some("active");
+            let digest_ok = cur
+                .get("sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&sha256_hex(&canary_bytes)));
+            let now_secs = now_unix_secs();
+            let unexpired = cur
+                .get("valid_until")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_date_end_unix)
+                .is_some_and(|exp| exp >= now_secs);
+            active_ok = status_ok && digest_ok && unexpired;
         }
         add(
             "canary",
@@ -1088,7 +1638,7 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 && let Ok(pk_arr) = <[u8; 32]>::try_from(pk_vec)
             {
                 trusted_ed_keys.insert(pub_str.to_string());
-                verified_kt_head = Some((size, root, pk_arr));
+                verified_kt_head = Some((size, root.clone(), pk_arr));
             }
             add(
                 "kt-head",
@@ -1104,6 +1654,64 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                     format!("Failed (sig={sig_ok}, pin_match={pin_ok})")
                 },
             );
+            if let Some(rekor) = head.get("rekor_anchor").filter(|v| v.is_object()) {
+                let head_origin = head
+                    .get("origin")
+                    .and_then(Value::as_str)
+                    .or(Some(cfg.trusted_kt_origin.as_str()));
+                match verify_rekor_anchor(rekor, head_origin, size, &root) {
+                    Ok((anchor_size, anchor_root, proof_index)) => {
+                        let mut cons_ok = anchor_size == size;
+                        if anchor_size < size {
+                            let cpath = format!(
+                                "/api/kt/consistency?old_size={anchor_size}&new_size={size}"
+                            );
+                            if let Ok((200, cbytes)) = get_bytes(&client, &origin, &cpath).await
+                                && let Ok(cv) = serde_json::from_slice::<Value>(&cbytes)
+                                && let Some(arr) = cv.get("proof").and_then(Value::as_array)
+                            {
+                                let proof_list: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect();
+                                cons_ok = verify_consistency_proof(
+                                    anchor_size,
+                                    size,
+                                    &anchor_root,
+                                    &root,
+                                    &proof_list,
+                                )
+                                .is_ok();
+                            }
+                        }
+                        if cons_ok {
+                            add(
+                                "kt-rekor",
+                                "Sigstore Rekor Anchor",
+                                CheckStatus::Pass,
+                                format!(
+                                    "Rekor logIndex #{proof_index} · P-256 checkpoint + DSSE + RFC 6962 inclusion + consistency verified (KT #{anchor_size}→#{size})"
+                                ),
+                            );
+                        } else {
+                            add(
+                                "kt-rekor",
+                                "Sigstore Rekor Anchor",
+                                CheckStatus::Fail,
+                                format!(
+                                    "Rekor anchor KT #{anchor_size} consistency proof to head #{size} FAILED"
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => add(
+                        "kt-rekor",
+                        "Sigstore Rekor Anchor",
+                        CheckStatus::Fail,
+                        format!("Rekor anchor verification failed ({e})"),
+                    ),
+                }
+            }
         } else {
             add(
                 "kt-head",
@@ -1121,11 +1729,8 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
         );
     }
 
-    if let (Some((_, _, log_pk)), Ok((200, cp_bytes))) = (
-        verified_kt_head.as_ref(),
-        get_bytes(&client, &origin, "/api/kt/checkpoint").await,
-    ) {
-        let note_text = String::from_utf8_lossy(&cp_bytes);
+    let mut witnessed_kt_anchor: Option<(u64, String)> = None;
+    if let Some((head_size, head_root, log_pk)) = verified_kt_head.as_ref() {
         let witnesses: Vec<TrustedWitness> = cfg
             .trusted_kt_witnesses
             .iter()
@@ -1149,30 +1754,90 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 CheckStatus::Warn,
                 "No witness quorum configured for this origin".into(),
             );
+            witnessed_kt_anchor = Some((*head_size, head_root.clone()));
         } else {
-            match verify_checkpoint_with_witnesses(
-                &note_text,
-                &cfg.trusted_kt_origin,
-                log_pk,
-                &witnesses,
-                cfg.kt_witness_quorum,
-                now_sec,
-            ) {
-                Ok(verified) => add(
+            match get_bytes(&client, &origin, "/api/kt/checkpoint").await {
+                Ok((200, cp_bytes)) => {
+                    let note_text = String::from_utf8_lossy(&cp_bytes);
+                    match verify_checkpoint_with_witnesses(
+                        &note_text,
+                        &cfg.trusted_kt_origin,
+                        log_pk,
+                        &witnesses,
+                        cfg.kt_witness_quorum,
+                        now_sec,
+                    ) {
+                        Ok(verified) => {
+                            let mut cp_consistent = false;
+                            if verified.tree_size == *head_size {
+                                cp_consistent = verified.root_hash == *head_root;
+                            } else if verified.tree_size < *head_size {
+                                let cpath = format!(
+                                    "/api/kt/consistency?old_size={}&new_size={head_size}",
+                                    verified.tree_size
+                                );
+                                if let Ok((200, cbytes)) = get_bytes(&client, &origin, &cpath).await
+                                    && let Ok(cv) = serde_json::from_slice::<Value>(&cbytes)
+                                    && let Some(arr) = cv.get("proof").and_then(Value::as_array)
+                                {
+                                    let proof_list: Vec<String> = arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect();
+                                    cp_consistent = verify_consistency_proof(
+                                        verified.tree_size,
+                                        *head_size,
+                                        &verified.root_hash,
+                                        head_root,
+                                        &proof_list,
+                                    )
+                                    .is_ok();
+                                }
+                            }
+                            if cp_consistent {
+                                witnessed_kt_anchor =
+                                    Some((verified.tree_size, verified.root_hash.clone()));
+                                add(
+                                    "kt-checkpoint",
+                                    "C2SP Witness Checkpoint",
+                                    CheckStatus::Pass,
+                                    format!(
+                                        "Verified {} witness cosignature(s) on tree #{} (consistent with head #{head_size})",
+                                        verified.verified_witnesses.len(),
+                                        verified.tree_size
+                                    ),
+                                );
+                            } else {
+                                add(
+                                    "kt-checkpoint",
+                                    "C2SP Witness Checkpoint",
+                                    CheckStatus::Fail,
+                                    format!(
+                                        "Witnessed checkpoint #{} disagrees or failed consistency against /api/kt/head #{head_size}",
+                                        verified.tree_size
+                                    ),
+                                );
+                            }
+                        }
+                        Err(e) => add(
+                            "kt-checkpoint",
+                            "C2SP Witness Checkpoint",
+                            CheckStatus::Fail,
+                            e.to_string(),
+                        ),
+                    }
+                }
+                Ok((code, _)) => add(
                     "kt-checkpoint",
                     "C2SP Witness Checkpoint",
-                    CheckStatus::Pass,
-                    format!(
-                        "Verified {} witness cosignature(s) on tree #{}",
-                        verified.verified_witnesses.len(),
-                        verified.tree_size
-                    ),
+                    CheckStatus::Fail,
+                    format!("HTTP {code} fetching /api/kt/checkpoint"),
                 ),
                 Err(e) => add(
                     "kt-checkpoint",
                     "C2SP Witness Checkpoint",
                     CheckStatus::Fail,
-                    e.to_string(),
+                    format!("Failed to fetch /api/kt/checkpoint ({e})"),
                 ),
             }
         }
@@ -1192,37 +1857,52 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                         let expected_rd =
                             sha512_bytes(format!("elektrine-kt-witness-v1:{name}:{pub_b64}").as_bytes());
                         let rd_ok = rep.report_data == expected_rd;
-                        let is_dedicated_witness = w
-                            .get("cooperative")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                            || is_dedicated_node_host(name);
-                        let pin_ok = is_dedicated_witness
-                            || uki_pins
-                                .as_ref()
-                                .is_none_or(|pins| pins.contains(&rep.measurement_hex));
+                        let certs_path =
+                            format!("/api/kt/witnesses/{}/certs", urlencoding_simple(name));
+                        let chain_res = match get_bytes(&client, &origin, &certs_path).await {
+                            Ok((200, cbytes)) => match serde_json::from_slice::<Value>(&cbytes) {
+                                Ok(cval) => verify_sev_snp_chain(&rep, &cval),
+                                Err(_) => Err("invalid_certs_json"),
+                            },
+                            _ => Err("certs_fetch_failed"),
+                        };
+                        // Only treat `*.nodes.elektrine.*` as per-VM dedicated Compute hosts,
+                        // and downgrade unpinned dedicated hosts to Warn instead of blind Pass.
+                        let is_dedicated_witness = is_dedicated_node_host(name);
+                        let in_static_pins = uki_pins
+                            .as_ref()
+                            .is_some_and(|pins| pins.is_pinned_for_kind("kt_witness", &rep.measurement_hex));
+                        let hw_ok = rd_ok && chain_res.is_ok();
+                        let status = if hw_ok && in_static_pins {
+                            CheckStatus::Pass
+                        } else if hw_ok && is_dedicated_witness {
+                            CheckStatus::Warn
+                        } else {
+                            CheckStatus::Fail
+                        };
                         add(
                             &format!("kt-witness-{name}"),
                             &format!("KT Witness · {name}"),
-                            if rd_ok && pin_ok {
-                                CheckStatus::Pass
-                            } else {
-                                CheckStatus::Fail
-                            },
-                            if rd_ok && pin_ok {
-                                if is_dedicated_witness {
+                            status,
+                            match status {
+                                CheckStatus::Pass => {
+                                    let cpu_gen = chain_res.as_deref().unwrap_or("AMD");
                                     format!(
-                                        "AMD SEV-SNP REPORT_DATA bound · dedicated Compute UKI ({}…)",
-                                        &rep.measurement_hex[..16]
-                                    )
-                                } else {
-                                    format!(
-                                        "AMD SEV-SNP REPORT_DATA bound + pinned UKI ({}…)",
+                                        "AMD {cpu_gen} ARK→VCEK P-384 + REPORT_DATA + pinned UKI ({}…)",
                                         &rep.measurement_hex[..16]
                                     )
                                 }
-                            } else {
-                                format!("Failed (report_data={rd_ok}, uki_pin={pin_ok})")
+                                CheckStatus::Warn => {
+                                    let cpu_gen = chain_res.as_deref().unwrap_or("AMD");
+                                    format!(
+                                        "AMD {cpu_gen} ARK→VCEK P-384 + REPORT_DATA · per-VM dedicated Compute measurement unpinned ({}…)",
+                                        &rep.measurement_hex[..16]
+                                    )
+                                }
+                                CheckStatus::Fail => format!(
+                                    "Failed (report_data={rd_ok}, chain={}, uki_pin={in_static_pins})",
+                                    chain_res.err().unwrap_or("ok")
+                                ),
                             },
                         );
                     }
@@ -1317,20 +1997,58 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                     }
                     None => Err("missing_kt_position"),
                 };
-                let is_dedicated_entry = entry
-                    .get("dedicated_node")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || kind == "dedicated_node"
-                    || is_dedicated_node_host(subject);
-                let pin_ok = is_dedicated_entry
-                    || uki_pins
-                        .as_ref()
-                        .is_none_or(|pins| pins.contains(&parsed_rep.measurement_hex));
+                // Only treat `*.nodes.elektrine.*` as per-VM dedicated Compute hosts,
+                // downgrading unpinned dedicated hosts to Warn rather than blind Pass.
+                // Fleet nodes must match a profile-compatible ML-DSA-65 signed UKI pin.
+                let is_dedicated_entry = is_dedicated_node_host(subject);
+                let in_static_pins = uki_pins
+                    .as_ref()
+                    .is_some_and(|pins| pins.is_pinned_for_kind(kind, &parsed_rep.measurement_hex));
 
-                let mut kt_ok = true;
-                if let (Some((tree_size, root_b64, _)), Some(addr), Some(fp)) = (
-                    verified_kt_head.as_ref(),
+                let manifest_hash_ok = match (
+                    entry.get("manifest_json").and_then(Value::as_str),
+                    entry.get("manifest_fingerprint").and_then(Value::as_str),
+                ) {
+                    (Some(mj), Some(fp)) if !mj.is_empty() => {
+                        let expected_fp = format!("manifest:{}", sha256_hex(mj.as_bytes()));
+                        let fp_ok = fp.trim().eq_ignore_ascii_case(&expected_fp);
+                        let fields_ok = serde_json::from_str::<Value>(mj).ok().is_some_and(|m| {
+                            let m_pub = m
+                                .get("wg_public_key")
+                                .or_else(|| m.get("public_key"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let e_pub = entry.get("public_key").and_then(Value::as_str).unwrap_or("");
+                            let pub_ok = e_pub.is_empty() || m_pub == e_pub;
+                            let m_host = m
+                                .get("site_name")
+                                .or_else(|| m.get("hostname"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let host_ok = m_host.is_empty() || m_host == subject.trim().to_ascii_lowercase();
+                            let meas_ok = m
+                                .get("sev_snp_measurement")
+                                .and_then(Value::as_str)
+                                .is_none_or(|mm| mm.trim().eq_ignore_ascii_case(&parsed_rep.measurement_hex));
+                            let boot_ok = match (
+                                entry.get("boot_id").and_then(Value::as_str),
+                                m.get("boot_id").and_then(Value::as_str),
+                            ) {
+                                (Some(eb), Some(mb)) if !eb.is_empty() && !mb.is_empty() => eb == mb,
+                                _ => true,
+                            };
+                            pub_ok && host_ok && meas_ok && boot_ok
+                        });
+                        fp_ok && fields_ok
+                    }
+                    _ => false,
+                };
+
+                let mut kt_ok = false;
+                if let (Some((tree_size, root_b64)), Some(addr), Some(fp)) = (
+                    witnessed_kt_anchor.as_ref(),
                     entry.get("kt_address").and_then(Value::as_str),
                     entry.get("manifest_fingerprint").and_then(Value::as_str),
                 ) {
@@ -1344,6 +2062,9 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                             .ok()
                             .and_then(|pv| {
                                 let leaf = decode_b64_loose(pv.get("leaf")?.as_str()?)?;
+                                if !verify_kt_manifest_leaf(&leaf, addr, fp) {
+                                    return None;
+                                }
                                 let pos = pv.get("position")?.as_u64()?;
                                 let path: Vec<String> = pv
                                     .get("path")?
@@ -1360,7 +2081,7 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 }
 
                 match chain_res {
-                    Ok(cpu_gen) if rd_ok && pin_ok && kt_ok => add(
+                    Ok(cpu_gen) if rd_ok && manifest_hash_ok && kt_ok && in_static_pins => add(
                         &format!("hw-{kind}-{subject}"),
                         &title,
                         CheckStatus::Pass,
@@ -1369,11 +2090,22 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                             kt_pos.unwrap_or(0)
                         ),
                     ),
+                    Ok(cpu_gen) if rd_ok && manifest_hash_ok && kt_ok && is_dedicated_entry => add(
+                        &format!("hw-{kind}-{subject}"),
+                        &title,
+                        CheckStatus::Warn,
+                        format!(
+                            "AMD {cpu_gen} ARK→VCEK P-384 + REPORT_DATA + KT #{} · per-VM dedicated Compute measurement unpinned",
+                            kt_pos.unwrap_or(0)
+                        ),
+                    ),
                     Ok(_) => add(
                         &format!("hw-{kind}-{subject}"),
                         &title,
                         CheckStatus::Fail,
-                        format!("Failed (report_data={rd_ok}, uki_pin={pin_ok}, kt_inclusion={kt_ok})"),
+                        format!(
+                            "Failed (report_data={rd_ok}, uki_pin={in_static_pins}, manifest_hash={manifest_hash_ok}, kt_inclusion={kt_ok})"
+                        ),
                     ),
                     Err(e) => add(
                         &format!("hw-{kind}-{subject}"),
@@ -1394,134 +2126,231 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
     }
 
     // Monarch health
-    if let Ok((200, m_bytes)) = get_bytes(&client, &origin, "/health/monarch").await
-        && let Ok(m) = serde_json::from_slice::<Value>(&m_bytes)
-    {
-        let status_str = m.get("status").and_then(Value::as_str).unwrap_or("unknown");
-        let quorum = m.get("quorum_met").and_then(Value::as_bool).unwrap_or(false);
-        let unsealed = m.get("unsealed_nodes").and_then(Value::as_u64).unwrap_or(0);
-        let total = m.get("total_nodes").and_then(Value::as_u64).unwrap_or(0);
-        let sev = m.get("sev_snp_nodes").and_then(Value::as_u64).unwrap_or(0);
-        let status = if status_str == "unsealed" && quorum {
-            CheckStatus::Pass
-        } else if status_str == "not_configured" || status_str == "degraded" {
-            CheckStatus::Warn
-        } else {
-            CheckStatus::Fail
-        };
-        add(
+    match get_bytes(&client, &origin, "/health/monarch").await {
+        Ok((200, m_bytes)) => {
+            if let Ok(m) = serde_json::from_slice::<Value>(&m_bytes) {
+                let status_str = m.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                let quorum = m.get("quorum_met").and_then(Value::as_bool).unwrap_or(false);
+                let unsealed = m.get("unsealed_nodes").and_then(Value::as_u64).unwrap_or(0);
+                let total = m.get("total_nodes").and_then(Value::as_u64).unwrap_or(0);
+                let sev = m.get("sev_snp_nodes").and_then(Value::as_u64).unwrap_or(0);
+                let status = if status_str == "unsealed" && quorum {
+                    CheckStatus::Pass
+                } else if status_str == "not_configured" || status_str == "degraded" {
+                    CheckStatus::Warn
+                } else {
+                    CheckStatus::Fail
+                };
+                add(
+                    "monarch",
+                    "Monarch Key Servers",
+                    status,
+                    format!("{status_str} · {unsealed}/{total} unsealed · {sev} SEV-SNP"),
+                );
+            } else {
+                add("monarch", "Monarch Key Servers", CheckStatus::Fail, "Invalid JSON".into());
+            }
+        }
+        Ok((404, _)) => {}
+        Ok((code, _)) => add(
             "monarch",
             "Monarch Key Servers",
-            status,
-            format!("{status_str} · {unsealed}/{total} unsealed · {sev} SEV-SNP"),
-        );
+            CheckStatus::Fail,
+            format!("HTTP {code} fetching /health/monarch"),
+        ),
+        Err(e) => add(
+            "monarch",
+            "Monarch Key Servers",
+            CheckStatus::Fail,
+            format!("Failed to fetch /health/monarch ({e})"),
+        ),
     }
 
     // 7. Frontend Build Manifest & Continuity Manifest
-    if let Ok((200, b_bytes)) = get_bytes(&client, &origin, "/.well-known/elektrine-build.json").await
-        && let Ok(build) = serde_json::from_slice::<Value>(&b_bytes)
-    {
-        let expected_sha = build
-            .get("manifest_sha256")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .trim_start_matches("manifest:")
-            .to_ascii_lowercase();
-        let alg = build
-            .get("algorithm")
-            .and_then(Value::as_str)
-            .unwrap_or("sha384");
-        let mut sorted_assets = BTreeMap::new();
-        if let Some(obj) = build.get("assets").and_then(Value::as_object) {
-            for (k, v) in obj {
-                if let Some(s) = v.as_str() {
-                    sorted_assets.insert(k.clone(), s.to_string());
+    match get_bytes(&client, &origin, "/.well-known/elektrine-build.json").await {
+        Ok((200, b_bytes)) => {
+            if let Ok(build) = serde_json::from_slice::<Value>(&b_bytes) {
+                let expected_sha = build
+                    .get("manifest_sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches("manifest:")
+                    .to_ascii_lowercase();
+                let alg = build
+                    .get("algorithm")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sha384");
+                let mut sorted_assets = BTreeMap::new();
+                if let Some(obj) = build.get("assets").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            sorted_assets.insert(k.clone(), s.to_string());
+                        }
+                    }
                 }
-            }
-        }
-        let canon = serde_json::json!({
-            "algorithm": alg,
-            "assets": sorted_assets,
-            "format": "elektrine-frontend-manifest-v1",
-        });
-        let computed = serde_json::to_vec(&canon)
-            .map(|v| sha256_hex(&v))
-            .unwrap_or_default();
-        let hash_ok = !expected_sha.is_empty() && computed == expected_sha;
+                let canon = serde_json::json!({
+                    "algorithm": alg,
+                    "assets": sorted_assets,
+                    "format": "elektrine-frontend-manifest-v1",
+                });
+                let computed = serde_json::to_vec(&canon)
+                    .map(|v| sha256_hex(&v))
+                    .unwrap_or_default();
+                let hash_ok = !expected_sha.is_empty() && computed == expected_sha;
 
-        let mut ed_ok = false;
-        let mut pq_ok = false;
-        let mut has_pq = false;
-        if let Some(signed) = build.get("signed")
-            && let Some(manifest_str) = signed.get("manifest").and_then(Value::as_str)
-        {
-            if let Some(sig_b64) = signed.get("signature").and_then(Value::as_str) {
-                ed_ok = verify_ed25519_b64(
-                    DEFAULT_RELEASE_PUBKEY_B64,
-                    manifest_str.as_bytes(),
-                    sig_b64,
+                let mut signed_matches_assets = false;
+                let mut ed_ok = false;
+                let mut pq_ok = false;
+                let mut has_pq = false;
+                if let Some(signed) = build.get("signed")
+                    && let Some(manifest_str) = signed.get("manifest").and_then(Value::as_str)
+                {
+                    if let Ok(sm) = serde_json::from_str::<Value>(manifest_str) {
+                        let s_alg = sm.get("algorithm").and_then(Value::as_str).unwrap_or(alg);
+                        let mut s_assets = BTreeMap::new();
+                        if let Some(obj) = sm.get("assets").and_then(Value::as_object) {
+                            for (k, v) in obj {
+                                if let Some(s) = v.as_str() {
+                                    s_assets.insert(k.clone(), s.to_string());
+                                }
+                            }
+                        }
+                        let s_canon = serde_json::json!({
+                            "algorithm": s_alg,
+                            "assets": s_assets,
+                            "format": "elektrine-frontend-manifest-v1",
+                        });
+                        if let Ok(bytes) = serde_json::to_vec(&s_canon) {
+                            signed_matches_assets = sha256_hex(&bytes) == expected_sha;
+                        }
+                    }
+                    if let Some(sig_b64) = signed.get("signature").and_then(Value::as_str) {
+                        ed_ok = verify_ed25519_b64(
+                            DEFAULT_RELEASE_PUBKEY_B64,
+                            manifest_str.as_bytes(),
+                            sig_b64,
+                        );
+                    }
+                    if let Some(pq_b64) = signed.get("pq_signature").and_then(Value::as_str) {
+                        has_pq = true;
+                        pq_ok = decode_b64_loose(pq_b64).is_some_and(|sig| {
+                            verify_mldsa65_raw(manifest_str.as_bytes(), &sig, &release_pq_pub)
+                        });
+                    }
+                }
+                let ok = hash_ok && signed_matches_assets && ed_ok && (!has_pq || pq_ok);
+                add(
+                    "build-manifest",
+                    "Frontend Build Manifest (Offline Ed25519 + ML-DSA-65)",
+                    if ok {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    if ok {
+                        format!(
+                            "Canonical SHA-256 + offline Ed25519{} verified",
+                            if pq_ok { " + ML-DSA-65" } else { "" }
+                        )
+                    } else {
+                        format!(
+                            "Failed (hash={hash_ok}, signed_match={signed_matches_assets}, ed25519={ed_ok}, mldsa65={pq_ok})"
+                        )
+                    },
+                );
+            } else {
+                add(
+                    "build-manifest",
+                    "Frontend Build Manifest (Offline Ed25519 + ML-DSA-65)",
+                    CheckStatus::Fail,
+                    "Invalid JSON".into(),
                 );
             }
-            if let Some(pq_b64) = signed.get("pq_signature").and_then(Value::as_str) {
-                has_pq = true;
-                pq_ok = decode_b64_loose(pq_b64).is_some_and(|sig| {
-                    verify_mldsa65_raw(manifest_str.as_bytes(), &sig, &release_pq_pub)
-                });
-            }
         }
-        let ok = hash_ok && ed_ok && (!has_pq || pq_ok);
-        add(
+        Ok((code, _)) => add(
             "build-manifest",
             "Frontend Build Manifest (Offline Ed25519 + ML-DSA-65)",
-            if ok {
-                CheckStatus::Pass
-            } else if hash_ok {
-                CheckStatus::Warn
-            } else {
-                CheckStatus::Fail
-            },
-            if ok {
-                format!(
-                    "Canonical SHA-256 + offline Ed25519{} verified",
-                    if pq_ok { " + ML-DSA-65" } else { "" }
-                )
-            } else {
-                format!("hash={hash_ok}, ed25519={ed_ok}, mldsa65={pq_ok}")
-            },
-        );
+            CheckStatus::Fail,
+            format!("HTTP {code} fetching /.well-known/elektrine-build.json"),
+        ),
+        Err(e) => add(
+            "build-manifest",
+            "Frontend Build Manifest (Offline Ed25519 + ML-DSA-65)",
+            CheckStatus::Fail,
+            format!("Failed to fetch /.well-known/elektrine-build.json ({e})"),
+        ),
     }
 
-    if let Ok((200, c_bytes)) =
-        get_bytes(&client, &origin, "/.well-known/elektrine-continuity.json").await
-        && let Ok(cont) = serde_json::from_slice::<Value>(&c_bytes)
-    {
-        let signer = cont
-            .get("signed_by")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let sig = cont.get("ed25519_sig").and_then(Value::as_str).unwrap_or("");
-        let seq = cont.get("sequence").and_then(Value::as_u64).unwrap_or(0);
-        let payload_ok = canonical_payload_from_value(&cont)
-            .ok()
-            .is_some_and(|payload| {
-                trusted_ed_keys.contains(signer) && verify_ed25519_b64(signer, &payload, sig)
-            });
-        add(
+    match get_bytes(&client, &origin, "/.well-known/elektrine-continuity.json").await {
+        Ok((200, c_bytes)) => {
+            if let Ok(cont) = serde_json::from_slice::<Value>(&c_bytes) {
+                let signer = cont
+                    .get("signed_by")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let sig = cont.get("ed25519_sig").and_then(Value::as_str).unwrap_or("");
+                let seq = cont.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+                let now_secs = now_unix_secs();
+                let unexpired = cont
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .is_none_or(|exp| parse_rfc3339_unix(exp).is_some_and(|ts| ts > now_secs));
+                let payload_res = canonical_payload_from_value(&cont).ok();
+                let ed_ok = payload_res.as_deref().is_some_and(|payload| {
+                    trusted_ed_keys.contains(signer) && verify_ed25519_b64(signer, payload, sig)
+                });
+                let pq_ok = match cont.get("mldsa65_sig").and_then(Value::as_str) {
+                    Some(pq_b64) if !pq_b64.trim().is_empty() => {
+                        payload_res.as_deref().is_some_and(|payload| {
+                            decode_b64_loose(pq_b64).is_some_and(|sig_bytes| {
+                                verify_mldsa65_raw(payload, &sig_bytes, &release_pq_pub)
+                                    || canary_pq_pub
+                                        .as_deref()
+                                        .is_some_and(|pk| verify_mldsa65_raw(payload, &sig_bytes, pk))
+                            })
+                        })
+                    }
+                    _ => true,
+                };
+                let ok = ed_ok && pq_ok && unexpired;
+                add(
+                    "continuity",
+                    "Sovereign Continuity Manifest",
+                    if ok {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    if ok {
+                        format!("seq #{seq} · Ed25519 verified & unexpired")
+                    } else {
+                        format!("Failed (ed25519={ed_ok}, mldsa65={pq_ok}, unexpired={unexpired})")
+                    },
+                );
+            } else {
+                add(
+                    "continuity",
+                    "Sovereign Continuity Manifest",
+                    CheckStatus::Fail,
+                    "Invalid JSON".into(),
+                );
+            }
+        }
+        Ok((404, _)) => {}
+        Ok((code, _)) => add(
             "continuity",
             "Sovereign Continuity Manifest",
-            if payload_ok {
-                CheckStatus::Pass
-            } else {
-                CheckStatus::Fail
-            },
-            if payload_ok {
-                format!("seq #{seq} · Ed25519 verified against trusted key")
-            } else {
-                "Continuity manifest Ed25519 signature or signer key untrusted".into()
-            },
-        );
+            CheckStatus::Fail,
+            format!("HTTP {code} fetching /.well-known/elektrine-continuity.json"),
+        ),
+        Err(e) => add(
+            "continuity",
+            "Sovereign Continuity Manifest",
+            CheckStatus::Fail,
+            format!("Failed to fetch /.well-known/elektrine-continuity.json ({e})"),
+        ),
     }
 
     // 8. elektrined Release SHA256SUMS
@@ -1576,7 +2405,18 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
             CheckStatus::Warn,
             "No elektrined binaries published on this host (HTTP 404)".into(),
         ),
-        _ => {}
+        Ok((code, _)) => add(
+            "elektrined-sums",
+            "elektrined Release SHA256SUMS",
+            CheckStatus::Fail,
+            format!("HTTP {code} fetching /elektrined/SHA256SUMS"),
+        ),
+        Err(e) => add(
+            "elektrined-sums",
+            "elektrined Release SHA256SUMS",
+            CheckStatus::Fail,
+            format!("Failed to fetch /elektrined/SHA256SUMS ({e})"),
+        ),
     }
 
     let pass = checks.iter().filter(|c| c.status == CheckStatus::Pass).count();
@@ -1694,8 +2534,109 @@ mod tests {
         let expected = sha512_bytes(
             b"elektrine-dedicated-node-sev-snp-v1\0pub_b64_val\0a24ab0477d6f.nodes.elektrine.com\0boot-123\0abcdef0123456789",
         );
+        assert_eq!(cands.len(), 1);
         assert_eq!(cands[0], expected);
         assert!(is_dedicated_node_host("a24ab0477d6f.nodes.elektrine.com"));
         assert!(!is_dedicated_node_host("mx.elektrine.com"));
+    }
+
+    #[test]
+    fn uki_pins_enforce_profile_binding_and_kt_leaf_checks_digest() {
+        let m_edge = "a".repeat(96);
+        let m_mx = "b".repeat(96);
+        let pins = UkiPins::from_value(&serde_json::json!({
+            "measurements": [
+                { "profile": "edge", "measurement": m_edge },
+                { "profile": "mx", "measurement": m_mx }
+            ]
+        }));
+        assert!(pins.is_pinned_for_kind("edge_node", &m_edge));
+        assert!(!pins.is_pinned_for_kind("mta_relay", &m_edge));
+        assert!(pins.is_pinned_for_kind("mta_relay", &m_mx));
+        assert!(pins.is_pinned_for_kind("kt_witness", &m_mx));
+
+        let addr = "_edge-fra@elektrine.internal";
+        let fp_bytes = [0x42u8; 32];
+        let fp = format!("manifest:{}", hex_encode(&fp_bytes));
+        let mut leaf = Vec::with_capacity(75);
+        leaf.push(1);
+        let mut h = Sha256::new();
+        h.update(b"elektrine-kt:");
+        h.update(addr.as_bytes());
+        leaf.extend_from_slice(&h.finalize());
+        leaf.push(4);
+        leaf.push(32);
+        leaf.extend_from_slice(&fp_bytes);
+        leaf.extend_from_slice(&0u64.to_be_bytes());
+        assert!(verify_kt_manifest_leaf(&leaf, addr, &fp));
+        assert!(!verify_kt_manifest_leaf(&leaf, "_edge-other@elektrine.internal", &fp));
+        leaf[35] ^= 0xff;
+        assert!(!verify_kt_manifest_leaf(&leaf, addr, &fp));
+    }
+
+    #[test]
+    fn edge_node_report_data_rejects_v2_or_v1_downgrade_when_tls_present() {
+        let entry = serde_json::json!({
+            "kind": "edge_node",
+            "subject": "edge-fra",
+            "public_key": "pk",
+            "boot_id": "boot-1",
+            "ech_sha256": "1".repeat(64),
+            "ohttp_sha256": "2".repeat(64),
+            "tls_spki_sha256": "3".repeat(64)
+        });
+        let cands = expected_report_data_candidates(&entry);
+        assert_eq!(cands.len(), 1);
+        assert_ne!(cands[0], sha512_bytes(b"pk"));
+    }
+
+    #[tokio::test]
+    async fn l3_verify_rejects_invalid_server_url_oversized_response_and_cross_origin_redirect() {
+        use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+        use tokio::net::TcpListener;
+
+        // 1. Cleartext non-loopback server_url rejected via validate_server_url
+        let bad_cfg = Config {
+            server_url: "http://example.com".to_string(),
+            ..Config::default()
+        };
+        let url_err = run_transparency_audit(&bad_cfg).await.unwrap_err();
+        assert!(url_err.contains("cleartext http://"), "got: {url_err}");
+
+        // 2. Oversized body (> 4 MiB) rejected by bounded read, and cross-origin redirect blocked
+        let app = Router::new()
+            .route(
+                "/big",
+                get(|| async { (StatusCode::OK, vec![b'A'; MAX_VERIFY_RESPONSE_BYTES + 1024]) }),
+            )
+            .route(
+                "/redir",
+                get(|| async { Redirect::temporary("https://evil.example/payload") }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let origin = format!("http://{addr}");
+        let cfg = Config {
+            server_url: origin.clone(),
+            tor_enabled: false,
+            ..Config::default()
+        };
+        let validated = crate::client::validate_server_url(&cfg.server_url, false).unwrap();
+        let client = build_http_client(&cfg, &validated).unwrap();
+
+        let big_err = get_bytes(&client, &origin, "/big").await.unwrap_err();
+        assert!(big_err.contains("safety limit"), "got: {big_err}");
+
+        let redir_err = get_bytes(&client, &origin, "/redir").await.unwrap_err();
+        assert!(
+            redir_err.contains("cross-origin redirect blocked")
+                || redir_err.contains("redirect"),
+            "got: {redir_err}"
+        );
+        srv.abort();
     }
 }

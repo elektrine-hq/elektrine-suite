@@ -80,7 +80,11 @@ fn reset_webdav_auth_failures() {
     }
 }
 
-fn is_valid_webdav_destination_host(raw_dest: &str, expected_port: u16) -> bool {
+fn is_valid_webdav_destination_host(
+    raw_dest: &str,
+    expected_port: u16,
+    wireguard_bind_ip: Option<IpAddr>,
+) -> bool {
     let trimmed = raw_dest.trim();
     if trimmed.is_empty() || trimmed.starts_with("//") {
         return false;
@@ -94,17 +98,36 @@ fn is_valid_webdav_destination_host(raw_dest: &str, expected_port: u16) -> bool 
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let mut fake = HashMap::new();
     fake.insert("host".to_string(), authority.to_string());
-    is_allowed_loopback_host(&fake, expected_port)
+    crate::bridge_lease::is_allowed_host_for_listener(&fake, expected_port, wireguard_bind_ip)
 }
 
 pub async fn run_webdav_server(listener: TcpListener, vault: SharedVault) -> std::io::Result<()> {
-    let expected_port = listener.local_addr()?.port();
+    run_webdav_server_with_policy(listener, vault, false).await
+}
+
+pub async fn run_webdav_server_with_policy(
+    listener: TcpListener,
+    vault: SharedVault,
+    wireguard_bind_only: bool,
+) -> std::io::Result<()> {
+    let local_addr = listener.local_addr()?;
+    let bind_ip = local_addr.ip();
+    let expected_port = local_addr.port();
+    let wireguard_bind_ip = if wireguard_bind_only && !bind_ip.is_loopback() {
+        Some(bind_ip)
+    } else {
+        None
+    };
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
         MAX_CONCURRENT_WEBDAV_CONNECTIONS,
     ));
     loop {
         let (socket, peer) = listener.accept().await?;
-        if !peer.ip().is_loopback() {
+        if !crate::bridge_lease::is_peer_allowed_for_listener(
+            bind_ip,
+            peer.ip(),
+            wireguard_bind_only,
+        ) {
             drop(socket);
             continue;
         }
@@ -115,7 +138,13 @@ pub async fn run_webdav_server(listener: TcpListener, vault: SharedVault) -> std
         let vault_clone = vault.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_webdav_connection(socket, vault_clone, expected_port).await;
+            let _ = handle_webdav_connection(
+                socket,
+                vault_clone,
+                expected_port,
+                wireguard_bind_ip,
+            )
+            .await;
         });
     }
 }
@@ -124,6 +153,7 @@ async fn handle_webdav_connection(
     mut socket: TcpStream,
     vault: SharedVault,
     expected_port: u16,
+    wireguard_bind_ip: Option<IpAddr>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut read_buf = Vec::with_capacity(4096);
     let mut failed_auth_attempts: u32 = 0;
@@ -167,12 +197,16 @@ async fn handle_webdav_connection(
         let has_unread_body = head.is_chunked || head.content_length > 0;
         let precheck_keep_alive = keep_alive && !has_unread_body;
 
-        if !is_allowed_loopback_host(&head.headers, expected_port) {
+        if !crate::bridge_lease::is_allowed_host_for_listener(
+            &head.headers,
+            expected_port,
+            wireguard_bind_ip,
+        ) {
             write_http_response_keepalive(
                 &mut socket,
                 "421 Misdirected Request",
                 &[("Content-Type", "text/plain; charset=utf-8")],
-                b"Invalid Host header for loopback WebDAV listener.\n",
+                b"Invalid Host header for WebDAV listener.\n",
                 false,
             )
             .await?;
@@ -180,7 +214,11 @@ async fn handle_webdav_connection(
         }
 
         if let Some(origin) = head.headers.get("origin")
-            && !crate::http::is_allowed_loopback_origin(origin, expected_port)
+            && !crate::bridge_lease::is_allowed_origin_for_listener(
+                origin,
+                expected_port,
+                wireguard_bind_ip,
+            )
         {
             write_http_response_keepalive(
                 &mut socket,
@@ -374,6 +412,7 @@ async fn handle_webdav_connection(
             peer_ip,
             &vault,
             expected_port,
+            wireguard_bind_ip,
             req,
             keep_alive,
             &mut failed_auth_attempts,
@@ -394,17 +433,22 @@ async fn handle_single_webdav_request(
     peer_ip: IpAddr,
     vault: &SharedVault,
     expected_port: u16,
+    wireguard_bind_ip: Option<IpAddr>,
     req: HttpRequest,
     keep_alive: bool,
     failed_auth_attempts: &mut u32,
     pre_resolved: Option<(String, String, bool, Zeroizing<String>)>,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    if !is_allowed_loopback_host(&req.headers, expected_port) {
+    if !crate::bridge_lease::is_allowed_host_for_listener(
+        &req.headers,
+        expected_port,
+        wireguard_bind_ip,
+    ) {
         write_http_response_keepalive(
             socket,
             "421 Misdirected Request",
             &[("Content-Type", "text/plain; charset=utf-8")],
-            b"Invalid Host header for loopback WebDAV listener.\n",
+            b"Invalid Host header for WebDAV listener.\n",
             false,
         )
         .await?;
@@ -412,7 +456,11 @@ async fn handle_single_webdav_request(
     }
 
     if let Some(origin) = req.headers.get("origin")
-        && !crate::http::is_allowed_loopback_origin(origin, expected_port)
+        && !crate::bridge_lease::is_allowed_origin_for_listener(
+            origin,
+            expected_port,
+            wireguard_bind_ip,
+        )
     {
         write_http_response_keepalive(
             socket,
@@ -1140,7 +1188,7 @@ async fn handle_single_webdav_request(
                 .await?;
                 return Ok(keep_alive);
             };
-            if !is_valid_webdav_destination_host(raw_dest, expected_port) {
+            if !is_valid_webdav_destination_host(raw_dest, expected_port, wireguard_bind_ip) {
                 write_http_response_keepalive(
                     socket,
                     "403 Forbidden",

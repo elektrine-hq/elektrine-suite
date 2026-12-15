@@ -1228,43 +1228,54 @@ fn dispatch_command(
         }
         "openmls_init_identity" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let device_id = payload["device_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
             let ciphersuite = payload.get("ciphersuite").and_then(|v| v.as_str());
             let state_b64 = payload.get("state_b64").and_then(|v| v.as_str());
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session.openmls_mut(now).init_identity_with_seal(
                 device_id,
                 ciphersuite,
                 state_b64,
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_generate_key_package" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let device_id = payload["device_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session
                 .openmls_mut(now)
-                .generate_key_package_with_seal(device_id, seal_ctx.as_ref())?;
+                .generate_key_package_with_seal(device_id, Some(&seal_ctx))?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_create_group" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let device_id = payload["device_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
@@ -1273,23 +1284,25 @@ fn dispatch_command(
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
             let member_kps = parse_string_array(payload.get("member_key_packages_b64"));
             let pinned_keys = parse_optional_pinned_member_keys(payload)?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session.openmls_mut(now).create_group_with_options(
                 device_id,
                 group_id,
                 &member_kps,
                 pinned_keys.as_ref(),
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_join_welcome" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let welcome_b64 = payload["welcome_b64"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing welcome_b64".to_string()))?;
@@ -1299,23 +1312,25 @@ fn dispatch_command(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let pinned_keys = parse_optional_pinned_member_keys(payload)?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session.openmls_mut(now).join_welcome_with_options(
                 welcome_b64,
                 expected_group_id,
                 allow_classical,
                 pinned_keys.as_ref(),
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_commit_roster" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let device_id = payload["device_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
@@ -1329,11 +1344,6 @@ fn dispatch_command(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let pinned_keys = parse_optional_pinned_member_keys(payload)?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session.openmls_mut(now).commit_roster_full(
                 device_id,
                 group_id,
@@ -1341,13 +1351,20 @@ fn dispatch_command(
                 &remove_ids,
                 force_update,
                 pinned_keys.as_ref(),
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_stage_commit" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let device_id = payload["device_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
@@ -1361,11 +1378,6 @@ fn dispatch_command(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let pinned_keys = parse_optional_pinned_member_keys(payload)?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session.openmls_mut(now).stage_commit_roster(
                 device_id,
                 group_id,
@@ -1373,45 +1385,56 @@ fn dispatch_command(
                 &remove_ids,
                 force_update,
                 pinned_keys.as_ref(),
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_merge_pending_commit" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let group_id = payload["group_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session
                 .openmls_mut(now)
-                .merge_pending_commit_with_seal(group_id, seal_ctx.as_ref())?;
+                .merge_pending_commit_with_seal(group_id, Some(&seal_ctx))?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_clear_pending_commit" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let group_id = payload["group_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session
                 .openmls_mut(now)
-                .clear_pending_commit_with_seal(group_id, seal_ctx.as_ref())?;
+                .clear_pending_commit_with_seal(group_id, Some(&seal_ctx))?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_process_message" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let group_id = payload["group_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
@@ -1419,22 +1442,24 @@ fn dispatch_command(
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing message_b64".to_string()))?;
             let pinned_keys = parse_optional_pinned_member_keys(payload)?;
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session.openmls_mut(now).process_message_with_options(
                 group_id,
                 message_b64,
                 pinned_keys.as_ref(),
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_encrypt_application" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let device_id = payload["device_id"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
@@ -1442,37 +1467,41 @@ fn dispatch_command(
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
             let plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             let out = session.openmls_mut(now).encrypt_application_with_seal(
                 device_id,
                 group_id,
                 &plaintext,
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_export_state" => {
             session.touch(now);
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let state_b64 = session
                 .openmls_mut(now)
-                .export_snapshot_b64_with_seal(seal_ctx.as_ref())?;
+                .export_snapshot_b64_with_seal(Some(&seal_ctx))?;
             Ok(serde_json::json!({
                 "state_b64": state_b64,
-                "sealed": seal_ctx.is_some()
+                "sealed": true
             }))
         }
         "openmls_import_state" => {
             session.touch(now);
+            let unlocked = session.unlocked_session()?;
+            verify_optional_account_binding(payload, unlocked)?;
+            let (seal_key, seal_aad) = unlocked.derive_openmls_state_seal_key();
+            let seal_ctx = SnapshotSealContext {
+                key: &seal_key,
+                aad: seal_aad.as_slice(),
+            };
             let state_b64 = payload["state_b64"]
                 .as_str()
                 .ok_or_else(|| EnclaveError::InvalidPayload("Missing state_b64".to_string()))?;
@@ -1480,15 +1509,10 @@ fn dispatch_command(
                 .get("allow_classical")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let seal_mat = session.openmls_state_seal_material();
-            let seal_ctx = seal_mat.as_ref().map(|(k, aad)| SnapshotSealContext {
-                key: k,
-                aad: aad.as_slice(),
-            });
             session.openmls_mut(now).import_snapshot_b64_with_options(
                 state_b64,
                 allow_classical,
-                seal_ctx.as_ref(),
+                Some(&seal_ctx),
             )?;
             Ok(serde_json::json!({ "imported": true }))
         }
@@ -1577,12 +1601,20 @@ fn dispatch_command(
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
         "attested_rln_commit" => {
-            let secret_hex = payload
-                .get("secret_hex")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?;
-            let secret = elektrine_core::attested_rln::hex_to_fe4(secret_hex)
+            let secret_bytes = Zeroizing::new(
+                payload
+                    .get("secret_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?
+                    .as_bytes()
+                    .to_vec(),
+            );
+            let secret_hex = std::str::from_utf8(&secret_bytes)
                 .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
+            let secret: Zeroizing<[u64; 4]> = Zeroizing::new(
+                elektrine_core::attested_rln::hex_to_fe4(secret_hex)
+                    .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?,
+            );
             let commitment = elektrine_core::attested_rln::commit_identity(&secret);
             Ok(serde_json::json!({
                 "commitment_hex": elektrine_core::attested_rln::fe4_to_hex(&commitment),
@@ -1590,10 +1622,16 @@ fn dispatch_command(
             }))
         }
         "attested_rln_prove" => {
-            let secret_hex = payload
-                .get("secret_hex")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?;
+            let secret_bytes = Zeroizing::new(
+                payload
+                    .get("secret_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?
+                    .as_bytes()
+                    .to_vec(),
+            );
+            let secret_hex = std::str::from_utf8(&secret_bytes)
+                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
             let root_hex = payload
                 .get("merkle_root_hex")
                 .and_then(|v| v.as_str())
@@ -1624,8 +1662,10 @@ fn dispatch_command(
                 })
                 .unwrap_or_default();
 
-            let secret = elektrine_core::attested_rln::hex_to_fe4(secret_hex)
-                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
+            let secret: Zeroizing<[u64; 4]> = Zeroizing::new(
+                elektrine_core::attested_rln::hex_to_fe4(secret_hex)
+                    .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?,
+            );
             let merkle_root = elektrine_core::attested_rln::hex_to_fe4(root_hex)
                 .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid root_hex: {e}")))?;
             let mut siblings = Vec::with_capacity(sibling_hexes.len());
@@ -1638,14 +1678,16 @@ fn dispatch_command(
             }
             let scope = elektrine_core::attested_rln::derive_scope(domain, epoch, slot);
             let msg_m = elektrine_core::attested_rln::hash_message(message.as_bytes());
-            let witness = elektrine_core::attested_rln::RlnWitness {
-                secret,
+            let mut witness = elektrine_core::attested_rln::RlnWitness {
+                secret: *secret,
                 merkle_siblings: siblings,
                 merkle_path_bits: path_bits,
             };
-            let proof =
-                elektrine_core::attested_rln::prove_rln(&witness, &merkle_root, &scope, &msg_m)
-                    .map_err(|e| EnclaveError::InvalidPayload(format!("RLN prove failed: {e}")))?;
+            let proof_res =
+                elektrine_core::attested_rln::prove_rln(&witness, &merkle_root, &scope, &msg_m);
+            drop(Zeroizing::new(std::mem::take(&mut witness.secret)));
+            let proof = proof_res
+                .map_err(|e| EnclaveError::InvalidPayload(format!("RLN prove failed: {e}")))?;
             serde_json::to_value(&proof)
                 .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
         }
@@ -2207,5 +2249,113 @@ mod tests {
         assert_eq!(slash_res["data"]["slashed"], true);
         assert_eq!(slash_res["data"]["secret_hex"], secret_hex);
         assert_eq!(slash_res["data"]["commitment_hex"], commitment_hex);
+    }
+
+    #[test]
+    fn h14_openmls_rpc_handlers_reject_when_locked_and_enforce_account_binding() {
+        let mut session = EnclaveSession::new();
+        let locked_cmds = [
+            (
+                "openmls_init_identity",
+                serde_json::json!({ "device_id": "dev-locked" }),
+            ),
+            (
+                "openmls_generate_key_package",
+                serde_json::json!({ "device_id": "dev-locked" }),
+            ),
+            (
+                "openmls_create_group",
+                serde_json::json!({ "device_id": "dev-locked", "group_id": "g1" }),
+            ),
+            (
+                "openmls_join_welcome",
+                serde_json::json!({ "welcome_b64": "AAAA" }),
+            ),
+            (
+                "openmls_commit_roster",
+                serde_json::json!({ "device_id": "dev-locked", "group_id": "g1" }),
+            ),
+            (
+                "openmls_stage_commit",
+                serde_json::json!({ "device_id": "dev-locked", "group_id": "g1" }),
+            ),
+            (
+                "openmls_merge_pending_commit",
+                serde_json::json!({ "group_id": "g1" }),
+            ),
+            (
+                "openmls_clear_pending_commit",
+                serde_json::json!({ "group_id": "g1" }),
+            ),
+            (
+                "openmls_process_message",
+                serde_json::json!({ "group_id": "g1", "message_b64": "AAAA" }),
+            ),
+            (
+                "openmls_encrypt_application",
+                serde_json::json!({ "device_id": "dev-locked", "group_id": "g1", "plaintext": "hi" }),
+            ),
+            ("openmls_export_state", serde_json::json!({})),
+            (
+                "openmls_import_state",
+                serde_json::json!({ "state_b64": "AAAA" }),
+            ),
+        ];
+
+        for (cmd, payload) in locked_cmds {
+            let env = EnclaveRpcEnvelope {
+                id: format!("locked-{cmd}"),
+                cmd: cmd.to_string(),
+                payload,
+            };
+            let err = dispatch_command(&mut session, &env).unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                "EnclaveLocked",
+                "{cmd} must fail with EnclaveLocked when session is locked, got: {err:?}"
+            );
+        }
+
+        // Unlock for account A, verify openmls_export_state succeeds sealed, and rejects mismatched account_uuid.
+        let unlock_env = EnclaveRpcEnvelope {
+            id: "unlock-a".to_string(),
+            cmd: "unlock_raw".to_string(),
+            payload: serde_json::json!({
+                "account_uuid": "11111111-1111-4111-8111-111111111111",
+                "mvk": encode_base64(&[0x33u8; 32]),
+                "epoch": 1
+            }),
+        };
+        dispatch_command(&mut session, &unlock_env).unwrap();
+
+        let export_ok = dispatch_command(
+            &mut session,
+            &EnclaveRpcEnvelope {
+                id: "exp-ok".to_string(),
+                cmd: "openmls_export_state".to_string(),
+                payload: serde_json::json!({
+                    "account_uuid": "11111111-1111-4111-8111-111111111111"
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(export_ok["sealed"], true);
+
+        let mismatch_err = dispatch_command(
+            &mut session,
+            &EnclaveRpcEnvelope {
+                id: "exp-mismatch".to_string(),
+                cmd: "openmls_export_state".to_string(),
+                payload: serde_json::json!({
+                    "account_uuid": "22222222-2222-4222-8222-222222222222"
+                }),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_err.error_code(), "InvalidPayload");
+        assert!(
+            mismatch_err.to_string().to_ascii_lowercase().contains("account"),
+            "unexpected error: {mismatch_err}"
+        );
     }
 }

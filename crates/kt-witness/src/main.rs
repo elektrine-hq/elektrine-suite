@@ -2,8 +2,9 @@ use data_encoding::BASE64;
 use ed25519_dalek::SigningKey;
 use kt_witness::{
     AntiRollbackPolicy, WitnessConfig, WitnessRuntime, c2sp_key_id,
-    fetch_peer_floor_logs_with_retries, load_or_generate_key_file, parse_ed25519_seed_b64,
-    parse_min_tree_sizes_spec, parse_pinned_logs_spec, validate_c2sp_name,
+    fetch_peer_floor_logs_with_witness_keys, load_or_generate_key_file, missing_peer_floor_origins,
+    parse_ed25519_seed_b64, parse_min_tree_sizes_spec, parse_pinned_logs_spec, validate_c2sp_name,
+    validate_peer_floor_config, validate_peer_floor_coverage,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -19,12 +20,12 @@ fn usage() -> ! {
                             [--key-file <path>] [--state-file <path> | --ephemeral-state]\n                   \
                             [--log-origin <origin> --log-pubkey <b64> | --logs <origin|b64;...>]\n                   \
                             [--min-tree-size <size|origin=size;...>] [--require-existing-state]\n                   \
-                            [--peer-floor-urls <http://host:port/pubkey,...>] [--require-peer-floor]\n\n\
+                            [--peer-floor-urls <http://host:port/pubkey,...>] [--peer-pubkeys <name|b64;...>] [--require-peer-floor]\n\n\
          Env vars: KT_WITNESS_NAME, KT_WITNESS_LISTEN, KT_WITNESS_KEY_FILE,\n\
                    KT_WITNESS_PRIVATE_KEY, KT_WITNESS_STATE_FILE, KT_WITNESS_EPHEMERAL_STATE,\n\
                    KT_WITNESS_LOG_ORIGIN, KT_WITNESS_LOG_PUBKEY, KT_WITNESS_LOGS,\n\
                    KT_WITNESS_MIN_TREE_SIZE, KT_WITNESS_REQUIRE_EXISTING_STATE,\n\
-                   KT_WITNESS_PEER_FLOOR_URLS, KT_WITNESS_REQUIRE_PEER_FLOOR"
+                   KT_WITNESS_PEER_FLOOR_URLS, KT_WITNESS_PEER_PUBKEYS, KT_WITNESS_REQUIRE_PEER_FLOOR"
     );
     std::process::exit(2);
 }
@@ -419,33 +420,47 @@ async fn async_main() {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
-    if require_peer_floor && peer_floor_urls.is_empty() {
-        eprintln!(
-            "error: --require-peer-floor / KT_WITNESS_REQUIRE_PEER_FLOOR requires --peer-floor-urls / KT_WITNESS_PEER_FLOOR_URLS"
-        );
+    let pinned_peer_witnesses: BTreeMap<String, [u8; 32]> =
+        if let Some(raw_peers) = arg_value(serve_args, "--peer-pubkeys")
+            .or_else(|| std::env::var("KT_WITNESS_PEER_PUBKEYS").ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            parse_pinned_logs_spec(&raw_peers).unwrap_or_else(|e| {
+                eprintln!("error: invalid KT_WITNESS_PEER_PUBKEYS: {e}");
+                std::process::exit(1);
+            })
+        } else {
+            BTreeMap::new()
+        };
+
+    if let Err(err) =
+        validate_peer_floor_config(&peer_floor_urls, &pinned_peer_witnesses, require_peer_floor)
+    {
+        eprintln!("error: {err}");
         std::process::exit(1);
     }
 
     let peer_floor_logs = if peer_floor_urls.is_empty() {
         BTreeMap::new()
     } else {
-        let report = fetch_peer_floor_logs_with_retries(
+        let report = fetch_peer_floor_logs_with_witness_keys(
             &peer_floor_urls,
             &pinned_logs,
+            &pinned_peer_witnesses,
             std::time::Duration::from_secs(3),
             5,
             std::time::Duration::from_secs(1),
         )
         .await;
-        if report.responded_peers == 0 || (!pinned_logs.is_empty() && report.logs.is_empty()) {
-            if require_peer_floor {
-                eprintln!(
-                    "error: refusing startup: no peer witness returned verified anti-rollback floor entries (KT_WITNESS_REQUIRE_PEER_FLOOR enabled)"
-                );
-                std::process::exit(1);
-            }
+        if let Err(err) = validate_peer_floor_coverage(&pinned_logs, &report, require_peer_floor) {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        let missing = missing_peer_floor_origins(&pinned_logs, &report);
+        if report.responded_peers == 0 || !missing.is_empty() {
             eprintln!(
-                "warning: no peer witness returned verified anti-rollback floor entries; continuing without peer floor"
+                "warning: peer witness anti-rollback floor incomplete (responded_peers={}, missing={missing:?}); continuing without full peer floor",
+                report.responded_peers
             );
         }
         report.logs

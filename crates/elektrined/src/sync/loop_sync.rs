@@ -192,13 +192,16 @@ fn build_continuity_policy_for_sync(
     {
         policy = updated;
     }
-    if policy.trusted_ed25519_pubkeys.is_empty()
+    if (policy.trusted_ed25519_pubkeys.is_empty() || policy.trusted_pq_pubkeys.is_empty())
         && let Ok(Some(pinned)) = crate::crypto::continuity::load_pinned_continuity_state(vault_path)
     {
-        if let Ok(updated) = policy.clone().with_extra_ed25519_b64(&pinned.signed_by) {
+        if policy.trusted_ed25519_pubkeys.is_empty()
+            && let Ok(updated) = policy.clone().with_extra_ed25519_b64(&pinned.signed_by)
+        {
             policy = updated;
         }
-        if let Some(ref pq_pub) = pinned.pq_signed_by
+        if policy.trusted_pq_pubkeys.is_empty()
+            && let Some(ref pq_pub) = pinned.pq_signed_by
             && let Ok(updated) = policy.clone().with_extra_pq_b64(pq_pub)
         {
             policy = updated;
@@ -3052,5 +3055,67 @@ pub(super) fn email_revision_marker(
         Some(email_draft_revision_fingerprint(summary))
     } else {
         summary.updated_at.clone()
+    }
+}
+
+#[cfg(test)]
+mod m7_tests {
+    use super::*;
+    use crate::crypto::continuity::{
+        CONTINUITY_MANIFEST_VERSION, ContinuityManifest, ContinuityMirrors,
+        PersistedContinuityState, save_pinned_continuity_state,
+    };
+    use ml_dsa::{B32, ExpandedSigningKey, MlDsa65};
+
+    #[test]
+    fn m7_populates_trusted_pq_pubkeys_independently_when_ed25519_already_present() {
+        let mut rnd = [0u8; 8];
+        crate::crypto::b64::fill_csprng(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "elektrined-m7-loop-sync-{}",
+            data_encoding::HEXLOWER.encode(&rnd)
+        ));
+        let ed_sk = ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32]);
+        let ed_pub_b64 = BASE64_STANDARD.encode(ed_sk.verifying_key().as_bytes());
+        let pq_sk = ExpandedSigningKey::<MlDsa65>::from_seed(&B32::from([0x88u8; 32]));
+        let pq_pub_bytes = pq_sk.verifying_key().encode();
+        let pq_pub_b64 = BASE64_STANDARD.encode(pq_pub_bytes.as_slice());
+
+        let pinned = PersistedContinuityState {
+            manifest: ContinuityManifest {
+                version: CONTINUITY_MANIFEST_VERSION.to_string(),
+                sequence: 1,
+                issued_at: "2026-12-08T03:00:00Z".to_string(),
+                expires_at: "2027-01-07T03:00:00Z".to_string(),
+                primary_domain: "selfhosted.example".to_string(),
+                backup_domains: Vec::new(),
+                onion_hosts: Vec::new(),
+                i2p_hosts: Vec::new(),
+                pinned_edge_ips: Vec::new(),
+                dnssec_ds_pins: Vec::new(),
+                mirrors: ContinuityMirrors::default(),
+                signed_by: ed_pub_b64.clone(),
+                ed25519_sig: "AAAA".to_string(),
+                pq_signed_by: Some(pq_pub_b64.clone()),
+                mldsa65_sig: Some("BBBB".to_string()),
+            },
+            sequence: 1,
+            signed_by: ed_pub_b64.clone(),
+            pq_verified: true,
+            pq_signed_by: Some(pq_pub_b64),
+            payload_sha256: "a".repeat(64),
+            pinned_at_unix: 1_796_700_000,
+            verified_at_unix: 1_796_700_000,
+        };
+        save_pinned_continuity_state(&dir, &pinned).unwrap();
+
+        let client = ElektrineApiClient::new("http://127.0.0.1:4000");
+        // kt_pub_opt populates trusted_ed25519_pubkeys, so trusted_ed25519_pubkeys is non-empty,
+        // while trusted_pq_pubkeys starts empty for non-official hosts.
+        let policy = build_continuity_policy_for_sync(&client, &dir, Some(&ed_pub_b64));
+        assert!(!policy.trusted_ed25519_pubkeys.is_empty());
+        assert_eq!(policy.trusted_pq_pubkeys, vec![pq_pub_bytes.as_slice().to_vec()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

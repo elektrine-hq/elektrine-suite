@@ -1,7 +1,11 @@
+use elektrined::bridge_lease::{
+    BridgeLeaseStatus, LeaseMonitorState, LeasePollAction, MAX_LEASE_POLL_GRACE_ERRORS,
+    bind_listener_to_wireguard_iface, derive_lease_bound_bridge_password, fetch_bridge_lease,
+};
 use elektrined::config::{CliAction, Config};
 use elektrined::crypto::release_verify::verify_release_files_with_policy;
 use elektrined::http::derive_webdav_capability_token;
-use elektrined::imap::run_imap_server;
+use elektrined::imap::{run_imap_server, run_imap_server_with_policy};
 use elektrined::keychain::{
     DaemonRuntimeBinds, clear_daemon_runtime_binds, load_daemon_runtime_binds,
     load_or_create_bridge_password, save_daemon_runtime_binds,
@@ -10,7 +14,7 @@ use elektrined::service::{
     install_and_start_service_with_tor, mount_windows_webdav_drive, open_browser_url,
     service_status, uninstall_service, unmount_windows_webdav_drive, wake_windows_webclient,
 };
-use elektrined::smtp::run_smtp_server;
+use elektrined::smtp::{run_smtp_server, run_smtp_server_with_policy};
 use elektrined::sync::{
     DaemonSyncState, SrpLoginRequest, authenticate_remote_srp_bundle, run_autosync_loop,
     sync_daemon_once, try_restore_saved_session_with_opts,
@@ -20,13 +24,13 @@ use elektrined::ui::{
     request_mutual_ui_challenge_proof, request_ui_bootstrap_nonce, run_ui_server_with_state,
 };
 use elektrined::vault::VaultStore;
-use elektrined::webdav::run_webdav_server;
+use elektrined::webdav::{run_webdav_server, run_webdav_server_with_policy};
 use std::env;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 #[cfg(unix)]
 fn disable_core_dumps() {
@@ -248,12 +252,81 @@ async fn main() {
         CliAction::RunDaemon => {}
     }
 
+    let lease_shutdown = Arc::new(Notify::new());
+    let mut active_bridge_lease_secret = None;
+    let mut lease_handle = None;
+    if cfg.headless
+        && let (Some(lease_url), Some(api_key)) = (
+            cfg.bridge_lease_url.clone(),
+            cfg.bridge_node_api_key.clone(),
+        )
+    {
+        match fetch_bridge_lease(&lease_url, &api_key).await {
+            BridgeLeaseStatus::Unlocked {
+                lease_secret_b64, ..
+            } => {
+                active_bridge_lease_secret = Some(lease_secret_b64.clone());
+                let shutdown_notify = Arc::clone(&lease_shutdown);
+                lease_handle = Some(tokio::spawn(async move {
+                    let mut monitor =
+                        LeaseMonitorState::new(lease_secret_b64, MAX_LEASE_POLL_GRACE_ERRORS);
+                    let mut interval = tokio::time::interval(Duration::from_secs(60));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let status = fetch_bridge_lease(&lease_url, &api_key).await;
+                        match monitor.evaluate_poll(status) {
+                            LeasePollAction::Continue => {}
+                            LeasePollAction::ShutdownRevoked => {
+                                eprintln!(
+                                    "elektrined: bridge lease revoked by owner kill-switch; triggering graceful shutdown"
+                                );
+                                shutdown_notify.notify_one();
+                                break;
+                            }
+                            LeasePollAction::ShutdownRotated => {
+                                eprintln!(
+                                    "elektrined: bridge lease secret rotated; triggering graceful shutdown for re-key"
+                                );
+                                shutdown_notify.notify_one();
+                                break;
+                            }
+                            LeasePollAction::ShutdownGraceExhausted(reason) => {
+                                eprintln!(
+                                    "elektrined: bridge lease failed closed after {MAX_LEASE_POLL_GRACE_ERRORS} consecutive retryable errors ({reason}); triggering graceful shutdown"
+                                );
+                                shutdown_notify.notify_one();
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+            BridgeLeaseStatus::Locked => {
+                eprintln!(
+                    "elektrined: bridge lease is locked by owner kill-switch; staying locked"
+                );
+                cfg.zeroize_secrets();
+                std::process::exit(0);
+            }
+            BridgeLeaseStatus::RetryableError(reason) => {
+                eprintln!("elektrined: waiting for attested bridge lease ({reason})");
+                cfg.zeroize_secrets();
+                std::process::exit(1);
+            }
+        }
+    }
+
     if env::var("ELEKTRINE_BRIDGE_PASSWORD")
         .map(|s| s.trim().is_empty())
         .unwrap_or(true)
     {
         cfg.bridge_password =
             load_or_create_bridge_password(&cfg.vault_path, &cfg.bridge_password).into();
+    }
+    if let Some(lease_secret) = active_bridge_lease_secret {
+        cfg.bridge_password =
+            derive_lease_bound_bridge_password(&cfg.bridge_password, &lease_secret);
     }
 
     if !cfg.ui_bind_explicit && check_existing_elektrined(cfg.ui_bind, &cfg.vault_path).await {
@@ -273,20 +346,40 @@ async fn main() {
         eprintln!("Failed to bind Web UI listener ({}): {e}", cfg.ui_bind);
         std::process::exit(1);
     });
+    let wireguard_bind_only = cfg.wireguard_bind_only;
+    let wg_iface = cfg.wireguard_bind_iface.clone();
     let imap_listener = bind_protocol_listener(&mut cfg.imap_bind, "IMAP")
         .await
+        .and_then(|l| {
+            if wireguard_bind_only && !cfg.imap_bind.ip().is_loopback() {
+                bind_listener_to_wireguard_iface(&l, &wg_iface)?;
+            }
+            Ok(l)
+        })
         .unwrap_or_else(|e| {
             eprintln!("Failed to bind IMAP listener ({}): {e}", cfg.imap_bind);
             std::process::exit(1);
         });
     let smtp_listener = bind_protocol_listener(&mut cfg.smtp_bind, "SMTP")
         .await
+        .and_then(|l| {
+            if wireguard_bind_only && !cfg.smtp_bind.ip().is_loopback() {
+                bind_listener_to_wireguard_iface(&l, &wg_iface)?;
+            }
+            Ok(l)
+        })
         .unwrap_or_else(|e| {
             eprintln!("Failed to bind SMTP listener ({}): {e}", cfg.smtp_bind);
             std::process::exit(1);
         });
     let webdav_listener = bind_protocol_listener(&mut cfg.webdav_bind, "WebDAV")
         .await
+        .and_then(|l| {
+            if wireguard_bind_only && !cfg.webdav_bind.ip().is_loopback() {
+                bind_listener_to_wireguard_iface(&l, &wg_iface)?;
+            }
+            Ok(l)
+        })
         .unwrap_or_else(|e| {
             eprintln!("Failed to bind WebDAV listener ({}): {e}", cfg.webdav_bind);
             std::process::exit(1);
@@ -371,17 +464,17 @@ async fn main() {
 
     let v_imap = vault.clone();
     let imap_handle = tokio::spawn(async move {
-        let _ = run_imap_server(imap_listener, v_imap).await;
+        let _ = run_imap_server_with_policy(imap_listener, v_imap, wireguard_bind_only).await;
     });
 
     let v_smtp = vault.clone();
     let smtp_handle = tokio::spawn(async move {
-        let _ = run_smtp_server(smtp_listener, v_smtp).await;
+        let _ = run_smtp_server_with_policy(smtp_listener, v_smtp, wireguard_bind_only).await;
     });
 
     let v_webdav = vault.clone();
     let webdav_handle = tokio::spawn(async move {
-        let _ = run_webdav_server(webdav_listener, v_webdav).await;
+        let _ = run_webdav_server_with_policy(webdav_listener, v_webdav, wireguard_bind_only).await;
     });
 
     let ui_url = format!("http://{ui_addr}");
@@ -474,6 +567,7 @@ async fn main() {
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
+            _ = lease_shutdown.notified() => {}
             _ = async {
                 if let Some(ref mut s) = sigterm {
                     let _ = s.recv().await;
@@ -485,7 +579,10 @@ async fn main() {
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = lease_shutdown.notified() => {}
+        }
     }
 
     {
@@ -498,6 +595,10 @@ async fn main() {
             zeroize::Zeroize::zeroize(&mut tok);
         }
     }
+    {
+        let mut c = config_arc.write().await;
+        c.zeroize_secrets();
+    }
 
     ui_handle.abort();
     imap_handle.abort();
@@ -507,6 +608,9 @@ async fn main() {
         h.abort();
     }
     if let Some(h) = sync_handle {
+        h.abort();
+    }
+    if let Some(h) = lease_handle {
         h.abort();
     }
     clear_daemon_runtime_binds(&runtime_vault_path);

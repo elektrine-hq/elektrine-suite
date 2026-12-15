@@ -165,10 +165,23 @@ async fn read_bounded_smtp_line<R: AsyncBufReadExt + Unpin>(
 }
 
 pub async fn run_smtp_server(listener: TcpListener, vault: SharedVault) -> std::io::Result<()> {
+    run_smtp_server_with_policy(listener, vault, false).await
+}
+
+pub async fn run_smtp_server_with_policy(
+    listener: TcpListener,
+    vault: SharedVault,
+    wireguard_bind_only: bool,
+) -> std::io::Result<()> {
+    let bind_ip = listener.local_addr()?.ip();
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SMTP_CONNECTIONS));
     loop {
         let (socket, peer) = listener.accept().await?;
-        if !peer.ip().is_loopback() {
+        if !crate::bridge_lease::is_peer_allowed_for_listener(
+            bind_ip,
+            peer.ip(),
+            wireguard_bind_only,
+        ) {
             drop(socket);
             continue;
         }

@@ -179,6 +179,11 @@ pub struct Config {
     pub sync_interval_secs: u64,
     pub check_updates: bool,
     pub check_updates_explicit: bool,
+    pub headless: bool,
+    pub wireguard_bind_only: bool,
+    pub wireguard_bind_iface: String,
+    pub bridge_lease_url: Option<String>,
+    pub bridge_node_api_key: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for Config {
@@ -211,6 +216,14 @@ impl std::fmt::Debug for Config {
             .field("sync_interval_secs", &self.sync_interval_secs)
             .field("check_updates", &self.check_updates)
             .field("check_updates_explicit", &self.check_updates_explicit)
+            .field("headless", &self.headless)
+            .field("wireguard_bind_only", &self.wireguard_bind_only)
+            .field("wireguard_bind_iface", &self.wireguard_bind_iface)
+            .field("bridge_lease_url", &self.bridge_lease_url)
+            .field(
+                "bridge_node_api_key",
+                &self.bridge_node_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -224,6 +237,9 @@ fn generate_bridge_password() -> String {
 impl Config {
     pub fn zeroize_secrets(&mut self) {
         self.bridge_password.zeroize();
+        if let Some(ref mut api_key) = self.bridge_node_api_key {
+            api_key.zeroize();
+        }
     }
 
     /// Resolves effective KT verification settings for `target_url`.
@@ -323,6 +339,11 @@ impl Default for Config {
             sync_interval_secs: 30,
             check_updates: true,
             check_updates_explicit: false,
+            headless: false,
+            wireguard_bind_only: false,
+            wireguard_bind_iface: crate::bridge_lease::DEFAULT_WIRE_GUARD_IFACE.to_string(),
+            bridge_lease_url: None,
+            bridge_node_api_key: None,
         }
     }
 }
@@ -341,6 +362,36 @@ impl Config {
         let mut tor_proxy_set = false;
         let mut vault_path_explicit = false;
 
+        if let Ok(val) = env::var("MAIL_BRIDGE_BIND_MODE")
+            && val.trim().eq_ignore_ascii_case("wireguard_only")
+        {
+            cfg.wireguard_bind_only = true;
+        }
+        if let Ok(val) = env::var("MAIL_BRIDGE_WG_IFACE") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.wireguard_bind_iface = trimmed.to_string();
+            }
+        }
+        if let Ok(val) = env::var("MAIL_BRIDGE_LEASE_URL") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.bridge_lease_url = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(val) = env::var("NODE_API_KEY") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.bridge_node_api_key = Some(Zeroizing::new(trimmed.to_string()));
+            }
+        }
+        if let Ok(val) = env::var("ELEKTRINE_API_BASE_URL") {
+            let trimmed = val.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                cfg.server_url = trimmed.to_string();
+            }
+        }
+
         if let Ok(val) = env::var("ELEKTRINE_UI_BIND") {
             cfg.ui_bind = val
                 .parse()
@@ -354,31 +405,19 @@ impl Config {
             );
         }
         if let Ok(val) = env::var("ELEKTRINE_IMAP_BIND") {
-            let addr: SocketAddr = val
+            cfg.imap_bind = val
                 .parse()
                 .map_err(|e| format!("Invalid ELEKTRINE_IMAP_BIND: {e}"))?;
-            if !addr.ip().is_loopback() {
-                return Err("ELEKTRINE_IMAP_BIND must be a loopback address".into());
-            }
-            cfg.imap_bind = addr;
         }
         if let Ok(val) = env::var("ELEKTRINE_SMTP_BIND") {
-            let addr: SocketAddr = val
+            cfg.smtp_bind = val
                 .parse()
                 .map_err(|e| format!("Invalid ELEKTRINE_SMTP_BIND: {e}"))?;
-            if !addr.ip().is_loopback() {
-                return Err("ELEKTRINE_SMTP_BIND must be a loopback address".into());
-            }
-            cfg.smtp_bind = addr;
         }
         if let Ok(val) = env::var("ELEKTRINE_WEBDAV_BIND") {
-            let addr: SocketAddr = val
+            cfg.webdav_bind = val
                 .parse()
                 .map_err(|e| format!("Invalid ELEKTRINE_WEBDAV_BIND: {e}"))?;
-            if !addr.ip().is_loopback() {
-                return Err("ELEKTRINE_WEBDAV_BIND must be a loopback address".into());
-            }
-            cfg.webdav_bind = addr;
         }
         if let Ok(val) = env::var("ELEKTRINE_TOR_PROXY") {
             cfg.tor_proxy = val
@@ -522,13 +561,9 @@ impl Config {
                 "--imap-bind" => {
                     i += 1;
                     let addr_str = args.get(i).ok_or("--imap-bind requires a value")?;
-                    let addr: SocketAddr = addr_str
+                    cfg.imap_bind = addr_str
                         .parse()
                         .map_err(|e| format!("Invalid --imap-bind: {e}"))?;
-                    if !addr.ip().is_loopback() {
-                        return Err("--imap-bind must be a loopback address".into());
-                    }
-                    cfg.imap_bind = addr;
                 }
                 "--smtp-port" => {
                     i += 1;
@@ -541,13 +576,9 @@ impl Config {
                 "--smtp-bind" => {
                     i += 1;
                     let addr_str = args.get(i).ok_or("--smtp-bind requires a value")?;
-                    let addr: SocketAddr = addr_str
+                    cfg.smtp_bind = addr_str
                         .parse()
                         .map_err(|e| format!("Invalid --smtp-bind: {e}"))?;
-                    if !addr.ip().is_loopback() {
-                        return Err("--smtp-bind must be a loopback address".into());
-                    }
-                    cfg.smtp_bind = addr;
                 }
                 "--webdav-port" => {
                     i += 1;
@@ -560,13 +591,9 @@ impl Config {
                 "--webdav-bind" => {
                     i += 1;
                     let addr_str = args.get(i).ok_or("--webdav-bind requires a value")?;
-                    let addr: SocketAddr = addr_str
+                    cfg.webdav_bind = addr_str
                         .parse()
                         .map_err(|e| format!("Invalid --webdav-bind: {e}"))?;
-                    if !addr.ip().is_loopback() {
-                        return Err("--webdav-bind must be a loopback address".into());
-                    }
-                    cfg.webdav_bind = addr;
                 }
                 "--tor-proxy" => {
                     i += 1;
@@ -586,6 +613,12 @@ impl Config {
                 }
                 "--no-open" => {
                     cfg.open_browser = false;
+                }
+                "--headless" => {
+                    cfg.headless = true;
+                    cfg.open_browser = false;
+                    cfg.check_updates = false;
+                    cfg.check_updates_explicit = true;
                 }
                 "--no-update-check" => {
                     cfg.check_updates = false;
@@ -734,11 +767,43 @@ impl Config {
             );
         }
 
+        cfg.validate_bridge_bind_policy()?;
+
         if vault_path_explicit {
             cfg.apply_persisted_network_settings();
         }
 
         Ok(cfg)
+    }
+
+    pub fn validate_bridge_bind_policy(&self) -> Result<(), String> {
+        if self.wireguard_bind_only {
+            if !self.headless {
+                return Err(
+                    "MAIL_BRIDGE_BIND_MODE=wireguard_only is only permitted in --headless mode"
+                        .into(),
+                );
+            }
+            if !crate::bridge_lease::is_valid_wireguard_iface_name(&self.wireguard_bind_iface) {
+                return Err(format!(
+                    "Invalid MAIL_BRIDGE_WG_IFACE '{}': must be a valid network interface name",
+                    self.wireguard_bind_iface
+                ));
+            }
+        }
+        for (label, addr) in [
+            ("imap_bind", self.imap_bind),
+            ("smtp_bind", self.smtp_bind),
+            ("webdav_bind", self.webdav_bind),
+        ] {
+            if !addr.ip().is_loopback()
+                && !(self.wireguard_bind_only
+                    && crate::bridge_lease::is_allowed_wireguard_or_loopback_ip(addr.ip()))
+            {
+                return Err(format!("{label} must be a loopback address"));
+            }
+        }
+        Ok(())
     }
 
     pub fn apply_persisted_network_settings(&mut self) {
@@ -826,6 +891,10 @@ impl Config {
             }
             i += 1;
         }
+        if !cfg.tor_explicit && (cfg.tor_proxy_explicit || url_uses_privacy_host(&cfg.server_url)) {
+            cfg.tor_enabled = true;
+        }
+        crate::client::validate_server_url(&cfg.server_url, cfg.tor_enabled)?;
         if !url_uses_official_elektrine_host(&cfg.server_url) {
             cfg.trusted_kt_pubkey_b64 = None;
             cfg.trusted_kt_witnesses.clear();
@@ -1042,5 +1111,27 @@ mod tests {
             cleared.iter().all(|&b| b == 0),
             "expected bridge_password bytes to be zeroized, found: {cleared:?}"
         );
+    }
+
+    #[test]
+    fn m8_wireguard_bind_mode_requires_headless_and_valid_subnet() {
+        let mut non_headless = Config {
+            headless: false,
+            wireguard_bind_only: true,
+            imap_bind: "10.66.0.1:1143".parse().unwrap(),
+            ..Config::default()
+        };
+        let err = non_headless.validate_bridge_bind_policy().unwrap_err();
+        assert!(err.contains("--headless"), "got: {err}");
+
+        non_headless.headless = true;
+        assert!(non_headless.validate_bridge_bind_policy().is_ok());
+
+        non_headless.imap_bind = "192.168.1.5:1143".parse().unwrap();
+        assert!(non_headless.validate_bridge_bind_policy().is_err());
+
+        non_headless.imap_bind = "10.66.0.1:1143".parse().unwrap();
+        non_headless.wireguard_bind_iface = "-bad".to_string();
+        assert!(non_headless.validate_bridge_bind_policy().is_err());
     }
 }

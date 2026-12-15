@@ -65,6 +65,8 @@ pub const NUM_DEEP_TERMS: usize = TRACE_WIDTH * 2 + QUOTIENT_CHUNKS; // 67
 pub const MAX_TREE_SIZE: u64 = (1u64 << 60) - 1;
 pub const MAX_CONSISTENCY_PATH_LEN: usize = 62;
 pub const MAX_ORIGIN_LEN: usize = 256;
+pub const MAX_TRACE_PROOF_HASHES: usize = NUM_QUERIES * (LDE_LEN.trailing_zeros() as usize);
+pub const MAX_QUOTIENT_PROOF_HASHES: usize = NUM_QUERIES * (LDE_LEN.trailing_zeros() as usize);
 
 pub const DOMAIN_KT_SPONGE: u64 = 0x4B54_5350_4F4E_4745; // "KTSPONGE"
 
@@ -765,14 +767,26 @@ fn encode_hashes_b64(hashes: &[[u8; 32]]) -> String {
     BASE64.encode(&buf)
 }
 
-fn decode_hashes_b64(s: &str) -> Result<Vec<[u8; 32]>, &'static str> {
+fn max_b64_len_for_bytes(max_raw_bytes: usize) -> usize {
+    max_raw_bytes.div_ceil(3).saturating_mul(4)
+}
+
+fn decode_hashes_b64(s: &str, max_hashes: usize) -> Result<Vec<[u8; 32]>, &'static str> {
+    let trimmed = s.trim();
+    let max_raw_bytes = max_hashes.saturating_mul(32);
+    if trimmed.len() > max_b64_len_for_bytes(max_raw_bytes) {
+        return Err("merkle_proof_too_large");
+    }
     let raw = BASE64
-        .decode(s.trim().as_bytes())
+        .decode(trimmed.as_bytes())
         .map_err(|_| "invalid_base64")?;
     if !raw.len().is_multiple_of(32) {
         return Err("invalid_hash_batch_length");
     }
     let count = raw.len() / 32;
+    if count > max_hashes {
+        return Err("merkle_proof_too_large");
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let mut h = [0u8; 32];
@@ -791,10 +805,15 @@ fn encode_u64s_b64(vals: &[u64]) -> String {
 }
 
 fn decode_u64s_b64(s: &str, expected_count: usize) -> Result<Vec<u64>, &'static str> {
+    let trimmed = s.trim();
+    let expected_raw_bytes = expected_count.saturating_mul(8);
+    if trimmed.len() > max_b64_len_for_bytes(expected_raw_bytes) {
+        return Err("invalid_fe_batch_length");
+    }
     let raw = BASE64
-        .decode(s.trim().as_bytes())
+        .decode(trimmed.as_bytes())
         .map_err(|_| "invalid_base64")?;
-    if raw.len() != expected_count * 8 {
+    if raw.len() != expected_raw_bytes {
         return Err("invalid_fe_batch_length");
     }
     let mut out = Vec::with_capacity(expected_count);
@@ -1649,8 +1668,12 @@ pub struct KtStarkVerificationResult {
 }
 
 fn decode_b64_32(s: &str) -> Result<[u8; 32], &'static str> {
+    let trimmed = s.trim();
+    if trimmed.len() > max_b64_len_for_bytes(32) {
+        return Err("invalid_digest_length");
+    }
     let raw = BASE64
-        .decode(s.trim().as_bytes())
+        .decode(trimmed.as_bytes())
         .map_err(|_| "invalid_base64")?;
     if raw.len() != 32 {
         return Err("invalid_digest_length");
@@ -1719,6 +1742,11 @@ fn parse_fe4_strings(items: &[String]) -> Result<Fe4, &'static str> {
 // ---------------------------------------------------------------------------
 
 pub fn prove_kt_stark_transition(input: &KtTransitionInput) -> Result<KtStarkProof, EnclaveError> {
+    if input.consistency_path.len() > MAX_CONSISTENCY_PATH_LEN {
+        return Err(EnclaveError::InvalidPayload(format!(
+            "consistency_path exceeds maximum length ({MAX_CONSISTENCY_PATH_LEN})"
+        )));
+    }
     let old_root = decode_b64_32(&input.old_root)
         .map_err(|e| EnclaveError::InvalidPayload(format!("old_root: {e}")))?;
     let new_root = decode_b64_32(&input.new_root)
@@ -2155,6 +2183,10 @@ pub fn verify_kt_stark_transition(proof: &KtStarkProof) -> KtStarkVerificationRe
         }
     }
 
+    if proof.consistency_path.len() > MAX_CONSISTENCY_PATH_LEN {
+        return fail_result(proof, "consistency_path_too_long");
+    }
+
     let mut consistency_path = Vec::with_capacity(proof.consistency_path.len());
     for item in &proof.consistency_path {
         match decode_b64_32(item) {
@@ -2270,7 +2302,7 @@ pub fn verify_kt_stark_transition(proof: &KtStarkProof) -> KtStarkVerificationRe
         Ok(v) => v,
         Err(e) => return fail_result(proof, e),
     };
-    let trace_siblings = match decode_hashes_b64(&proof.trace_proof) {
+    let trace_siblings = match decode_hashes_b64(&proof.trace_proof, MAX_TRACE_PROOF_HASHES) {
         Ok(v) => v,
         Err(e) => return fail_result(proof, e),
     };
@@ -2291,7 +2323,8 @@ pub fn verify_kt_stark_transition(proof: &KtStarkProof) -> KtStarkVerificationRe
         Ok(v) => v,
         Err(e) => return fail_result(proof, e),
     };
-    let quotient_siblings = match decode_hashes_b64(&proof.quotient_proof) {
+    let quotient_siblings = match decode_hashes_b64(&proof.quotient_proof, MAX_QUOTIENT_PROOF_HASHES)
+    {
         Ok(v) => v,
         Err(e) => return fail_result(proof, e),
     };
@@ -2363,7 +2396,11 @@ pub fn verify_kt_stark_transition(proof: &KtStarkProof) -> KtStarkVerificationRe
             Ok(v) => v,
             Err(e) => return fail_result(proof, e),
         };
-        let fri_siblings = match decode_hashes_b64(&opening.proof) {
+        let max_fri_hashes = pair_indices
+            .len()
+            .saturating_mul(half.trailing_zeros() as usize)
+            .min(half);
+        let fri_siblings = match decode_hashes_b64(&opening.proof, max_fri_hashes) {
             Ok(v) => v,
             Err(e) => return fail_result(proof, e),
         };
@@ -3018,5 +3055,43 @@ mod tests {
         );
         assert_eq!(proof_a.pow_nonce, "1555");
         assert!(verify_kt_stark_transition(&proof_a).valid);
+    }
+
+    #[test]
+    fn l3_rejects_oversized_consistency_path_and_merkle_proofs_before_decoding() {
+        let input = build_transition(5, 19);
+        let valid_proof = prove_kt_stark_transition(&input).unwrap();
+
+        // 1. Oversized consistency_path in prover & verifier
+        let mut bad_input = input.clone();
+        bad_input.consistency_path = vec!["not-even-valid-base64!!!".to_string(); MAX_CONSISTENCY_PATH_LEN + 1];
+        assert!(prove_kt_stark_transition(&bad_input).is_err());
+
+        let mut bad_cp = valid_proof.clone();
+        bad_cp.consistency_path = vec!["not-even-valid-base64!!!".to_string(); MAX_CONSISTENCY_PATH_LEN + 1];
+        let cp_res = verify_kt_stark_transition(&bad_cp);
+        assert!(!cp_res.valid);
+        assert_eq!(cp_res.reason.as_deref(), Some("consistency_path_too_long"));
+
+        // 2. Oversized trace_proof rejected before decoding (even with invalid base64 chars)
+        let mut bad_trace = valid_proof.clone();
+        bad_trace.trace_proof = "!".repeat(max_b64_len_for_bytes(MAX_TRACE_PROOF_HASHES * 32) + 4);
+        let tr_res = verify_kt_stark_transition(&bad_trace);
+        assert!(!tr_res.valid);
+        assert_eq!(tr_res.reason.as_deref(), Some("merkle_proof_too_large"));
+
+        // 3. Oversized quotient_proof rejected before decoding
+        let mut bad_q = valid_proof.clone();
+        bad_q.quotient_proof = "!".repeat(max_b64_len_for_bytes(MAX_QUOTIENT_PROOF_HASHES * 32) + 4);
+        let q_res = verify_kt_stark_transition(&bad_q);
+        assert!(!q_res.valid);
+        assert_eq!(q_res.reason.as_deref(), Some("merkle_proof_too_large"));
+
+        // 4. Oversized fri_openings[0].proof rejected before decoding
+        let mut bad_fri = valid_proof.clone();
+        bad_fri.fri_openings[0].proof = "!".repeat(max_b64_len_for_bytes(LDE_LEN * 32) + 4);
+        let fri_res = verify_kt_stark_transition(&bad_fri);
+        assert!(!fri_res.valid);
+        assert_eq!(fri_res.reason.as_deref(), Some("merkle_proof_too_large"));
     }
 }
