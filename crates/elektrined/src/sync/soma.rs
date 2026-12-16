@@ -17,6 +17,7 @@ pub(super) fn seal_soma_meta_envelope(
                 "kind": kind,
                 "purpose": "elektrine-soma-meta",
                 "uid": uid.to_string(),
+                "v": 3,
             }),
             true,
         )
@@ -25,6 +26,7 @@ pub(super) fn seal_soma_meta_envelope(
             serde_json::json!({
                 "kind": kind,
                 "purpose": "elektrine-soma-meta",
+                "v": 3,
             }),
             false,
         )
@@ -1190,9 +1192,20 @@ pub(super) fn decrypt_soma_meta_envelope(
             candidate_aads.push(serde_json::json!({
                 "kind": expected_kind,
                 "purpose": "elektrine-soma-meta",
+                "uid": &uid_str,
+                "v": 3
+            }));
+            candidate_aads.push(serde_json::json!({
+                "kind": expected_kind,
+                "purpose": "elektrine-soma-meta",
                 "uid": &uid_str
             }));
             if !strictly_bound {
+                candidate_aads.push(serde_json::json!({
+                    "purpose": "elektrine-soma-meta",
+                    "uid": &uid_str,
+                    "v": 3
+                }));
                 candidate_aads.push(serde_json::json!({
                     "purpose": "soma-meta",
                     "uid": uid,
@@ -1205,6 +1218,11 @@ pub(super) fn decrypt_soma_meta_envelope(
             }
         }
         if !strictly_bound {
+            candidate_aads.push(serde_json::json!({
+                "kind": expected_kind,
+                "purpose": "elektrine-soma-meta",
+                "v": 3
+            }));
             candidate_aads.push(serde_json::json!({
                 "kind": expected_kind,
                 "purpose": "elektrine-soma-meta"

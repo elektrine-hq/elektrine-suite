@@ -4111,6 +4111,7 @@ async fn soma_api_tree_syncs_plaintext_and_nested_encrypted_files_reconciles_del
             "kind": "file",
             "purpose": "elektrine-soma-meta",
             "uid": user_id.to_string(),
+            "v": 3,
         });
         let opened_meta = envelope_v3_decrypt(&soma_key, &uploaded_env, &bound_file_aad)
             .expect("uploaded EKSOMA01 metadata must decrypt with uid+kind-bound browser AAD");
@@ -4118,6 +4119,7 @@ async fn soma_api_tree_syncs_plaintext_and_nested_encrypted_files_reconciles_del
             "kind": "folder",
             "purpose": "elektrine-soma-meta",
             "uid": user_id.to_string(),
+            "v": 3,
         });
         assert!(
             envelope_v3_decrypt(&soma_key, &uploaded_env, &wrong_kind_aad).is_err(),

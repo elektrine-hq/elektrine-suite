@@ -144,6 +144,7 @@ fn soma_chunked_roundtrip_and_browser_meta_aad_compat() {
         "kind": "file",
         "purpose": "elektrine-soma-meta",
         "uid": "42",
+        "v": 3,
     });
     let meta_env = envelope_v3_encrypt(&subkeys.soma_key, &meta_plain, &browser_aad, None).unwrap();
     let meta_val = serde_json::to_value(&meta_env).unwrap();
@@ -766,6 +767,19 @@ async fn high13_cross_context_aead_substitution_blocked_across_engram_soma_dav_m
         "file",
     )
     .unwrap();
+    // Verify seal_soma_meta_envelope binds canonical browser AAD with "v": 3.
+    let file_env_v3: EnvelopeV3 = serde_json::from_value(file_meta.clone()).unwrap();
+    let canonical_browser_aad = serde_json::json!({
+        "kind": "file",
+        "purpose": "elektrine-soma-meta",
+        "uid": "42",
+        "v": 3
+    });
+    assert!(
+        crate::crypto::envelope::envelope_v3_decrypt(&key, &file_env_v3, &canonical_browser_aad)
+            .is_ok(),
+        "seal_soma_meta_envelope must bind canonical browser AAD including v: 3"
+    );
     assert!(decrypt_soma_meta_envelope(&key, &file_meta, Some(42), "file").is_some());
     assert!(
         decrypt_soma_meta_envelope(&key, &file_meta, Some(42), "folder").is_none(),

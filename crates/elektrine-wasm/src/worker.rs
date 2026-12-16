@@ -1777,6 +1777,132 @@ fn dispatch_command(
                 "commitment_hex": elektrine_core::attested_rln::fe4_to_hex(&commitment)
             }))
         }
+        "epoch_chain_rotate" => {
+            use elektrine_core::epoch_chain::{
+                EPOCH_SECRET_RAW_LEN, IndependentEpochKeypair, wrap_epoch_secret,
+            };
+
+            let current_epoch_raw = payload
+                .get("current_epoch")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(1);
+            let current_epoch = KeyEpoch::new(current_epoch_raw)
+                .map_err(|_| EnclaveError::InvalidPayload("Invalid current_epoch".to_string()))?;
+            let next_epoch = current_epoch
+                .next()
+                .map_err(|_| EnclaveError::InvalidPayload("Epoch overflow".to_string()))?;
+
+            let prev_kp = if let Some(b64) = payload.get("current_secret_b64").and_then(|v| v.as_str()) {
+                let raw = Zeroizing::new(decode_base64(b64)?);
+                let arr: [u8; EPOCH_SECRET_RAW_LEN] = raw.as_slice().try_into().map_err(|_| {
+                    EnclaveError::InvalidPayload(format!(
+                        "current_secret_b64 must decode to {EPOCH_SECRET_RAW_LEN} bytes"
+                    ))
+                })?;
+                IndependentEpochKeypair::from_entropy(current_epoch, &arr)
+                    .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?
+            } else {
+                IndependentEpochKeypair::generate(current_epoch)
+                    .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?
+            };
+
+            let next_kp = IndependentEpochKeypair::generate(next_epoch)
+                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+
+            let link = wrap_epoch_secret(&prev_kp, &next_kp)
+                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+
+            let pub_json = serde_json::json!({
+                "format": "elektrine-pqkem-pubkey-v1",
+                "epoch": next_epoch.as_u8(),
+                "x25519_pub": encode_base64(&next_kp.public_bundle().x25519_pk),
+                "mlkem768_ek": encode_base64(&next_kp.public_bundle().mlkem768_ek)
+            })
+            .to_string();
+
+            Ok(serde_json::json!({
+                "prev_epoch": current_epoch.as_u8(),
+                "next_epoch": next_epoch.as_u8(),
+                "public_key": pub_json,
+                "next_secret_b64": encode_base64(next_kp.raw_secret_bytes()),
+                "wrapped_prev_link": {
+                    "prev_epoch": link.prev_epoch.as_u8(),
+                    "wrapped_by_epoch": link.wrapped_by_epoch.as_u8(),
+                    "sealed_secret_blob": encode_base64(&link.sealed_secret_blob)
+                }
+            }))
+        }
+        "epoch_chain_unwrap" => {
+            use elektrine_core::epoch_chain::{
+                EPOCH_SECRET_RAW_LEN, EpochKeyChain, IndependentEpochKeypair, WrappedEpochLink,
+            };
+
+            let current_epoch_raw = payload
+                .get("current_epoch")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing current_epoch".to_string()))?;
+            let target_epoch_raw = payload
+                .get("target_epoch")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing target_epoch".to_string()))?;
+            let cur_b64 = payload
+                .get("current_secret_b64")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| EnclaveError::InvalidPayload("Missing current_secret_b64".to_string()))?;
+            let cur_raw = Zeroizing::new(decode_base64(cur_b64)?);
+            let cur_arr: [u8; EPOCH_SECRET_RAW_LEN] = cur_raw.as_slice().try_into().map_err(|_| {
+                EnclaveError::InvalidPayload(format!(
+                    "current_secret_b64 must decode to {EPOCH_SECRET_RAW_LEN} bytes"
+                ))
+            })?;
+
+            let current_epoch = KeyEpoch::new(current_epoch_raw)
+                .map_err(|_| EnclaveError::InvalidPayload("Invalid current_epoch".to_string()))?;
+            let target_epoch = KeyEpoch::new(target_epoch_raw)
+                .map_err(|_| EnclaveError::InvalidPayload("Invalid target_epoch".to_string()))?;
+            let current_kp = IndependentEpochKeypair::from_entropy(current_epoch, &cur_arr)
+                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+
+            let mut links = Vec::new();
+            if let Some(arr) = payload.get("links").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let prev_ep = item
+                        .get("prev_epoch")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| EnclaveError::InvalidPayload("Invalid link prev_epoch".to_string()))?;
+                    let by_ep = item
+                        .get("wrapped_by_epoch")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| EnclaveError::InvalidPayload("Invalid link wrapped_by_epoch".to_string()))?;
+                    let blob_b64 = item
+                        .get("sealed_secret_blob")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| EnclaveError::InvalidPayload("Missing sealed_secret_blob".to_string()))?;
+                    links.push(WrappedEpochLink {
+                        prev_epoch: KeyEpoch::new(prev_ep)
+                            .map_err(|_| EnclaveError::InvalidPayload("Invalid link epoch".to_string()))?,
+                        wrapped_by_epoch: KeyEpoch::new(by_ep)
+                            .map_err(|_| EnclaveError::InvalidPayload("Invalid link epoch".to_string()))?,
+                        sealed_secret_blob: decode_base64(blob_b64)?,
+                    });
+                }
+            }
+
+            let chain = EpochKeyChain::from_parts(current_kp, links);
+            let recovered = chain
+                .unwrap_epoch(target_epoch)
+                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+            Ok(serde_json::json!({
+                "epoch": recovered.epoch().as_u8(),
+                "x25519_pub": encode_base64(&recovered.public_bundle().x25519_pk),
+                "mlkem768_ek": encode_base64(&recovered.public_bundle().mlkem768_ek)
+            }))
+        }
         unknown => Err(EnclaveError::UnknownCommand(unknown.to_string())),
     }
 }
@@ -2357,5 +2483,73 @@ mod tests {
             mismatch_err.to_string().to_ascii_lowercase().contains("account"),
             "unexpected error: {mismatch_err}"
         );
+    }
+
+    #[test]
+    fn epoch_chain_rotate_and_unwrap_rpc_roundtrip() {
+        let mut session = EnclaveSession::new();
+        let seed_e1 = encode_base64(&[0x19u8; 96]);
+
+        let rot12 = dispatch_command(
+            &mut session,
+            &EnclaveRpcEnvelope {
+                id: "rot-12".to_string(),
+                cmd: "epoch_chain_rotate".to_string(),
+                payload: serde_json::json!({
+                    "current_epoch": 1,
+                    "current_secret_b64": seed_e1
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(rot12["prev_epoch"], 1);
+        assert_eq!(rot12["next_epoch"], 2);
+
+        let rot23 = dispatch_command(
+            &mut session,
+            &EnclaveRpcEnvelope {
+                id: "rot-23".to_string(),
+                cmd: "epoch_chain_rotate".to_string(),
+                payload: serde_json::json!({
+                    "current_epoch": 2,
+                    "current_secret_b64": rot12["next_secret_b64"]
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(rot23["next_epoch"], 3);
+
+        // Unwrap epoch 1 from epoch 3 using the two wrapped links.
+        let unwr = dispatch_command(
+            &mut session,
+            &EnclaveRpcEnvelope {
+                id: "unwr-1".to_string(),
+                cmd: "epoch_chain_unwrap".to_string(),
+                payload: serde_json::json!({
+                    "current_epoch": 3,
+                    "current_secret_b64": rot23["next_secret_b64"],
+                    "target_epoch": 1,
+                    "links": [rot12["wrapped_prev_link"], rot23["wrapped_prev_link"]]
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(unwr["epoch"], 1);
+
+        // With link 1->2 pruned, unwrapping epoch 1 fails closed.
+        let pruned_err = dispatch_command(
+            &mut session,
+            &EnclaveRpcEnvelope {
+                id: "unwr-pruned".to_string(),
+                cmd: "epoch_chain_unwrap".to_string(),
+                payload: serde_json::json!({
+                    "current_epoch": 3,
+                    "current_secret_b64": rot23["next_secret_b64"],
+                    "target_epoch": 1,
+                    "links": [rot23["wrapped_prev_link"]]
+                }),
+            },
+        );
+        assert!(pruned_err.is_err());
     }
 }

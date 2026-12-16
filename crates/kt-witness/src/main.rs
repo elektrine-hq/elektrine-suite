@@ -492,6 +492,9 @@ async fn async_main() {
         rt.c2sp_verifier_key()
     );
 
+    let dns_cfg = kt_witness::dns_witness::DnsWitnessConfig::from_env();
+    kt_witness::spawn_dns_witness_loop(rt.clone(), dns_cfg);
+
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .unwrap_or_else(|e| {

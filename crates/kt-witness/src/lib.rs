@@ -1,3 +1,5 @@
+pub mod dns_witness;
+
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -143,6 +145,7 @@ pub struct WitnessRuntime {
     pub pinned_logs: BTreeMap<String, VerifyingKey>,
     pub state_file: Option<PathBuf>,
     pub state: Arc<RwLock<PersistedWitnessState>>,
+    pub dns_witness_obs: Arc<RwLock<Option<dns_witness::DnsWitnessObservation>>>,
     pub sev_snp_report_b64: Option<String>,
     pub min_tree_sizes: BTreeMap<String, u64>,
     add_checkpoint_semaphore: Arc<Semaphore>,
@@ -302,6 +305,7 @@ impl WitnessRuntime {
             pinned_logs,
             state_file: config.state_file.clone(),
             state: Arc::new(RwLock::new(initial_state)),
+            dns_witness_obs: Arc::new(RwLock::new(None)),
             sev_snp_report_b64,
             min_tree_sizes,
             add_checkpoint_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ADD_CHECKPOINT)),
@@ -421,6 +425,7 @@ pub fn build_router_with_timeout(runtime: Arc<WitnessRuntime>, req_timeout: Dura
         .route("/add-checkpoint", post(handle_add_checkpoint))
         .route("/pubkey", get(handle_pubkey))
         .route("/attestation", get(handle_attestation))
+        .route("/dns-witness", get(handle_dns_witness))
         .route("/healthz", get(handle_healthz))
         .layer(middleware::from_fn(
             move |req, next: middleware::Next| async move {
@@ -914,6 +919,65 @@ async fn handle_attestation(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoR
         "anti_rollback_floors": rt.min_tree_sizes,
         "logs": logs
     }))
+}
+
+async fn handle_dns_witness(State(rt): State<Arc<WitnessRuntime>>) -> impl IntoResponse {
+    let guard = rt.dns_witness_obs.read().await;
+    match guard.as_ref() {
+        Some(obs) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            )],
+            Json(serde_json::to_value(obs).unwrap_or_else(|_| serde_json::json!({}))),
+        )
+            .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "pending",
+                "witness_name": rt.witness_name,
+                "witness_pubkey_b64": rt.public_key_b64()
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub fn spawn_dns_witness_loop(rt: Arc<WitnessRuntime>, cfg: dns_witness::DnsWitnessConfig) {
+    if !cfg.enabled {
+        return;
+    }
+    let client = match dns_witness::build_dns_witness_http_client(cfg.timeout) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("warning: dns-witness disabled ({err})");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(cfg.interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let obs = dns_witness::run_dns_witness_sweep(
+                &client,
+                &cfg,
+                &rt.witness_name,
+                &rt.signing_key,
+            )
+            .await;
+            if obs.status == "alert" {
+                eprintln!(
+                    "ALERT: dns-witness '{}' detected mismatch for {}: {:?}",
+                    obs.witness_name, obs.domain, obs.alerts
+                );
+            }
+            let mut guard = rt.dns_witness_obs.write().await;
+            *guard = Some(obs);
+        }
+    });
 }
 
 async fn handle_add_checkpoint(
