@@ -10,14 +10,25 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
 use data_encoding::HEXLOWER;
-use serde::Deserialize;
+use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_BRIDGE_LEASE_RESPONSE_BYTES: usize = 16 * 1024;
 pub const MAX_LEASE_POLL_GRACE_ERRORS: u32 = 3;
 pub const DEFAULT_WIRE_GUARD_IFACE: &str = "wg0";
+pub const BRIDGE_LEASE_CONTEXT_PREFIX: &str = "elektrine-mail-bridge-lease-v1:";
+pub const BRIDGE_LEASE_HKDF_INFO: &[u8] = b"elektrine-mail-bridge-lease-key-v1";
+pub const BRIDGE_LEASE_BOX_VERSION: &str = "mail-bridge-lease-box-v1";
+pub const BRIDGE_UI_SETUP_TOKEN_DOMAIN: &[u8] = b"elektrined-wg-ui-setup-v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeLeaseStatus {
@@ -87,9 +98,29 @@ impl LeaseMonitorState {
 #[derive(Debug, Deserialize)]
 struct LeaseResponse {
     ok: bool,
+    #[serde(default)]
+    sealed: bool,
+    version: Option<String>,
+    server_x25519_public_key: Option<String>,
+    nonce: Option<String>,
+    ciphertext: Option<String>,
+    tag: Option<String>,
     lease_secret_b64: Option<String>,
     measurement: Option<String>,
     error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SealedLeasePlaintext {
+    lease_secret_b64: String,
+    measurement: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SealedLeaseRequest {
+    report_b64: String,
+    x25519_pubkey_b64: String,
+    nonce: String,
 }
 
 /// Validates a Linux WireGuard interface name (1..=15 ASCII alnum/`.`/`_`/`-`,
@@ -314,16 +345,262 @@ pub fn derive_lease_bound_bridge_password(
     Zeroizing::new(HEXLOWER.encode(&digest.as_bytes()[..16]))
 }
 
-/// Fetches the revocable bridge lease share from `lease_url` authenticated with
-/// the node's bearer token (`NODE_API_KEY`).
-pub async fn fetch_bridge_lease(lease_url: &str, bearer_token: &str) -> BridgeLeaseStatus {
-    fetch_bridge_lease_with_policy(lease_url, bearer_token, cfg!(not(test))).await
+/// Derives the WireGuard-only setup UI unlock token for a headless `mail_bridge`
+/// node from its active revocable `lease_secret_b64` via domain-separated SHA-256.
+/// Matches `Elektrine.Compute.mail_bridge_ui_setup_token/1`.
+pub fn derive_wireguard_ui_setup_token(lease_secret_b64: &str) -> Zeroizing<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(BRIDGE_UI_SETUP_TOKEN_DOMAIN);
+    hasher.update(lease_secret_b64.trim().as_bytes());
+    let digest = hasher.finalize();
+    Zeroizing::new(HEXLOWER.encode(&digest[..16]))
 }
 
+/// Extracts `<public_id>` from `.../api/compute/<public_id>/bridge-lease`.
+pub fn extract_node_public_id_from_lease_url(lease_url: &str) -> Option<String> {
+    let without_query = lease_url.trim().split(['?', '#']).next()?;
+    let trimmed = without_query.trim_end_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() >= 3 && segments[segments.len() - 1] == "bridge-lease" {
+        let candidate = segments[segments.len() - 2].trim();
+        if !candidate.is_empty() && segments[segments.len() - 3] == "compute" {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Builds the 64-byte AMD SEV-SNP `REPORT_DATA` binding for a sealed
+/// `mail_bridge` lease exchange. Matches `Elektrine.Compute.expected_bridge_lease_report_data/3`.
+pub fn expected_bridge_lease_report_data(
+    public_id: &str,
+    guest_x25519_pub_b64: &str,
+    nonce: &str,
+) -> [u8; 64] {
+    let context = format!(
+        "{BRIDGE_LEASE_CONTEXT_PREFIX}{}:{}:{}",
+        public_id.trim(),
+        guest_x25519_pub_b64.trim(),
+        nonce.trim()
+    );
+    Sha512::digest(context.as_bytes()).into()
+}
+
+/// Unseals a `mail-bridge-lease-box-v1` envelope encrypted to `guest_secret`.
+pub fn unseal_bridge_lease_box(
+    guest_secret: &X25519Secret,
+    guest_x25519_pub_b64: &str,
+    public_id: &str,
+    request_nonce: &str,
+    version: &str,
+    server_x25519_pubkey_b64: &str,
+    iv_b64: &str,
+    ciphertext_b64: &str,
+    tag_b64: &str,
+) -> Result<(Zeroizing<String>, Option<String>), String> {
+    if version.trim() != BRIDGE_LEASE_BOX_VERSION {
+        return Err(format!("unsupported sealed lease version: {version}"));
+    }
+
+    let server_pub_bytes = crate::crypto::b64::BASE64_STANDARD
+        .decode(server_x25519_pubkey_b64.trim().as_bytes())
+        .map_err(|_| "invalid server_x25519_public_key base64".to_string())?;
+    let server_pub_arr: [u8; 32] = server_pub_bytes
+        .try_into()
+        .map_err(|_| "server_x25519_public_key must be 32 bytes".to_string())?;
+    let server_pub = X25519PublicKey::from(server_pub_arr);
+
+    let shared = guest_secret.diffie_hellman(&server_pub);
+    let shared_bytes = Zeroizing::new(*shared.as_bytes());
+    if bool::from(shared_bytes.ct_eq(&[0u8; 32])) {
+        return Err("degenerate X25519 shared secret".to_string());
+    }
+
+    let iv_bytes = crate::crypto::b64::BASE64_STANDARD
+        .decode(iv_b64.trim().as_bytes())
+        .map_err(|_| "invalid sealed lease nonce base64".to_string())?;
+    let iv_arr: [u8; 12] = iv_bytes
+        .try_into()
+        .map_err(|_| "sealed lease nonce must be 12 bytes".to_string())?;
+    let ciphertext = crate::crypto::b64::BASE64_STANDARD
+        .decode(ciphertext_b64.trim().as_bytes())
+        .map_err(|_| "invalid sealed lease ciphertext base64".to_string())?;
+    let tag = crate::crypto::b64::BASE64_STANDARD
+        .decode(tag_b64.trim().as_bytes())
+        .map_err(|_| "invalid sealed lease tag base64".to_string())?;
+    if tag.len() != 16 {
+        return Err("sealed lease tag must be 16 bytes".to_string());
+    }
+
+    let context = format!(
+        "{BRIDGE_LEASE_CONTEXT_PREFIX}{}:{}:{}",
+        public_id.trim(),
+        guest_x25519_pub_b64.trim(),
+        request_nonce.trim()
+    );
+    let salt: [u8; 32] = Sha256::digest(context.as_bytes()).into();
+    let hk = Hkdf::<Sha256>::new(Some(&salt), &*shared_bytes);
+    let mut aes_key = Zeroizing::new([0u8; 32]);
+    hk.expand(BRIDGE_LEASE_HKDF_INFO, &mut *aes_key)
+        .map_err(|_| "HKDF expansion failed".to_string())?;
+
+    let mut combined = Zeroizing::new(Vec::with_capacity(ciphertext.len() + tag.len()));
+    combined.extend_from_slice(&ciphertext);
+    combined.extend_from_slice(&tag);
+
+    let cipher = Aes256Gcm::new_from_slice(&*aes_key)
+        .map_err(|_| "AES-256-GCM init failed".to_string())?;
+    let plaintext = cipher
+        .decrypt(
+            &Nonce::from(iv_arr),
+            Payload {
+                msg: combined.as_slice(),
+                aad: context.as_bytes(),
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| "failed to decrypt sealed bridge lease box".to_string())?;
+
+    let parsed: SealedLeasePlaintext = serde_json::from_slice(&plaintext)
+        .map_err(|e| format!("invalid sealed lease plaintext JSON: {e}"))?;
+    let secret = parsed.lease_secret_b64.trim().to_string();
+    if secret.is_empty() {
+        return Err("sealed lease plaintext missing lease_secret_b64".to_string());
+    }
+    Ok((Zeroizing::new(secret), parsed.measurement))
+}
+
+#[cfg(target_os = "linux")]
+fn read_sev_snp_report_b64(report_data: &[u8; 64]) -> Result<String, String> {
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    struct SnpReportReq {
+        user_data: [u8; 64],
+        vmpl: u32,
+        rsvd: [u8; 28],
+    }
+
+    #[repr(C)]
+    struct SnpReportResp {
+        data: [u8; 4000],
+    }
+
+    #[repr(C)]
+    struct SnpGuestRequestIoctl {
+        msg_version: u8,
+        req_data: u64,
+        resp_data: u64,
+        exitinfo2: u64,
+    }
+
+    unsafe extern "C" {
+        fn ioctl(
+            fd: core::ffi::c_int,
+            request: core::ffi::c_ulong,
+            ...
+        ) -> core::ffi::c_int;
+    }
+
+    const SNP_GET_REPORT: core::ffi::c_ulong = 0xC020_5300;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/sev-guest")
+        .map_err(|e| format!("failed to open /dev/sev-guest: {e}"))?;
+
+    let mut req = SnpReportReq {
+        user_data: *report_data,
+        vmpl: 0,
+        rsvd: [0u8; 28],
+    };
+    let mut resp = SnpReportResp { data: [0u8; 4000] };
+    let mut ioctl_arg = SnpGuestRequestIoctl {
+        msg_version: 1,
+        req_data: (&mut req as *mut SnpReportReq) as u64,
+        resp_data: (&mut resp as *mut SnpReportResp) as u64,
+        exitinfo2: 0,
+    };
+
+    // SAFETY: `ioctl_arg` points to stack-allocated POD structs sized per Linux `sev-guest` UAPI.
+    let rc = unsafe { ioctl(file.as_raw_fd(), SNP_GET_REPORT, &mut ioctl_arg) };
+    if rc != 0 {
+        return Err(format!(
+            "/dev/sev-guest SNP_GET_REPORT ioctl failed ({}, exitinfo2=0x{:x})",
+            std::io::Error::last_os_error(),
+            ioctl_arg.exitinfo2
+        ));
+    }
+
+    let status = u32::from_le_bytes(resp.data[0..4].try_into().unwrap_or([0; 4]));
+    let size = u32::from_le_bytes(resp.data[4..8].try_into().unwrap_or([0; 4])) as usize;
+    if status != 0 || !(1184..=3968).contains(&size) {
+        return Err(format!(
+            "/dev/sev-guest returned invalid report envelope (status={status}, size={size})"
+        ));
+    }
+    Ok(crate::crypto::b64::BASE64_STANDARD.encode(&resp.data[32..32 + 1184]))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_sev_snp_report_b64(_report_data: &[u8; 64]) -> Result<String, String> {
+    Err("/dev/sev-guest is only available on Linux AMD SEV-SNP guests".to_string())
+}
+
+/// Fetches the revocable bridge lease share from `lease_url` authenticated with
+/// the node's bearer token (`NODE_API_KEY`). When `/dev/sev-guest` is present,
+/// automatically performs a fresh SEV-SNP attested X25519 sealed exchange
+/// (`mail-bridge-lease-box-v1`) and fails closed if attestation or unsealing fails.
+pub async fn fetch_bridge_lease(lease_url: &str, bearer_token: &str) -> BridgeLeaseStatus {
+    let public_id = std::env::var("NODE_PUBLIC_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    fetch_bridge_lease_for_node(lease_url, bearer_token, public_id.as_deref()).await
+}
+
+pub async fn fetch_bridge_lease_for_node(
+    lease_url: &str,
+    bearer_token: &str,
+    node_public_id: Option<&str>,
+) -> BridgeLeaseStatus {
+    let sev_present = std::path::Path::new("/dev/sev-guest").exists();
+    if sev_present {
+        fetch_bridge_lease_with_policy_and_quote(
+            lease_url,
+            bearer_token,
+            node_public_id,
+            cfg!(not(test)),
+            Some(read_sev_snp_report_b64),
+        )
+        .await
+    } else {
+        fetch_bridge_lease_with_policy_and_quote(
+            lease_url,
+            bearer_token,
+            node_public_id,
+            cfg!(not(test)),
+            None,
+        )
+        .await
+    }
+}
+
+#[allow(dead_code)]
 async fn fetch_bridge_lease_with_policy(
     lease_url: &str,
     bearer_token: &str,
     https_only: bool,
+) -> BridgeLeaseStatus {
+    fetch_bridge_lease_with_policy_and_quote(lease_url, bearer_token, None, https_only, None).await
+}
+
+async fn fetch_bridge_lease_with_policy_and_quote(
+    lease_url: &str,
+    bearer_token: &str,
+    node_public_id: Option<&str>,
+    https_only: bool,
+    quote_provider: Option<fn(&[u8; 64]) -> Result<String, String>>,
 ) -> BridgeLeaseStatus {
     let trimmed_url = lease_url.trim();
     if trimmed_url.is_empty() || bearer_token.trim().is_empty() {
@@ -344,13 +621,68 @@ async fn fetch_bridge_lease_with_policy(
         }
     };
 
-    let resp = match client
+    struct SealedExchangeState {
+        guest_secret: X25519Secret,
+        guest_pub_b64: String,
+        public_id: String,
+        nonce: String,
+    }
+
+    let mut req_builder = client
         .post(trimmed_url)
         .header("Authorization", format!("Bearer {}", bearer_token.trim()))
-        .header("Accept", "application/json")
-        .send()
-        .await
-    {
+        .header("Accept", "application/json");
+
+    let sealed_state = if let Some(provider) = quote_provider {
+        let Some(public_id) = node_public_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| extract_node_public_id_from_lease_url(trimmed_url))
+        else {
+            return BridgeLeaseStatus::RetryableError(
+                "missing NODE_PUBLIC_ID for attested sealed bridge lease exchange".into(),
+            );
+        };
+
+        let mut sk_bytes = Zeroizing::new([0u8; 32]);
+        crate::crypto::b64::fill_csprng(&mut *sk_bytes);
+        let guest_secret = X25519Secret::from(*sk_bytes);
+        let guest_pub = X25519PublicKey::from(&guest_secret);
+        let guest_pub_b64 = crate::crypto::b64::BASE64_STANDARD.encode(guest_pub.as_bytes());
+
+        let mut nonce_bytes = [0u8; 32];
+        crate::crypto::b64::fill_csprng(&mut nonce_bytes);
+        let nonce = HEXLOWER.encode(&nonce_bytes);
+        nonce_bytes.zeroize();
+
+        let report_data = expected_bridge_lease_report_data(&public_id, &guest_pub_b64, &nonce);
+        let report_b64 = match provider(&report_data) {
+            Ok(r) => r,
+            Err(e) => {
+                return BridgeLeaseStatus::RetryableError(format!(
+                    "SEV-SNP attestation quote failed: {e}"
+                ));
+            }
+        };
+
+        req_builder = req_builder.json(&SealedLeaseRequest {
+            report_b64,
+            x25519_pubkey_b64: guest_pub_b64.clone(),
+            nonce: nonce.clone(),
+        });
+
+        Some(SealedExchangeState {
+            guest_secret,
+            guest_pub_b64,
+            public_id,
+            nonce,
+        })
+    } else {
+        None
+    };
+
+    let resp = match req_builder.send().await {
         Ok(r) => r,
         Err(e) => return BridgeLeaseStatus::RetryableError(format!("lease request failed: {e}")),
     };
@@ -372,13 +704,53 @@ async fn fetch_bridge_lease_with_policy(
         };
 
     match serde_json::from_slice::<LeaseResponse>(&raw_bytes) {
-        Ok(body) if body.ok => match body.lease_secret_b64 {
-            Some(sec) if !sec.trim().is_empty() => BridgeLeaseStatus::Unlocked {
-                lease_secret_b64: Zeroizing::new(sec),
-                measurement: body.measurement,
-            },
-            _ => BridgeLeaseStatus::Locked,
-        },
+        Ok(body) if body.ok => {
+            if let Some(exchange) = sealed_state {
+                if !body.sealed {
+                    return BridgeLeaseStatus::RetryableError(
+                        "control plane returned unsealed lease for an attested SEV-SNP request"
+                            .into(),
+                    );
+                }
+                let (Some(version), Some(srv_pk), Some(iv), Some(ct), Some(tag)) = (
+                    body.version.as_deref(),
+                    body.server_x25519_public_key.as_deref(),
+                    body.nonce.as_deref(),
+                    body.ciphertext.as_deref(),
+                    body.tag.as_deref(),
+                ) else {
+                    return BridgeLeaseStatus::RetryableError(
+                        "sealed bridge lease response missing envelope fields".into(),
+                    );
+                };
+
+                match unseal_bridge_lease_box(
+                    &exchange.guest_secret,
+                    &exchange.guest_pub_b64,
+                    &exchange.public_id,
+                    &exchange.nonce,
+                    version,
+                    srv_pk,
+                    iv,
+                    ct,
+                    tag,
+                ) {
+                    Ok((lease_secret_b64, measurement)) => BridgeLeaseStatus::Unlocked {
+                        lease_secret_b64,
+                        measurement: measurement.or(body.measurement),
+                    },
+                    Err(e) => BridgeLeaseStatus::RetryableError(e),
+                }
+            } else {
+                match body.lease_secret_b64 {
+                    Some(sec) if !sec.trim().is_empty() => BridgeLeaseStatus::Unlocked {
+                        lease_secret_b64: Zeroizing::new(sec),
+                        measurement: body.measurement,
+                    },
+                    _ => BridgeLeaseStatus::Locked,
+                }
+            }
+        }
         Ok(body) if body.error.as_deref() == Some("bridge_locked") => BridgeLeaseStatus::Locked,
         Ok(body) => BridgeLeaseStatus::RetryableError(
             body.error.unwrap_or_else(|| "lease rejected".to_string()),
@@ -601,6 +973,143 @@ mod tests {
         assert_eq!(k1.len(), 32);
         assert_ne!(&*k1, &*k2);
         assert_eq!(k1, derive_lease_bound_bridge_password("base-pw", "lease-a"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sealed_bridge_lease_roundtrip_and_unsealed_downgrade_rejection() {
+        let app = Router::new()
+            .route(
+                "/api/compute/{public_id}/bridge-lease",
+                post(
+                    |axum::extract::Path(public_id): axum::extract::Path<String>,
+                     Json(req): Json<serde_json::Value>| async move {
+                        let guest_pub_b64 = req["x25519_pubkey_b64"].as_str().unwrap();
+                        let nonce = req["nonce"].as_str().unwrap();
+                        let report_b64 = req["report_b64"].as_str().unwrap();
+                        let expected_rd =
+                            expected_bridge_lease_report_data(&public_id, guest_pub_b64, nonce);
+                        let expected_report =
+                            crate::crypto::b64::BASE64_STANDARD.encode(expected_rd);
+                        assert_eq!(report_b64, expected_report);
+
+                        let guest_pub_raw: [u8; 32] = crate::crypto::b64::BASE64_STANDARD
+                            .decode(guest_pub_b64.as_bytes())
+                            .unwrap()
+                            .try_into()
+                            .unwrap();
+                        let server_secret = X25519Secret::from([0x42u8; 32]);
+                        let server_pub = X25519PublicKey::from(&server_secret);
+                        let shared = server_secret
+                            .diffie_hellman(&X25519PublicKey::from(guest_pub_raw));
+                        let context = format!(
+                            "{BRIDGE_LEASE_CONTEXT_PREFIX}{public_id}:{guest_pub_b64}:{nonce}"
+                        );
+                        let salt: [u8; 32] = Sha256::digest(context.as_bytes()).into();
+                        let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+                        let mut aes_key = [0u8; 32];
+                        hk.expand(BRIDGE_LEASE_HKDF_INFO, &mut aes_key).unwrap();
+                        let iv = [0x11u8; 12];
+                        let plaintext = serde_json::to_vec(&serde_json::json!({
+                            "lease_secret_b64": "c2VhbGVkLWxlYXNlLXNlY3JldC0xMjM0NTY3ODkwMTI=",
+                            "measurement": "cafebabe"
+                        }))
+                        .unwrap();
+                        let cipher = Aes256Gcm::new_from_slice(&aes_key).unwrap();
+                        let ct_and_tag = cipher
+                            .encrypt(
+                                &Nonce::from(iv),
+                                Payload {
+                                    msg: plaintext.as_slice(),
+                                    aad: context.as_bytes(),
+                                },
+                            )
+                            .unwrap();
+                        let split = ct_and_tag.len() - 16;
+
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "sealed": true,
+                                "version": BRIDGE_LEASE_BOX_VERSION,
+                                "server_x25519_public_key": crate::crypto::b64::BASE64_STANDARD.encode(server_pub.as_bytes()),
+                                "nonce": crate::crypto::b64::BASE64_STANDARD.encode(iv),
+                                "ciphertext": crate::crypto::b64::BASE64_STANDARD.encode(&ct_and_tag[..split]),
+                                "tag": crate::crypto::b64::BASE64_STANDARD.encode(&ct_and_tag[split..]),
+                                "measurement": "cafebabe"
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/api/compute/{public_id}/bridge-lease-unsealed",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "lease_secret_b64": "plain-downgrade"
+                        })),
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        fn fake_quote(rd: &[u8; 64]) -> Result<String, String> {
+            Ok(crate::crypto::b64::BASE64_STANDARD.encode(rd))
+        }
+
+        let res = fetch_bridge_lease_with_policy_and_quote(
+            &format!("http://{addr}/api/compute/nod_sealed123/bridge-lease"),
+            "node-tok",
+            None,
+            false,
+            Some(fake_quote),
+        )
+        .await;
+        assert_eq!(
+            res,
+            BridgeLeaseStatus::Unlocked {
+                lease_secret_b64: Zeroizing::new(
+                    "c2VhbGVkLWxlYXNlLXNlY3JldC0xMjM0NTY3ODkwMTI=".to_string()
+                ),
+                measurement: Some("cafebabe".to_string()),
+            }
+        );
+
+        // Attested request must reject unsealed downgrade responses
+        let downgraded = fetch_bridge_lease_with_policy_and_quote(
+            &format!("http://{addr}/api/compute/nod_sealed123/bridge-lease-unsealed"),
+            "node-tok",
+            Some("nod_sealed123"),
+            false,
+            Some(fake_quote),
+        )
+        .await;
+        assert!(
+            matches!(downgraded, BridgeLeaseStatus::RetryableError(ref m) if m.contains("unsealed")),
+            "expected downgrade rejection, got {downgraded:?}"
+        );
+
+        assert_eq!(
+            extract_node_public_id_from_lease_url(
+                "https://elektrine.com/api/compute/nod_abc123/bridge-lease"
+            )
+            .as_deref(),
+            Some("nod_abc123")
+        );
+        let tok_a = derive_wireguard_ui_setup_token("lease-secret-1");
+        let tok_b = derive_wireguard_ui_setup_token("lease-secret-2");
+        assert_eq!(tok_a.len(), 32);
+        assert_ne!(&*tok_a, &*tok_b);
+
         srv.abort();
     }
 }

@@ -184,6 +184,8 @@ pub struct Config {
     pub wireguard_bind_iface: String,
     pub bridge_lease_url: Option<String>,
     pub bridge_node_api_key: Option<Zeroizing<String>>,
+    pub bridge_node_public_id: Option<String>,
+    pub bridge_ui_setup_token: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for Config {
@@ -224,6 +226,11 @@ impl std::fmt::Debug for Config {
                 "bridge_node_api_key",
                 &self.bridge_node_api_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("bridge_node_public_id", &self.bridge_node_public_id)
+            .field(
+                "bridge_ui_setup_token",
+                &self.bridge_ui_setup_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -239,6 +246,9 @@ impl Config {
         self.bridge_password.zeroize();
         if let Some(ref mut api_key) = self.bridge_node_api_key {
             api_key.zeroize();
+        }
+        if let Some(ref mut tok) = self.bridge_ui_setup_token {
+            tok.zeroize();
         }
     }
 
@@ -344,6 +354,8 @@ impl Default for Config {
             wireguard_bind_iface: crate::bridge_lease::DEFAULT_WIRE_GUARD_IFACE.to_string(),
             bridge_lease_url: None,
             bridge_node_api_key: None,
+            bridge_node_public_id: None,
+            bridge_ui_setup_token: None,
         }
     }
 }
@@ -383,6 +395,12 @@ impl Config {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 cfg.bridge_node_api_key = Some(Zeroizing::new(trimmed.to_string()));
+            }
+        }
+        if let Ok(val) = env::var("NODE_PUBLIC_ID") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cfg.bridge_node_public_id = Some(trimmed.to_string());
             }
         }
         if let Ok(val) = env::var("ELEKTRINE_API_BASE_URL") {
@@ -760,9 +778,12 @@ impl Config {
             }
         }
 
-        if !cfg.ui_bind.ip().is_loopback() && !cfg.allow_non_loopback_ui {
+        let ui_allowed_via_wg = cfg.wireguard_bind_only
+            && cfg.headless
+            && crate::bridge_lease::is_allowed_wireguard_or_loopback_ip(cfg.ui_bind.ip());
+        if !cfg.ui_bind.ip().is_loopback() && !cfg.allow_non_loopback_ui && !ui_allowed_via_wg {
             return Err(
-                "ui_bind must be a loopback address unless --allow-remote-ui or ELEKTRINE_UI_ALLOW_REMOTE=1 is set"
+                "ui_bind must be a loopback address unless --allow-remote-ui or ELEKTRINE_UI_ALLOW_REMOTE=1 is set (or a WireGuard subnet IP in headless wireguard_only mode)"
                     .into(),
             );
         }

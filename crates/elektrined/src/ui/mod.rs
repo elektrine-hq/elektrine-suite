@@ -12,8 +12,8 @@ pub use crate::sync::{
 use crate::client::validate_server_url;
 use crate::crypto::vault::WrappedDek;
 use crate::http::{
-    derive_webdav_capability_token, is_allowed_loopback_host, read_http_body_buffered,
-    read_http_head_buffered, write_http_response,
+    derive_webdav_capability_token, read_http_body_buffered, read_http_head_buffered,
+    write_http_response,
 };
 use crate::imap::SharedVault;
 use crate::keychain::{clear_daemon_session, has_saved_session};
@@ -66,7 +66,9 @@ pub async fn run_ui_server_with_state(
     config: SharedConfig,
     state: SharedDaemonState,
 ) -> std::io::Result<()> {
-    let expected_port = listener.local_addr()?.port();
+    let local_addr = listener.local_addr()?;
+    let expected_port = local_addr.port();
+    let local_ip = local_addr.ip();
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UI_CONNECTIONS));
     {
         let vp = config.read().await.vault_path.clone();
@@ -84,8 +86,17 @@ pub async fn run_ui_server_with_state(
             drop(socket);
             continue;
         };
-        let allow_remote = config.read().await.allow_non_loopback_ui;
-        if !allow_remote && !is_loopback_ip(peer_addr.ip()) {
+        let (allow_remote, wireguard_bind_only) = {
+            let c = config.read().await;
+            (c.allow_non_loopback_ui, c.wireguard_bind_only)
+        };
+        let peer_allowed = allow_remote
+            || crate::bridge_lease::is_peer_allowed_for_listener(
+                local_ip,
+                peer_addr.ip(),
+                wireguard_bind_only,
+            );
+        if !peer_allowed {
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ = tokio::time::timeout(
@@ -106,7 +117,7 @@ pub async fn run_ui_server_with_state(
         let st = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_ui_connection(socket, v, c, st, expected_port).await;
+            let _ = handle_ui_connection(socket, v, c, st, expected_port, local_ip).await;
         });
     }
 }
@@ -117,12 +128,29 @@ async fn handle_ui_connection(
     config: SharedConfig,
     state: SharedDaemonState,
     expected_port: u16,
+    local_ip: std::net::IpAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let peer_loopback = socket
-        .peer_addr()
-        .map(|a| is_loopback_ip(a.ip()))
-        .unwrap_or(false);
-    if !peer_loopback && !config.read().await.allow_non_loopback_ui {
+    let (allow_remote, wireguard_bind_only) = {
+        let c = config.read().await;
+        (c.allow_non_loopback_ui, c.wireguard_bind_only)
+    };
+    let wireguard_bind_ip = if wireguard_bind_only && !local_ip.is_loopback() {
+        Some(local_ip)
+    } else {
+        None
+    };
+    let peer_allowed = allow_remote
+        || socket
+            .peer_addr()
+            .map(|a| {
+                crate::bridge_lease::is_peer_allowed_for_listener(
+                    local_ip,
+                    a.ip(),
+                    wireguard_bind_only,
+                )
+            })
+            .unwrap_or(false);
+    if !peer_allowed {
         write_http_response(
             &mut socket,
             "403 Forbidden",
@@ -156,12 +184,16 @@ async fn handle_ui_connection(
         return Ok(());
     };
 
-    if !is_allowed_loopback_host(&head.headers, expected_port) {
+    if !crate::bridge_lease::is_allowed_host_for_listener(
+        &head.headers,
+        expected_port,
+        wireguard_bind_ip,
+    ) {
         write_http_response(
             &mut socket,
             "421 Misdirected Request",
             &[("Content-Type", "text/plain; charset=utf-8")],
-            b"Invalid Host header for loopback UI.\n",
+            b"Invalid Host header for local UI.\n",
         )
         .await?;
         return Ok(());
@@ -190,10 +222,15 @@ async fn handle_ui_connection(
     let query = parse_form_urlencoded(&query_str);
     let expected_csrf = state.read().await.csrf_token.clone();
 
-    let (bridge_pw_snapshot, vault_path_snapshot) = {
+    let (bridge_pw_snapshot, vault_path_snapshot, wg_setup_tok_snapshot) = {
         let c = config.read().await;
-        (c.bridge_password.clone(), c.vault_path.clone())
+        (
+            c.bridge_password.clone(),
+            c.vault_path.clone(),
+            c.bridge_ui_setup_token.clone(),
+        )
     };
+    let wg_setup_tok_ref = wg_setup_tok_snapshot.as_deref().map(String::as_str);
 
     if head.method == "GET" && route_path == "/ui-challenge" {
         let Some(client_nonce) = query
@@ -289,7 +326,7 @@ async fn handle_ui_connection(
     }
 
     if head.method == "POST" && route_path == "/auth" {
-        if !is_same_origin_post(&head.headers, expected_port) {
+        if !is_same_origin_post(&head.headers, expected_port, wireguard_bind_ip) {
             write_http_response(
                 &mut socket,
                 "403 Forbidden",
@@ -323,7 +360,12 @@ async fn handle_ui_connection(
             v.zeroize();
         }
         if let Some(tok) = candidate
-            && matches_ui_secret(tok.trim(), &bridge_pw_snapshot, &vault_path_snapshot)
+            && matches_ui_secret(
+                tok.trim(),
+                &bridge_pw_snapshot,
+                &vault_path_snapshot,
+                wg_setup_tok_ref,
+            )
             && let Ok(auth_tok) = ensure_ui_auth_token_file(&vault_path_snapshot)
         {
             let auth_cookie = format!(
@@ -367,11 +409,13 @@ async fn handle_ui_connection(
                 .then(|| query.get("token"))
                 .flatten()
         })
-        && load_existing_ui_auth_token(&vault_path_snapshot).is_some_and(|expected_tok| {
-            let trimmed = bootstrap_tok.trim();
-            trimmed.len() == expected_tok.len()
-                && bool::from(trimmed.as_bytes().ct_eq(expected_tok.as_bytes()))
-        })
+        && matches_ui_secret(
+            bootstrap_tok.trim(),
+            &bridge_pw_snapshot,
+            &vault_path_snapshot,
+            wg_setup_tok_ref,
+        )
+        && let Ok(auth_tok) = ensure_ui_auth_token_file(&vault_path_snapshot)
     {
         let clean_target = if route_path == "/auth"
             || !route_path.starts_with('/')
@@ -384,7 +428,7 @@ async fn handle_ui_connection(
         };
         let auth_cookie = format!(
             "elektrined_ui_auth={}; Path=/; HttpOnly; SameSite=Strict",
-            bootstrap_tok.trim()
+            auth_tok.trim()
         );
         let csrf_cookie =
             format!("elektrined_csrf={expected_csrf}; Path=/; HttpOnly; SameSite=Strict");
@@ -414,11 +458,21 @@ async fn handle_ui_connection(
     .await;
 
     let ui_authorized = challenge_proof_ok
-        || has_valid_ui_credentials(&head.headers, &bridge_pw_snapshot, &vault_path_snapshot);
+        || has_valid_ui_credentials(
+            &head.headers,
+            &bridge_pw_snapshot,
+            &vault_path_snapshot,
+            wg_setup_tok_ref,
+        );
 
     if head.method == "POST" && route_path == "/ui-nonce" {
         let header_token_ok = challenge_proof_ok
-            || has_valid_ui_header_token(&head.headers, &bridge_pw_snapshot, &vault_path_snapshot);
+            || has_valid_ui_header_token(
+                &head.headers,
+                &bridge_pw_snapshot,
+                &vault_path_snapshot,
+                wg_setup_tok_ref,
+            );
         if !header_token_ok {
             write_http_response(
                 &mut socket,
@@ -448,7 +502,7 @@ async fn handle_ui_connection(
     }
 
     let req_body = if head.method == "POST" {
-        if !is_same_origin_post(&head.headers, expected_port) {
+        if !is_same_origin_post(&head.headers, expected_port, wireguard_bind_ip) {
             write_http_response(
                 &mut socket,
                 "403 Forbidden",

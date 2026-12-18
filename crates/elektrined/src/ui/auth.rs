@@ -424,7 +424,11 @@ pub(super) fn has_json_content_type(headers: &HashMap<String, String>) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
-fn origin_authority_matches_loopback(raw_url: &str, expected_port: u16) -> bool {
+fn origin_authority_matches_listener(
+    raw_url: &str,
+    expected_port: u16,
+    wireguard_bind_ip: Option<std::net::IpAddr>,
+) -> bool {
     let trimmed = raw_url.trim();
     if trimmed.eq_ignore_ascii_case("null") {
         return false;
@@ -435,10 +439,14 @@ fn origin_authority_matches_loopback(raw_url: &str, expected_port: u16) -> bool 
     let host_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let mut fake_headers = HashMap::new();
     fake_headers.insert("host".to_string(), host_authority.to_string());
-    is_allowed_loopback_host(&fake_headers, expected_port)
+    crate::bridge_lease::is_allowed_host_for_listener(&fake_headers, expected_port, wireguard_bind_ip)
 }
 
-pub(super) fn is_same_origin_post(headers: &HashMap<String, String>, expected_port: u16) -> bool {
+pub(super) fn is_same_origin_post(
+    headers: &HashMap<String, String>,
+    expected_port: u16,
+    wireguard_bind_ip: Option<std::net::IpAddr>,
+) -> bool {
     if let Some(sfs) = headers.get("sec-fetch-site") {
         let lower = sfs.trim().to_ascii_lowercase();
         if lower != "same-origin" && lower != "none" {
@@ -447,11 +455,11 @@ pub(super) fn is_same_origin_post(headers: &HashMap<String, String>, expected_po
     }
 
     if let Some(origin) = headers.get("origin") {
-        return origin_authority_matches_loopback(origin, expected_port);
+        return origin_authority_matches_listener(origin, expected_port, wireguard_bind_ip);
     }
 
     if let Some(referer) = headers.get("referer") {
-        return origin_authority_matches_loopback(referer, expected_port);
+        return origin_authority_matches_listener(referer, expected_port, wireguard_bind_ip);
     }
 
     // Mutating POST requests without Origin or Referer are rejected for browser sessions;
@@ -907,6 +915,7 @@ pub(super) fn matches_ui_secret(
     cand: &str,
     _bridge_password: &str,
     vault_path: &std::path::Path,
+    wireguard_setup_token: Option<&str>,
 ) -> bool {
     let trimmed = cand.trim();
     if trimmed.is_empty() {
@@ -916,12 +925,14 @@ pub(super) fn matches_ui_secret(
     ui_file_tok
         .as_deref()
         .is_some_and(|tok| ct_str_eq(trimmed, tok))
+        || wireguard_setup_token.is_some_and(|tok| ct_str_eq(trimmed, tok.trim()))
 }
 
 pub(super) fn has_valid_ui_header_token(
     headers: &HashMap<String, String>,
     _bridge_password: &str,
     vault_path: &std::path::Path,
+    wireguard_setup_token: Option<&str>,
 ) -> bool {
     let ui_file_tok = load_existing_ui_auth_token(vault_path);
     let matches_secret = |cand: &str| -> bool {
@@ -932,6 +943,7 @@ pub(super) fn has_valid_ui_header_token(
         ui_file_tok
             .as_deref()
             .is_some_and(|tok| ct_str_eq(trimmed, tok))
+            || wireguard_setup_token.is_some_and(|tok| ct_str_eq(trimmed, tok.trim()))
     };
 
     if let Some(hdr_tok) = headers
@@ -948,6 +960,7 @@ pub(super) fn has_valid_ui_credentials(
     headers: &HashMap<String, String>,
     _bridge_password: &str,
     vault_path: &std::path::Path,
+    wireguard_setup_token: Option<&str>,
 ) -> bool {
     let ui_file_tok = load_existing_ui_auth_token(vault_path);
     let matches_secret = |cand: &str| -> bool {
@@ -958,6 +971,7 @@ pub(super) fn has_valid_ui_credentials(
         ui_file_tok
             .as_deref()
             .is_some_and(|tok| ct_str_eq(trimmed, tok))
+            || wireguard_setup_token.is_some_and(|tok| ct_str_eq(trimmed, tok.trim()))
     };
 
     if let Some(hdr_tok) = headers.get("x-ui-token")

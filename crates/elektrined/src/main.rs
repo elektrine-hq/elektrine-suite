@@ -1,6 +1,7 @@
 use elektrined::bridge_lease::{
     BridgeLeaseStatus, LeaseMonitorState, LeasePollAction, MAX_LEASE_POLL_GRACE_ERRORS,
-    bind_listener_to_wireguard_iface, derive_lease_bound_bridge_password, fetch_bridge_lease,
+    bind_listener_to_wireguard_iface, derive_lease_bound_bridge_password,
+    derive_wireguard_ui_setup_token, fetch_bridge_lease_for_node,
 };
 use elektrined::config::{CliAction, Config};
 use elektrined::crypto::release_verify::verify_release_files_with_policy;
@@ -255,13 +256,21 @@ async fn main() {
     let lease_shutdown = Arc::new(Notify::new());
     let mut active_bridge_lease_secret = None;
     let mut lease_handle = None;
+    if cfg.headless {
+        if let Err(err) = install_sev_snp_runtime_hardening() {
+            eprintln!("elektrined: fatal SEV-SNP hardening error: {err}");
+            cfg.zeroize_secrets();
+            std::process::exit(1);
+        }
+    }
     if cfg.headless
         && let (Some(lease_url), Some(api_key)) = (
             cfg.bridge_lease_url.clone(),
             cfg.bridge_node_api_key.clone(),
         )
     {
-        match fetch_bridge_lease(&lease_url, &api_key).await {
+        let node_public_id = cfg.bridge_node_public_id.clone();
+        match fetch_bridge_lease_for_node(&lease_url, &api_key, node_public_id.as_deref()).await {
             BridgeLeaseStatus::Unlocked {
                 lease_secret_b64, ..
             } => {
@@ -274,7 +283,12 @@ async fn main() {
                     interval.tick().await;
                     loop {
                         interval.tick().await;
-                        let status = fetch_bridge_lease(&lease_url, &api_key).await;
+                        let status = fetch_bridge_lease_for_node(
+                            &lease_url,
+                            &api_key,
+                            node_public_id.as_deref(),
+                        )
+                        .await;
                         match monitor.evaluate_poll(status) {
                             LeasePollAction::Continue => {}
                             LeasePollAction::ShutdownRevoked => {
@@ -327,6 +341,9 @@ async fn main() {
     if let Some(lease_secret) = active_bridge_lease_secret {
         cfg.bridge_password =
             derive_lease_bound_bridge_password(&cfg.bridge_password, &lease_secret);
+        if cfg.wireguard_bind_only {
+            cfg.bridge_ui_setup_token = Some(derive_wireguard_ui_setup_token(&lease_secret));
+        }
     }
 
     if !cfg.ui_bind_explicit && check_existing_elektrined(cfg.ui_bind, &cfg.vault_path).await {
@@ -342,12 +359,20 @@ async fn main() {
         return;
     }
 
-    let ui_listener = bind_ui_listener(&mut cfg).await.unwrap_or_else(|e| {
-        eprintln!("Failed to bind Web UI listener ({}): {e}", cfg.ui_bind);
-        std::process::exit(1);
-    });
     let wireguard_bind_only = cfg.wireguard_bind_only;
     let wg_iface = cfg.wireguard_bind_iface.clone();
+    let ui_listener = bind_ui_listener(&mut cfg)
+        .await
+        .and_then(|l| {
+            if wireguard_bind_only && !cfg.ui_bind.ip().is_loopback() {
+                bind_listener_to_wireguard_iface(&l, &wg_iface)?;
+            }
+            Ok(l)
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to bind Web UI listener ({}): {e}", cfg.ui_bind);
+            std::process::exit(1);
+        });
     let imap_listener = bind_protocol_listener(&mut cfg.imap_bind, "IMAP")
         .await
         .and_then(|l| {
@@ -793,4 +818,113 @@ async fn run_status_probe(cfg: &Config) {
     println!("elektrined is not currently running.");
     println!("  Service : {}", service_status());
     std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
+fn install_sev_snp_runtime_hardening() -> Result<(), String> {
+    if !std::path::Path::new("/dev/sev-guest").exists() {
+        return Ok(());
+    }
+
+    const MCL_CURRENT: core::ffi::c_int = 1;
+    const MCL_FUTURE: core::ffi::c_int = 2;
+    const PR_SET_NO_NEW_PRIVS: core::ffi::c_int = 38;
+    const SECCOMP_SET_MODE_FILTER: core::ffi::c_long = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: core::ffi::c_long = 1;
+
+    unsafe extern "C" {
+        fn mlockall(flags: core::ffi::c_int) -> core::ffi::c_int;
+        fn prctl(
+            option: core::ffi::c_int,
+            arg2: core::ffi::c_ulong,
+            arg3: core::ffi::c_ulong,
+            arg4: core::ffi::c_ulong,
+            arg5: core::ffi::c_ulong,
+        ) -> core::ffi::c_int;
+        fn syscall(num: core::ffi::c_long, ...) -> core::ffi::c_long;
+    }
+
+    // SAFETY: Requires CAP_IPC_LOCK / LimitMEMLOCK=infinity on SEV-SNP UKI.
+    if unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) } != 0 {
+        return Err(format!(
+            "mlockall(MCL_CURRENT | MCL_FUTURE) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        return Err("unsupported Linux architecture for SEV-SNP seccomp filter".to_string());
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        const ARCH_AND_SYSCALLS: (u32, u32, core::ffi::c_long) = (0xC000_003E, 16, 317);
+        #[cfg(target_arch = "aarch64")]
+        const ARCH_AND_SYSCALLS: (u32, u32, core::ffi::c_long) = (0xC000_00B7, 29, 277);
+        let (audit_arch, sys_ioctl, sys_seccomp) = ARCH_AND_SYSCALLS;
+
+        // Irreversibly block `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (0xC0205301) and x32 ABI
+        // across all threads (`SECCOMP_FILTER_FLAG_TSYNC`) while allowing `SNP_GET_REPORT`.
+        let filter = [
+            SockFilter { code: 0x20, jt: 0, jf: 0, k: 4 },
+            SockFilter { code: 0x15, jt: 1, jf: 0, k: audit_arch },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0001 },
+            SockFilter { code: 0x20, jt: 0, jf: 0, k: 0 },
+            SockFilter { code: 0x35, jt: 0, jf: 1, k: 0x4000_0000 },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0001 },
+            SockFilter { code: 0x15, jt: 0, jf: 3, k: sys_ioctl },
+            SockFilter { code: 0x20, jt: 0, jf: 0, k: 24 },
+            SockFilter { code: 0x15, jt: 0, jf: 1, k: 0xC020_5301 },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0001 },
+            SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x7FFF_0000 },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+
+        // SAFETY: Standard Linux seccomp filter installation with stack-valid BPF array.
+        unsafe {
+            if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(format!(
+                    "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let rc = syscall(
+                sys_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC,
+                (&prog as *const SockFprog) as core::ffi::c_long,
+            );
+            if rc != 0 {
+                return Err(format!(
+                    "failed to install seccomp SNP_GET_DERIVED_KEY filter (tsync rc={rc}, err={})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_sev_snp_runtime_hardening() -> Result<(), String> {
+    Ok(())
 }
