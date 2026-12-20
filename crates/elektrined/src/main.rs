@@ -256,12 +256,12 @@ async fn main() {
     let lease_shutdown = Arc::new(Notify::new());
     let mut active_bridge_lease_secret = None;
     let mut lease_handle = None;
-    if cfg.headless {
-        if let Err(err) = install_sev_snp_runtime_hardening() {
-            eprintln!("elektrined: fatal SEV-SNP hardening error: {err}");
-            cfg.zeroize_secrets();
-            std::process::exit(1);
-        }
+    if cfg.headless
+        && let Err(err) = install_sev_snp_runtime_hardening()
+    {
+        eprintln!("elektrined: fatal SEV-SNP hardening error: {err}");
+        cfg.zeroize_secrets();
+        std::process::exit(1);
     }
     if cfg.headless
         && let (Some(lease_url), Some(api_key)) = (

@@ -386,24 +386,32 @@ pub fn expected_bridge_lease_report_data(
     Sha512::digest(context.as_bytes()).into()
 }
 
+/// Borrowed fields of a `mail-bridge-lease-box-v1` sealed lease envelope.
+pub struct SealedBridgeLeaseBox<'a> {
+    pub version: &'a str,
+    pub server_x25519_pubkey_b64: &'a str,
+    pub iv_b64: &'a str,
+    pub ciphertext_b64: &'a str,
+    pub tag_b64: &'a str,
+}
+
 /// Unseals a `mail-bridge-lease-box-v1` envelope encrypted to `guest_secret`.
 pub fn unseal_bridge_lease_box(
     guest_secret: &X25519Secret,
     guest_x25519_pub_b64: &str,
     public_id: &str,
     request_nonce: &str,
-    version: &str,
-    server_x25519_pubkey_b64: &str,
-    iv_b64: &str,
-    ciphertext_b64: &str,
-    tag_b64: &str,
+    envelope: &SealedBridgeLeaseBox<'_>,
 ) -> Result<(Zeroizing<String>, Option<String>), String> {
-    if version.trim() != BRIDGE_LEASE_BOX_VERSION {
-        return Err(format!("unsupported sealed lease version: {version}"));
+    if envelope.version.trim() != BRIDGE_LEASE_BOX_VERSION {
+        return Err(format!(
+            "unsupported sealed lease version: {}",
+            envelope.version
+        ));
     }
 
     let server_pub_bytes = crate::crypto::b64::BASE64_STANDARD
-        .decode(server_x25519_pubkey_b64.trim().as_bytes())
+        .decode(envelope.server_x25519_pubkey_b64.trim().as_bytes())
         .map_err(|_| "invalid server_x25519_public_key base64".to_string())?;
     let server_pub_arr: [u8; 32] = server_pub_bytes
         .try_into()
@@ -417,16 +425,16 @@ pub fn unseal_bridge_lease_box(
     }
 
     let iv_bytes = crate::crypto::b64::BASE64_STANDARD
-        .decode(iv_b64.trim().as_bytes())
+        .decode(envelope.iv_b64.trim().as_bytes())
         .map_err(|_| "invalid sealed lease nonce base64".to_string())?;
     let iv_arr: [u8; 12] = iv_bytes
         .try_into()
         .map_err(|_| "sealed lease nonce must be 12 bytes".to_string())?;
     let ciphertext = crate::crypto::b64::BASE64_STANDARD
-        .decode(ciphertext_b64.trim().as_bytes())
+        .decode(envelope.ciphertext_b64.trim().as_bytes())
         .map_err(|_| "invalid sealed lease ciphertext base64".to_string())?;
     let tag = crate::crypto::b64::BASE64_STANDARD
-        .decode(tag_b64.trim().as_bytes())
+        .decode(envelope.tag_b64.trim().as_bytes())
         .map_err(|_| "invalid sealed lease tag base64".to_string())?;
     if tag.len() != 16 {
         return Err("sealed lease tag must be 16 bytes".to_string());
@@ -595,12 +603,14 @@ async fn fetch_bridge_lease_with_policy(
     fetch_bridge_lease_with_policy_and_quote(lease_url, bearer_token, None, https_only, None).await
 }
 
+type QuoteProviderFn = fn(&[u8; 64]) -> Result<String, String>;
+
 async fn fetch_bridge_lease_with_policy_and_quote(
     lease_url: &str,
     bearer_token: &str,
     node_public_id: Option<&str>,
     https_only: bool,
-    quote_provider: Option<fn(&[u8; 64]) -> Result<String, String>>,
+    quote_provider: Option<QuoteProviderFn>,
 ) -> BridgeLeaseStatus {
     let trimmed_url = lease_url.trim();
     if trimmed_url.is_empty() || bearer_token.trim().is_empty() {
@@ -724,16 +734,20 @@ async fn fetch_bridge_lease_with_policy_and_quote(
                     );
                 };
 
+                let envelope = SealedBridgeLeaseBox {
+                    version,
+                    server_x25519_pubkey_b64: srv_pk,
+                    iv_b64: iv,
+                    ciphertext_b64: ct,
+                    tag_b64: tag,
+                };
+
                 match unseal_bridge_lease_box(
                     &exchange.guest_secret,
                     &exchange.guest_pub_b64,
                     &exchange.public_id,
                     &exchange.nonce,
-                    version,
-                    srv_pk,
-                    iv,
-                    ct,
-                    tag,
+                    &envelope,
                 ) {
                     Ok((lease_secret_b64, measurement)) => BridgeLeaseStatus::Unlocked {
                         lease_secret_b64,
