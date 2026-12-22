@@ -959,9 +959,10 @@ pub fn spawn_dns_witness_loop(rt: Arc<WitnessRuntime>, cfg: dns_witness::DnsWitn
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(cfg.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut rekor_state = dns_witness::RekorAnchorState::default();
         loop {
             ticker.tick().await;
-            let obs = dns_witness::run_dns_witness_sweep(
+            let mut obs = dns_witness::run_dns_witness_sweep(
                 &client,
                 &cfg,
                 &rt.witness_name,
@@ -974,6 +975,9 @@ pub fn spawn_dns_witness_loop(rt: Arc<WitnessRuntime>, cfg: dns_witness::DnsWitn
                     obs.witness_name, obs.domain, obs.alerts
                 );
             }
+            rekor_state
+                .maybe_anchor(&client, &cfg, &mut obs, &rt.signing_key)
+                .await;
             let mut guard = rt.dns_witness_obs.write().await;
             *guard = Some(obs);
         }

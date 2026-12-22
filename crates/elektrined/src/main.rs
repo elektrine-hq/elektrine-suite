@@ -59,7 +59,13 @@ fn disable_core_dumps() {
     unsafe extern "C" {
         fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
         #[cfg(target_os = "linux")]
-        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+        fn prctl(
+            option: core::ffi::c_int,
+            arg2: core::ffi::c_ulong,
+            arg3: core::ffi::c_ulong,
+            arg4: core::ffi::c_ulong,
+            arg5: core::ffi::c_ulong,
+        ) -> core::ffi::c_int;
     }
     let lim = Rlimit {
         rlim_cur: 0,
