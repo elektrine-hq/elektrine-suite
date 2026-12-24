@@ -218,7 +218,7 @@ fn gmw_gf256_mul(
 
 /// Linear squaring in GF(2^8) (zero communication / zero AND gates!).
 #[inline]
-fn gf256_square(x: u8) -> u8 {
+pub(crate) fn gf256_square(x: u8) -> u8 {
     // In characteristic 2, (sum b_i * alpha^i)^2 = sum b_i * alpha^(2i) mod P(alpha).
     const SQ_BASIS: [u8; 8] = [0x01, 0x04, 0x10, 0x40, 0x1b, 0x6c, 0xab, 0x9a];
     let mut out = 0u8;
@@ -231,7 +231,7 @@ fn gf256_square(x: u8) -> u8 {
 }
 
 #[inline]
-fn gf256_xtime(x: u8) -> u8 {
+pub(crate) fn gf256_xtime(x: u8) -> u8 {
     let hi = (x >> 7) & 1;
     (x << 1) ^ (0x1b * hi)
 }
@@ -239,7 +239,7 @@ fn gf256_xtime(x: u8) -> u8 {
 /// Linear AES S-box affine transform over GF(2) (applied locally to shares; constant
 /// `0x63` added only to Party A's share).
 #[inline]
-fn aes_affine_linear(x: u8) -> u8 {
+pub(crate) fn aes_affine_linear(x: u8) -> u8 {
     x ^ x.rotate_left(1) ^ x.rotate_left(2) ^ x.rotate_left(3) ^ x.rotate_left(4)
 }
 
@@ -279,7 +279,7 @@ fn gmw_aes_sbox(
     Ok((aes_affine_linear(inv_a) ^ 0x63, aes_affine_linear(inv_b)))
 }
 
-fn aes_shift_rows(s: &mut [u8; 16]) {
+pub(crate) fn aes_shift_rows(s: &mut [u8; 16]) {
     // Row 1: shift left by 1
     let t = s[1];
     s[1] = s[5];
@@ -297,7 +297,7 @@ fn aes_shift_rows(s: &mut [u8; 16]) {
     s[3] = t;
 }
 
-fn aes_mix_columns(s: &mut [u8; 16]) {
+pub(crate) fn aes_mix_columns(s: &mut [u8; 16]) {
     for col in 0..4 {
         let i = col * 4;
         let a0 = s[i];
