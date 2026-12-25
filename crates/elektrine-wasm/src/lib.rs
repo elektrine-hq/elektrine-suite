@@ -8,24 +8,94 @@ use wasm_bindgen::prelude::*;
 
 pub mod crypto_bridge;
 pub mod fts5;
-pub mod kt_stark;
 pub mod openmls_engine;
 pub mod session;
 pub mod worker;
 
-pub use session::{EnclaveSession, EnclaveSessionState, UnlockedSession, WasmEnclaveSession};
-pub use worker::dispatch_enclave_rpc;
+pub use session::{UnlockedSession, WasmWorkerSession, WorkerSession, WorkerSessionState};
+pub use worker::{
+    dispatch_worker_rpc, dispatch_worker_rpc_owned, dispatch_worker_rpc_with, zeroize_string,
+};
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_zeroize_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::sync::atomic::{Ordering, compiler_fence};
+    use std::alloc::System;
+
+    /// Global allocator wrapper for wasm32 linear memory that overwrites every freed
+    /// or reallocated block with zeros + compiler fence so transient `serde_json`
+    /// buffers and `wasm-bindgen` FFI transfer allocations never leave plaintext or
+    /// key bytes behind in linear memory.
+    pub struct ZeroizingWasmAllocator;
+
+    unsafe impl GlobalAlloc for ZeroizingWasmAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if !ptr.is_null() && layout.size() > 0 {
+                unsafe {
+                    core::ptr::write_bytes(ptr, 0, layout.size());
+                }
+                compiler_fence(Ordering::SeqCst);
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if new_size == 0 {
+                unsafe { self.dealloc(ptr, layout) };
+                return core::ptr::null_mut();
+            }
+            let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+                return core::ptr::null_mut();
+            };
+            let new_ptr = unsafe { System.alloc(new_layout) };
+            if new_ptr.is_null() {
+                return core::ptr::null_mut();
+            }
+            if !ptr.is_null() && layout.size() > 0 {
+                let copy_len = layout.size().min(new_size);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len);
+                    core::ptr::write_bytes(ptr, 0, layout.size());
+                }
+                compiler_fence(Ordering::SeqCst);
+                unsafe { System.dealloc(ptr, layout) };
+            }
+            new_ptr
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL_ZEROIZING_ALLOCATOR: ZeroizingWasmAllocator = ZeroizingWasmAllocator;
+}
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn init_enclave() {}
+pub fn init_worker() {}
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn dispatch_enclave_rpc_wasm(request_json: &str) -> String {
-    worker::dispatch_enclave_rpc(request_json)
+/// Dispatches an RPC request from JS while explicitly zeroizing both the owned
+/// `request_json` input buffer and the serialized UTF-8 response buffer inside
+/// WASM linear memory before returning the JS string.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(unchecked_return_type = "string")]
+pub fn dispatch_worker_rpc_wasm(request_json: String) -> JsValue {
+    worker::dispatch_worker_rpc_with(request_json, JsValue::from_str)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn dispatch_worker_rpc_wasm(request_json: String) -> String {
+    worker::dispatch_worker_rpc_owned(request_json)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -112,9 +182,9 @@ pub fn unseal_cas_chunk_binary_wasm(
 
 pub const MAX_HYBRID_SEAL_FLOOR: usize = 16 * 1024 * 1024;
 
-pub fn validate_mailbox_kind(kind: &str) -> Result<&str, EnclaveError> {
+pub fn validate_mailbox_kind(kind: &str) -> Result<&str, WorkerError> {
     if kind.is_empty() || kind.len() > 64 {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "Mailbox kind must be 1..=64 ASCII characters".to_string(),
         ));
     }
@@ -122,7 +192,7 @@ pub fn validate_mailbox_kind(kind: &str) -> Result<&str, EnclaveError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "Mailbox kind contains forbidden characters".to_string(),
         ));
     }
@@ -153,7 +223,7 @@ pub fn seal_mailbox_hybrid_v4_binary_wasm(
         Err(e) => {
             zeroize_with_fence(&mut plaintext);
             let mut err = vec![0u8];
-            err.extend_from_slice(EnclaveError::from(e).error_code().as_bytes());
+            err.extend_from_slice(WorkerError::from(e).error_code().as_bytes());
             return err;
         }
     };
@@ -174,7 +244,7 @@ pub fn seal_mailbox_hybrid_v4_binary_wasm(
         }
         Err(e) => {
             let mut err = vec![0u8];
-            err.extend_from_slice(EnclaveError::from(e).error_code().as_bytes());
+            err.extend_from_slice(WorkerError::from(e).error_code().as_bytes());
             err
         }
     }
@@ -208,15 +278,15 @@ pub fn unseal_mailbox_hybrid_v4_binary_wasm(
         }
         Err(e) => {
             let mut err = vec![0u8];
-            err.extend_from_slice(EnclaveError::from(e).error_code().as_bytes());
+            err.extend_from_slice(WorkerError::from(e).error_code().as_bytes());
             err
         }
     }
 }
 
 #[derive(Debug)]
-pub enum EnclaveError {
-    EnclaveLocked,
+pub enum WorkerError {
+    WorkerLocked,
     AlreadyUnlocked,
     AutoLockTimeout,
     InvalidPayload(String),
@@ -227,15 +297,17 @@ pub enum EnclaveError {
     Core(CoreError),
 }
 
-impl fmt::Display for EnclaveError {
+impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EnclaveLocked => write!(f, "Enclave session is locked"),
-            Self::AlreadyUnlocked => write!(f, "Enclave session is already unlocked"),
-            Self::AutoLockTimeout => write!(f, "Enclave session locked due to inactivity timeout"),
+            Self::WorkerLocked => write!(f, "Crypto worker session is locked"),
+            Self::AlreadyUnlocked => write!(f, "Crypto worker session is already unlocked"),
+            Self::AutoLockTimeout => {
+                write!(f, "Crypto worker session locked due to inactivity timeout")
+            }
             Self::InvalidPayload(msg) => write!(f, "Invalid payload: {msg}"),
             Self::InvalidJson(msg) => write!(f, "Invalid JSON: {msg}"),
-            Self::UnknownCommand(cmd) => write!(f, "Unknown enclave command: '{cmd}'"),
+            Self::UnknownCommand(cmd) => write!(f, "Unknown worker command: '{cmd}'"),
             Self::BlindingStateNotFound(id) => write!(f, "Blinding state '{id}' not found"),
             Self::InternalError(msg) => write!(f, "Internal error: {msg}"),
             Self::Core(e) => write!(f, "{e}"),
@@ -243,18 +315,18 @@ impl fmt::Display for EnclaveError {
     }
 }
 
-impl std::error::Error for EnclaveError {}
+impl std::error::Error for WorkerError {}
 
-impl From<CoreError> for EnclaveError {
+impl From<CoreError> for WorkerError {
     fn from(e: CoreError) -> Self {
         Self::Core(e)
     }
 }
 
-impl EnclaveError {
+impl WorkerError {
     pub fn error_code(&self) -> &'static str {
         match self {
-            Self::EnclaveLocked => "EnclaveLocked",
+            Self::WorkerLocked => "WorkerLocked",
             Self::AlreadyUnlocked => "AlreadyUnlocked",
             Self::AutoLockTimeout => "AutoLockTimeout",
             Self::InvalidPayload(_) => "InvalidPayload",
@@ -301,7 +373,8 @@ impl EnclaveError {
                 CoreError::InvalidVoprfElement
                 | CoreError::InvalidVoprfScalar
                 | CoreError::ShamirSplitError
-                | CoreError::InvalidShamirShard => "InvalidPayload",
+                | CoreError::InvalidShamirShard
+                | CoreError::FrostError(_) => "InvalidPayload",
             },
         }
     }

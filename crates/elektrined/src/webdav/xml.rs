@@ -14,7 +14,8 @@ pub(super) fn build_propfind_xml(
     );
 
     if let Some(item) = vault.get_webdav_item(file_path) {
-        append_item_response(&mut xml, mount_prefix, item);
+        let content_len = vault.webdav_payload_len(&item.path).unwrap_or(item.data.len());
+        append_item_response(&mut xml, mount_prefix, item, content_len);
         xml.push_str("</D:multistatus>\n");
         return Some(xml);
     }
@@ -76,7 +77,8 @@ pub(super) fn build_propfind_xml(
                 && !remainder.is_empty()
                 && !remainder.contains('/')
             {
-                append_item_response(&mut xml, mount_prefix, item);
+                let content_len = vault.webdav_payload_len(&item.path).unwrap_or(item.data.len());
+                append_item_response(&mut xml, mount_prefix, item, content_len);
             }
         }
     }
@@ -117,7 +119,12 @@ pub(super) fn append_collection_stub(
     ));
 }
 
-pub(super) fn append_item_response(xml: &mut String, mount_prefix: &str, item: &WebDavItem) {
+pub(super) fn append_item_response(
+    xml: &mut String,
+    mount_prefix: &str,
+    item: &WebDavItem,
+    content_len: usize,
+) {
     let name = item.path.rsplit('/').next().unwrap_or(&item.path);
     let full_href = format!("{mount_prefix}{}", item.path);
     xml.push_str(&format!(
@@ -138,7 +145,7 @@ pub(super) fn append_item_response(xml: &mut String, mount_prefix: &str, item: &
            </D:response>\n",
         xml_escape(&encode_href_for_xml(&full_href)),
         xml_escape(name),
-        item.data.len(),
+        content_len,
         xml_escape(&item.content_type),
         xml_escape(&item.etag),
         xml_escape(&item.modified_at),

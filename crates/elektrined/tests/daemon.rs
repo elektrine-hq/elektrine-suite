@@ -6313,7 +6313,9 @@ async fn draft_server_edits_mail_import_pagination_and_empty_soma_folders_sync_b
         let drafts = v.list_mail("Drafts");
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].subject, "Draft v2 Edited");
-        assert_eq!(drafts[0].body_plaintext, "Edited on Webmail");
+        assert!(drafts[0].body_plaintext.is_empty());
+        let (draft_body, _, _) = v.unseal_mail_content(&drafts[0]).unwrap();
+        assert_eq!(draft_body, "Edited on Webmail");
         assert!(
             drafts[0].uid > initial_draft_uid,
             "Server-edited draft must receive a fresh IMAP UID so mail clients fetch updated content"

@@ -316,7 +316,7 @@ pub async fn render_dav_status_with_auth(
             let esc_path = html_escape(path);
             let esc_type = html_escape(&item.content_type);
             let esc_etag = html_escape(&item.etag);
-            let raw_len = item.data.len();
+            let raw_len = v.webdav_payload_len(path).unwrap_or(item.data.len());
             let human_size = format_bytes(raw_len);
             rows.push_str(&format!(
                 "<tr>\n\

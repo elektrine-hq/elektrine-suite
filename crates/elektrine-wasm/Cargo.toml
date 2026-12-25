@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "wasm32-unknown-unknown browser SharedWorker enclave bindings (OPFS + SQLite-WASM FTS5 + Hybrid PQ-KEM)"
+description = "wasm32-unknown-unknown browser WASM crypto worker bindings (OPFS + SQLite-WASM FTS5 + Hybrid PQ-KEM)"
 
 [lib]
 name = "elektrine_wasm"

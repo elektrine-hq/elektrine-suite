@@ -247,9 +247,12 @@ fn p11_metadata_fetch_skips_unseal_while_full_rfc822_builds_once() {
         &store,
     ))
     .unwrap();
-    let expected_full = stored.to_rfc822();
-    let expected_hdr = stored.rfc822_headers();
-    let expected_body = stored.rfc822_body_section();
+    assert!(stored.body_plaintext.is_empty());
+    let mut expected_msg = stored.clone();
+    expected_msg.body_plaintext = "secret_decrypted_body".to_string();
+    let expected_full = expected_msg.to_rfc822();
+    let expected_hdr = expected_msg.rfc822_headers();
+    let expected_body = expected_msg.rfc822_body_section();
     assert!(content_resp.contains(&format!("RFC822.SIZE {}", expected_full.len())));
     assert!(content_resp.contains(&format!("RFC822.HEADER {{{}}}", expected_hdr.len())));
     assert!(content_resp.contains(&format!("RFC822.TEXT {{{}}}", expected_body.len())));

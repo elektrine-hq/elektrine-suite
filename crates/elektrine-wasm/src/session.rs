@@ -1,7 +1,7 @@
 use core::sync::atomic::{Ordering, compiler_fence};
 use std::collections::HashMap;
 
-use crate::EnclaveError;
+use crate::WorkerError;
 use crate::crypto_bridge::format_uuid;
 use crate::openmls_engine::OpenMlsEngine;
 use crate::validate_mailbox_kind;
@@ -12,7 +12,7 @@ use elektrine_core::{
 };
 use serde::{Deserialize, Serialize};
 
-pub type WasmEnclaveSession = EnclaveSession;
+pub type WasmWorkerSession = WorkerSession;
 
 pub const MAX_IMPORTED_MAILBOX_HYBRID_KEYS: usize = 64;
 
@@ -58,13 +58,13 @@ impl UnlockedSession {
     pub fn get_or_derive_epoch_sk(
         &mut self,
         epoch: KeyEpoch,
-    ) -> Result<&HybridSecretKeyBundle, EnclaveError> {
+    ) -> Result<&HybridSecretKeyBundle, WorkerError> {
         let key = epoch.as_u8();
         if !self.epoch_kem_cache.contains_key(&key) {
             let (_pk, sk) = self
                 .mvk
                 .derive_epoch_kem_keypair(epoch)
-                .map_err(EnclaveError::from)?;
+                .map_err(WorkerError::from)?;
             self.epoch_kem_cache.insert(key, sk);
         }
         Ok(self
@@ -86,7 +86,7 @@ impl UnlockedSession {
     }
 }
 
-pub enum EnclaveSessionState {
+pub enum WorkerSessionState {
     Locked,
     Unlocked(UnlockedSession),
 }
@@ -98,8 +98,8 @@ pub type RsaTokenBlindingState = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, [u8; 3
 type RsaTokenBlindingEntry = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, [u8; 32], i64);
 type VoucherBlindingEntry = (VoucherBlindingState, PrivacyPassChallenge, [u8; 32], i64);
 
-pub struct EnclaveSession {
-    pub state: EnclaveSessionState,
+pub struct WorkerSession {
+    pub state: WorkerSessionState,
     pub blinding_states: HashMap<String, VoucherBlindingEntry>,
     pub voprf_blinding_states: HashMap<String, (VoprfClientBlindState, Zeroizing<Vec<u8>>, i64)>,
     pub rsa_token_blinding_states: HashMap<String, RsaTokenBlindingEntry>,
@@ -110,16 +110,22 @@ pub struct EnclaveSession {
     pub auto_lock_timeout_ms: u64,
 }
 
-impl Default for EnclaveSession {
+impl Default for WorkerSession {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl EnclaveSession {
+impl Drop for WorkerSession {
+    fn drop(&mut self) {
+        self.lock();
+    }
+}
+
+impl WorkerSession {
     pub fn new() -> Self {
         Self {
-            state: EnclaveSessionState::Locked,
+            state: WorkerSessionState::Locked,
             blinding_states: HashMap::new(),
             voprf_blinding_states: HashMap::new(),
             rsa_token_blinding_states: HashMap::new(),
@@ -138,13 +144,13 @@ impl EnclaveSession {
 
     pub fn openmls_state_seal_material(&self) -> Option<(Zeroizing<[u8; 32]>, Vec<u8>)> {
         match &self.state {
-            EnclaveSessionState::Unlocked(session) => Some(session.derive_openmls_state_seal_key()),
-            EnclaveSessionState::Locked => None,
+            WorkerSessionState::Unlocked(session) => Some(session.derive_openmls_state_seal_key()),
+            WorkerSessionState::Locked => None,
         }
     }
 
     pub fn is_locked(&self) -> bool {
-        matches!(self.state, EnclaveSessionState::Locked)
+        matches!(self.state, WorkerSessionState::Locked)
     }
 
     fn clear_blinding_states(&mut self) {
@@ -160,8 +166,8 @@ impl EnclaveSession {
     }
 
     pub fn lock(&mut self) {
-        if let EnclaveSessionState::Unlocked(mut session) =
-            std::mem::replace(&mut self.state, EnclaveSessionState::Locked)
+        if let WorkerSessionState::Unlocked(mut session) =
+            std::mem::replace(&mut self.state, WorkerSessionState::Locked)
         {
             session.epoch_kem_cache.clear();
             zeroize_with_fence(&mut session.account_uuid);
@@ -179,7 +185,7 @@ impl EnclaveSession {
     pub fn check_auto_lock(&mut self, now_ms: i64) -> bool {
         let mut cleared_any = false;
         let timeout_ms = self.auto_lock_timeout_ms as i64;
-        if let EnclaveSessionState::Unlocked(ref session) = self.state
+        if let WorkerSessionState::Unlocked(ref session) = self.state
             && now_ms.saturating_sub(session.last_activity_ms) > timeout_ms
         {
             self.lock();
@@ -231,7 +237,7 @@ impl EnclaveSession {
     }
 
     pub fn touch(&mut self, now_ms: i64) {
-        if let EnclaveSessionState::Unlocked(ref mut session) = self.state {
+        if let WorkerSessionState::Unlocked(ref mut session) = self.state {
             session.last_activity_ms = now_ms;
         }
     }
@@ -242,7 +248,7 @@ impl EnclaveSession {
 
     pub fn status(&self, now_ms: i64) -> SessionStatusDto {
         match &self.state {
-            EnclaveSessionState::Locked => SessionStatusDto {
+            WorkerSessionState::Locked => SessionStatusDto {
                 locked: true,
                 account_uuid: None,
                 custody: None,
@@ -251,7 +257,7 @@ impl EnclaveSession {
                 auto_lock_timeout_ms: self.auto_lock_timeout_ms,
                 current_time_ms: now_ms,
             },
-            EnclaveSessionState::Unlocked(session) => {
+            WorkerSessionState::Unlocked(session) => {
                 let custody_str = match session.custody_mode {
                     CustodyMode::StandardKms => "Mode0",
                     CustodyMode::SovereignZeroKnowledge => "Mode1",
@@ -275,7 +281,7 @@ impl EnclaveSession {
         raw_mvk: &mut [u8; 32],
         epoch: u8,
         now_ms: i64,
-    ) -> Result<SessionStatusDto, EnclaveError> {
+    ) -> Result<SessionStatusDto, WorkerError> {
         self.unlock_raw_scoped(account_uuid, None, true, raw_mvk, epoch, now_ms)
     }
 
@@ -287,15 +293,15 @@ impl EnclaveSession {
         raw_mvk: &mut [u8; 32],
         epoch: u8,
         now_ms: i64,
-    ) -> Result<SessionStatusDto, EnclaveError> {
+    ) -> Result<SessionStatusDto, WorkerError> {
         if account_uuid.iter().all(|&b| b == 0) {
             zeroize_with_fence(raw_mvk);
-            return Err(EnclaveError::InvalidPayload(
+            return Err(WorkerError::InvalidPayload(
                 "All-zero account_uuid is not permitted".to_string(),
             ));
         }
         let mvk = MasterVaultKey::from_raw_zeroizing(raw_mvk);
-        let active_epoch = KeyEpoch::new(epoch).map_err(EnclaveError::from)?;
+        let active_epoch = KeyEpoch::new(epoch).map_err(WorkerError::from)?;
         self.clear_blinding_states();
         self.imported_mailbox_hybrid_keys.clear();
         self.imported_keys_last_activity_ms.clear();
@@ -303,14 +309,14 @@ impl EnclaveSession {
             om.zeroize_and_clear();
         }
         self.openmls_last_activity_ms = None;
-        if let EnclaveSessionState::Unlocked(mut prev) =
-            std::mem::replace(&mut self.state, EnclaveSessionState::Locked)
+        if let WorkerSessionState::Unlocked(mut prev) =
+            std::mem::replace(&mut self.state, WorkerSessionState::Locked)
         {
             prev.epoch_kem_cache.clear();
             zeroize_with_fence(&mut prev.account_uuid);
             compiler_fence(Ordering::SeqCst);
         }
-        self.state = EnclaveSessionState::Unlocked(UnlockedSession {
+        self.state = WorkerSessionState::Unlocked(UnlockedSession {
             account_uuid: *account_uuid,
             account_id_label: account_id_label
                 .map(|s| s.trim().to_string())
@@ -413,17 +419,17 @@ impl EnclaveSession {
             .map(|(r, em, fp, _)| (r, em, fp))
     }
 
-    pub fn unlocked_session(&self) -> Result<&UnlockedSession, EnclaveError> {
+    pub fn unlocked_session(&self) -> Result<&UnlockedSession, WorkerError> {
         match &self.state {
-            EnclaveSessionState::Unlocked(session) => Ok(session),
-            EnclaveSessionState::Locked => Err(EnclaveError::EnclaveLocked),
+            WorkerSessionState::Unlocked(session) => Ok(session),
+            WorkerSessionState::Locked => Err(WorkerError::WorkerLocked),
         }
     }
 
-    pub fn unlocked_session_mut(&mut self) -> Result<&mut UnlockedSession, EnclaveError> {
+    pub fn unlocked_session_mut(&mut self) -> Result<&mut UnlockedSession, WorkerError> {
         match &mut self.state {
-            EnclaveSessionState::Unlocked(session) => Ok(session),
-            EnclaveSessionState::Locked => Err(EnclaveError::EnclaveLocked),
+            WorkerSessionState::Unlocked(session) => Ok(session),
+            WorkerSessionState::Locked => Err(WorkerError::WorkerLocked),
         }
     }
 
@@ -435,12 +441,12 @@ impl EnclaveSession {
         x25519_sk_bytes: &[u8],
         mlkem768_sk_bytes: &[u8],
         now_ms: i64,
-    ) -> Result<(), EnclaveError> {
+    ) -> Result<(), WorkerError> {
         self.touch(now_ms);
-        let key_epoch = KeyEpoch::new(epoch).map_err(EnclaveError::from)?;
+        let key_epoch = KeyEpoch::new(epoch).map_err(WorkerError::from)?;
         let bundle =
             HybridSecretKeyBundle::from_raw_keys(key_epoch, x25519_sk_bytes, mlkem768_sk_bytes)
-                .map_err(EnclaveError::from)?;
+                .map_err(WorkerError::from)?;
         let scope_key = (
             account_id.trim().to_string(),
             mailbox_id.trim().to_string(),
@@ -471,7 +477,7 @@ impl EnclaveSession {
         x25519_sk_bytes: &[u8],
         mlkem768_sk_bytes: &[u8],
         now_ms: i64,
-    ) -> Result<(), EnclaveError> {
+    ) -> Result<(), WorkerError> {
         self.import_mailbox_hybrid_key_scoped(
             "",
             "",
@@ -489,8 +495,8 @@ impl EnclaveSession {
         epoch: KeyEpoch,
         caller_keys: Option<(&[u8], &[u8])>,
         now_ms: i64,
-        f: impl FnOnce(&HybridSecretKeyBundle) -> Result<R, EnclaveError>,
-    ) -> Result<R, EnclaveError> {
+        f: impl FnOnce(&HybridSecretKeyBundle) -> Result<R, WorkerError>,
+    ) -> Result<R, WorkerError> {
         self.with_hybrid_secret_key_scoped_opt(
             Some(account_id),
             mailbox_id,
@@ -508,11 +514,11 @@ impl EnclaveSession {
         epoch: KeyEpoch,
         caller_keys: Option<(&[u8], &[u8])>,
         now_ms: i64,
-        f: impl FnOnce(&HybridSecretKeyBundle) -> Result<R, EnclaveError>,
-    ) -> Result<R, EnclaveError> {
+        f: impl FnOnce(&HybridSecretKeyBundle) -> Result<R, WorkerError>,
+    ) -> Result<R, WorkerError> {
         if let Some((x25519_sk, mlkem768_sk)) = caller_keys {
             let bundle = HybridSecretKeyBundle::from_raw_keys(epoch, x25519_sk, mlkem768_sk)
-                .map_err(EnclaveError::from)?;
+                .map_err(WorkerError::from)?;
             return f(&bundle);
         }
         let scope_key = (
@@ -533,7 +539,7 @@ impl EnclaveSession {
         if let Some(acct) = account_id {
             verify_scope_matches_unlocked_account(acct, unlocked)?;
         } else if unlocked.account_uuid.iter().all(|&b| b == 0) {
-            return Err(EnclaveError::InvalidPayload(
+            return Err(WorkerError::InvalidPayload(
                 "All-zero account_uuid session is not permitted".to_string(),
             ));
         }
@@ -548,11 +554,11 @@ impl EnclaveSession {
         x25519_sk_bytes: &[u8],
         mlkem768_sk_bytes: &[u8],
         now_ms: i64,
-    ) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
         validate_mailbox_kind(kind)?;
         self.touch(now_ms);
         unseal_mailbox_hybrid_v4_with_raw_keys(x25519_sk_bytes, mlkem768_sk_bytes, blob, kind)
-            .map_err(EnclaveError::from)
+            .map_err(WorkerError::from)
     }
 
     pub fn unseal_mailbox_hybrid_scoped(
@@ -562,7 +568,7 @@ impl EnclaveSession {
         blob: &[u8],
         kind: &str,
         now_ms: i64,
-    ) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
         self.unseal_mailbox_hybrid_scoped_opt(Some(account_id), mailbox_id, blob, kind, now_ms)
     }
 
@@ -573,15 +579,15 @@ impl EnclaveSession {
         blob: &[u8],
         kind: &str,
         now_ms: i64,
-    ) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
         validate_mailbox_kind(kind)?;
         self.touch(now_ms);
         if blob.is_empty() {
-            return Err(EnclaveError::Core(
+            return Err(WorkerError::Core(
                 elektrine_core::CoreError::MalformedEnvelope,
             ));
         }
-        let epoch = KeyEpoch::new(blob[0]).map_err(EnclaveError::from)?;
+        let epoch = KeyEpoch::new(blob[0]).map_err(WorkerError::from)?;
         let scope_key = (
             account_id.unwrap_or("").trim().to_string(),
             mailbox_id.trim().to_string(),
@@ -594,18 +600,18 @@ impl EnclaveSession {
                 .imported_mailbox_hybrid_keys
                 .get(&scope_key)
                 .expect("checked contains_key");
-            return unseal_mailbox_hybrid_v4(imported, blob, kind).map_err(EnclaveError::from);
+            return unseal_mailbox_hybrid_v4(imported, blob, kind).map_err(WorkerError::from);
         }
         let unlocked = self.unlocked_session_mut()?;
         if let Some(acct) = account_id {
             verify_scope_matches_unlocked_account(acct, unlocked)?;
         } else if unlocked.account_uuid.iter().all(|&b| b == 0) {
-            return Err(EnclaveError::InvalidPayload(
+            return Err(WorkerError::InvalidPayload(
                 "All-zero account_uuid session is not permitted".to_string(),
             ));
         }
         let sk = unlocked.get_or_derive_epoch_sk(epoch)?;
-        unseal_mailbox_hybrid_v4(sk, blob, kind).map_err(EnclaveError::from)
+        unseal_mailbox_hybrid_v4(sk, blob, kind).map_err(WorkerError::from)
     }
 
     pub fn unseal_mailbox_hybrid(
@@ -613,7 +619,7 @@ impl EnclaveSession {
         blob: &[u8],
         kind: &str,
         now_ms: i64,
-    ) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+    ) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
         self.unseal_mailbox_hybrid_scoped_opt(None, "", blob, kind, now_ms)
     }
 }
@@ -621,16 +627,16 @@ impl EnclaveSession {
 pub(crate) fn verify_scope_matches_unlocked_account(
     account_id: &str,
     unlocked: &UnlockedSession,
-) -> Result<(), EnclaveError> {
+) -> Result<(), WorkerError> {
     if unlocked.account_uuid.iter().all(|&b| b == 0) {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "All-zero unlocked account UUID is not permitted".to_string(),
         ));
     }
     let trimmed = account_id.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
         if unlocked.has_explicit_account {
-            return Err(EnclaveError::InvalidPayload(
+            return Err(WorkerError::InvalidPayload(
                 "Empty or default account scope cannot bypass explicit account binding".to_string(),
             ));
         }
@@ -638,13 +644,13 @@ pub(crate) fn verify_scope_matches_unlocked_account(
     }
     if let Ok(parsed) = uuid::Uuid::parse_str(trimmed) {
         if parsed.as_bytes().iter().all(|&b| b == 0) {
-            return Err(EnclaveError::InvalidPayload(
+            return Err(WorkerError::InvalidPayload(
                 "All-zero account UUID scope is not permitted".to_string(),
             ));
         }
         if parsed.as_bytes() != &unlocked.account_uuid {
-            return Err(EnclaveError::InvalidPayload(
-                "Account scope does not match unlocked enclave session".to_string(),
+            return Err(WorkerError::InvalidPayload(
+                "Account scope does not match unlocked worker session".to_string(),
             ));
         }
         return Ok(());
@@ -658,8 +664,8 @@ pub(crate) fn verify_scope_matches_unlocked_account(
     if trimmed.eq_ignore_ascii_case(&unlocked_str) {
         return Ok(());
     }
-    Err(EnclaveError::InvalidPayload(
-        "Account scope does not match unlocked enclave session".to_string(),
+    Err(WorkerError::InvalidPayload(
+        "Account scope does not match unlocked worker session".to_string(),
     ))
 }
 
@@ -670,7 +676,7 @@ mod tests {
 
     #[test]
     fn unlock_raw_clears_imported_mailbox_hybrid_keys_from_prior_account() {
-        let mut session = EnclaveSession::new();
+        let mut session = WorkerSession::new();
         let mut mvk_a = [0x11u8; 32];
         let mut mvk_b = [0x22u8; 32];
 
@@ -707,7 +713,7 @@ mod tests {
 
     #[test]
     fn m08_scoped_mailbox_keys_isolate_accounts_and_auto_lock_while_session_locked() {
-        let mut session = EnclaveSession::new();
+        let mut session = WorkerSession::new();
         session.set_auto_lock_timeout_ms(5_000);
         assert!(session.is_locked());
 
@@ -794,7 +800,7 @@ mod tests {
 
     #[test]
     fn med13_imported_key_cap_and_per_scope_idle_eviction() {
-        let mut session = EnclaveSession::new();
+        let mut session = WorkerSession::new();
         session.set_auto_lock_timeout_ms(5_000);
 
         // Per-scope idle tracking: activity in acct-a does not keep acct-b alive
@@ -897,7 +903,7 @@ mod tests {
 
     #[test]
     fn med15_rejects_all_zero_uuid_and_empty_or_default_scope_bypass() {
-        let mut session = EnclaveSession::new();
+        let mut session = WorkerSession::new();
         let mut raw_mvk = [0x44u8; 32];
         assert!(
             session
@@ -964,7 +970,7 @@ mod tests {
 
     #[test]
     fn p13_epoch_kem_cache_populates_reuses_and_clears_on_lock() {
-        let mut session = EnclaveSession::new();
+        let mut session = WorkerSession::new();
         let mut raw_mvk = [0x44u8; 32];
         session
             .unlock_raw(&[9u8; 16], &mut raw_mvk, 1, 1_000)

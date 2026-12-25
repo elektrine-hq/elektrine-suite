@@ -7,8 +7,8 @@ export type CustodyMode = "Mode0" | "Mode1";
 export type SearchScope = "all" | "mail" | "chat" | "engram" | "soma" | "ap";
 export type VoucherPurpose = "maid_vpn_exit" | "outbound_smtp_quota";
 
-export type EnclaveErrorCode =
-  | "EnclaveLocked"
+export type WorkerErrorCode =
+  | "WorkerLocked"
   | "AlreadyUnlocked"
   | "AutoLockTimeout"
   | "InvalidPayload"
@@ -71,18 +71,18 @@ export interface PreparedOmnibarQuery {
   limit: number;
 }
 
-export interface EnclaveRpcRequest<T = unknown> {
+export interface WorkerRpcRequest<T = unknown> {
   id: string;
   cmd: string;
   payload: T;
 }
 
-export interface EnclaveRpcResponse<T = unknown> {
+export interface WorkerRpcResponse<T = unknown> {
   id: string;
   ok: boolean;
   data?: T;
   error?: string;
-  code?: EnclaveErrorCode;
+  code?: WorkerErrorCode;
 }
 
 export interface StatusPayload {}
@@ -319,7 +319,7 @@ export interface OpenMlsProcessedOutput {
   state_b64: Base64String;
 }
 
-export type EnclaveCommandRequest =
+export type WorkerCommandRequest =
   | { id: string; cmd: "status"; payload: StatusPayload }
   | { id: string; cmd: "lock"; payload: LockPayload }
   | { id: string; cmd: "unlock_raw"; payload: UnlockRawPayload }
@@ -339,36 +339,36 @@ export type EnclaveCommandRequest =
   | { id: string; cmd: "unblind_voucher"; payload: UnblindVoucherPayload }
   | { id: string; cmd: "verify_franking"; payload: VerifyFrankingPayload };
 
-export type EnclaveCommandResponse =
-  | EnclaveRpcResponse<StatusData>
-  | EnclaveRpcResponse<LockData>
-  | EnclaveRpcResponse<UnlockData>
-  | EnclaveRpcResponse<GetPublicBundleData>
-  | EnclaveRpcResponse<SealHeaderHybridData>
-  | EnclaveRpcResponse<UnsealData>
-  | EnclaveRpcResponse<SealBodyHybridData>
-  | EnclaveRpcResponse<SealChatHybridData>
-  | EnclaveRpcResponse<ImportMailboxHybridKeyData>
-  | EnclaveRpcResponse<SealCasChunkData>
-  | EnclaveRpcResponse<BuildFts5QueryData>
-  | EnclaveRpcResponse<BlindVoucherData>
-  | EnclaveRpcResponse<UnblindVoucherData>
-  | EnclaveRpcResponse<VerifyFrankingData>;
+export type WorkerCommandResponse =
+  | WorkerRpcResponse<StatusData>
+  | WorkerRpcResponse<LockData>
+  | WorkerRpcResponse<UnlockData>
+  | WorkerRpcResponse<GetPublicBundleData>
+  | WorkerRpcResponse<SealHeaderHybridData>
+  | WorkerRpcResponse<UnsealData>
+  | WorkerRpcResponse<SealBodyHybridData>
+  | WorkerRpcResponse<SealChatHybridData>
+  | WorkerRpcResponse<ImportMailboxHybridKeyData>
+  | WorkerRpcResponse<SealCasChunkData>
+  | WorkerRpcResponse<BuildFts5QueryData>
+  | WorkerRpcResponse<BlindVoucherData>
+  | WorkerRpcResponse<UnblindVoucherData>
+  | WorkerRpcResponse<VerifyFrankingData>;
 
-export type EnclaveEventType =
+export type WorkerEventType =
   | "lock"
   | "unlock"
   | "auto_lock_tickle"
   | "custody_upgraded";
 
-export interface EnclaveEvent<T = unknown> {
-  type: EnclaveEventType;
+export interface WorkerEvent<T = unknown> {
+  type: WorkerEventType;
   timestamp_ms: number;
   payload?: T;
 }
 
-export function init_enclave(): void;
-export function dispatch_enclave_rpc_wasm(request_json: string): string;
+export function init_worker(): void;
+export function dispatch_worker_rpc_wasm(request_json: string): string;
 export function seal_cas_chunk_binary_wasm(
   epoch: number,
   cas_master_seed: Uint8Array,
@@ -399,7 +399,7 @@ export function unseal_mailbox_hybrid_v4_binary_wasm(
   kind: string,
 ): Uint8Array;
 
-export interface IEnclaveClient {
+export interface IWorkerClient {
   status(): Promise<StatusData>;
   lock(): Promise<LockData>;
   unlockRaw(payload: UnlockRawPayload): Promise<UnlockData>;

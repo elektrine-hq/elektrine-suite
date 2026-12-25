@@ -1,4 +1,4 @@
-use crate::EnclaveError;
+use crate::WorkerError;
 use elektrine_core::{LocalSearchScope, build_local_fts5_omnibar_query};
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,7 @@ pub struct PreparedOmnibarQueryDto {
     pub limit: u32,
 }
 
-pub fn parse_search_scope(s: &str) -> Result<LocalSearchScope, EnclaveError> {
+pub fn parse_search_scope(s: &str) -> Result<LocalSearchScope, WorkerError> {
     match s.trim().to_ascii_lowercase().as_str() {
         "all" => Ok(LocalSearchScope::All),
         "mail" => Ok(LocalSearchScope::Mail),
@@ -18,7 +18,7 @@ pub fn parse_search_scope(s: &str) -> Result<LocalSearchScope, EnclaveError> {
         "engram" => Ok(LocalSearchScope::Engram),
         "soma" => Ok(LocalSearchScope::Soma),
         "ap" | "activitypub" => Ok(LocalSearchScope::ActivityPub),
-        other => Err(EnclaveError::InvalidPayload(format!(
+        other => Err(WorkerError::InvalidPayload(format!(
             "Unsupported search scope: '{other}'. Expected all, mail, chat, engram, soma, or ap."
         ))),
     }
@@ -28,11 +28,11 @@ pub fn build_fts5_query(
     query: &str,
     scope: &str,
     limit: Option<u32>,
-) -> Result<PreparedOmnibarQueryDto, EnclaveError> {
+) -> Result<PreparedOmnibarQueryDto, WorkerError> {
     let resolved_scope = parse_search_scope(scope)?;
     let lim = limit.unwrap_or(50);
     let prepared =
-        build_local_fts5_omnibar_query(query, resolved_scope, lim).map_err(EnclaveError::from)?;
+        build_local_fts5_omnibar_query(query, resolved_scope, lim).map_err(WorkerError::from)?;
 
     Ok(PreparedOmnibarQueryDto {
         sql: prepared.sql,

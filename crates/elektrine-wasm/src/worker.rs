@@ -10,12 +10,9 @@ use crate::crypto_bridge::{
     verify_franking, verify_franking_commitment,
 };
 use crate::fts5::build_fts5_query;
-use crate::kt_stark::{
-    KtStarkProof, KtTransitionInput, prove_kt_stark_transition, verify_kt_stark_transition,
-};
 use crate::openmls_engine::SnapshotSealContext;
-use crate::session::{EnclaveSession, UnlockedSession, verify_scope_matches_unlocked_account};
-use crate::{EnclaveError, MAX_HYBRID_SEAL_FLOOR, validate_mailbox_kind};
+use crate::session::{UnlockedSession, WorkerSession, verify_scope_matches_unlocked_account};
+use crate::{MAX_HYBRID_SEAL_FLOOR, WorkerError, validate_mailbox_kind};
 use elektrine_core::{
     AliasRevokedBitmap, BODY_BLOB_LEN, BlindVoucherResponse, BodyBlob, ChatFrame, FrankingStamp,
     HEADER_BLOB_LEN, HeaderBlob, HybridPublicKeyBundle, KeyEpoch, MLKEM768_EK_LEN, MasterVaultKey,
@@ -27,7 +24,7 @@ use elektrine_core::{
 };
 use serde::{Deserialize, Serialize};
 
-static GLOBAL_SESSION: Mutex<Option<EnclaveSession>> = Mutex::new(None);
+static GLOBAL_SESSION: Mutex<Option<WorkerSession>> = Mutex::new(None);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn current_time_ms() -> i64 {
@@ -52,7 +49,7 @@ pub fn current_time_ms() -> i64 {
     js_date_now() as i64
 }
 
-pub fn with_session<R>(f: impl FnOnce(&mut EnclaveSession) -> R) -> R {
+pub fn with_session<R>(f: impl FnOnce(&mut WorkerSession) -> R) -> R {
     let mut lock = GLOBAL_SESSION.lock().unwrap_or_else(|e| {
         let mut g = e.into_inner();
         if let Some(session) = g.as_mut() {
@@ -61,34 +58,57 @@ pub fn with_session<R>(f: impl FnOnce(&mut EnclaveSession) -> R) -> R {
         g
     });
     if lock.is_none() {
-        *lock = Some(EnclaveSession::new());
+        *lock = Some(WorkerSession::new());
     }
     f(lock.as_mut().expect("GLOBAL_SESSION initialized"))
 }
 
+pub use crate::openmls_engine::zeroize_string;
+
 pub fn zeroize_json_value(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::String(s) => {
-            crate::openmls_engine::zeroize_string(s);
+            zeroize_string(s);
+        }
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+            *val = serde_json::Value::Null;
         }
         serde_json::Value::Array(arr) => {
             for item in arr.iter_mut() {
                 zeroize_json_value(item);
+                *item = serde_json::Value::Null;
             }
             arr.clear();
         }
         serde_json::Value::Object(map) => {
             for (_, v) in map.iter_mut() {
                 zeroize_json_value(v);
+                *v = serde_json::Value::Null;
             }
             map.clear();
         }
-        _ => {}
+        serde_json::Value::Null => {}
     }
 }
 
+fn zeroize_rpc_response(res: &mut WorkerRpcResponse) {
+    zeroize_string(&mut res.id);
+    if let Some(ref mut data) = res.data {
+        zeroize_json_value(data);
+    }
+    res.data = None;
+    if let Some(ref mut err) = res.error {
+        zeroize_string(err);
+    }
+    res.error = None;
+    if let Some(ref mut code) = res.code {
+        zeroize_string(code);
+    }
+    res.code = None;
+}
+
 #[derive(Debug, Deserialize)]
-pub struct EnclaveRpcEnvelope {
+pub struct WorkerRpcEnvelope {
     pub id: String,
     pub cmd: String,
     #[serde(default)]
@@ -96,7 +116,7 @@ pub struct EnclaveRpcEnvelope {
 }
 
 #[derive(Debug, Serialize)]
-pub struct EnclaveRpcResponse {
+pub struct WorkerRpcResponse {
     pub id: String,
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,34 +127,56 @@ pub struct EnclaveRpcResponse {
     pub code: Option<String>,
 }
 
-pub fn dispatch_enclave_rpc(request_json: &str) -> String {
-    let mut envelope: EnclaveRpcEnvelope = match serde_json::from_str(request_json) {
+/// Parses and dispatches an owned RPC request JSON string, explicitly zeroizing
+/// `request_json`, the parsed `envelope` payload, the structured `response`, and
+/// the serialized UTF-8 response buffer before returning the caller's projection.
+pub fn dispatch_worker_rpc_with<R>(
+    mut request_json: String,
+    consume_serialized: impl FnOnce(&str) -> R,
+) -> R {
+    let parsed = serde_json::from_str::<WorkerRpcEnvelope>(&request_json);
+    zeroize_string(&mut request_json);
+
+    let mut envelope = match parsed {
         Ok(env) => env,
         Err(e) => {
-            let res = EnclaveRpcResponse {
+            let mut res = WorkerRpcResponse {
                 id: "unknown".to_string(),
                 ok: false,
                 data: None,
                 error: Some(format!("Invalid JSON request envelope: {e}")),
                 code: Some("InvalidJson".to_string()),
             };
-            return serde_json::to_string(&res).unwrap();
+            let mut serialized_bytes =
+                Zeroizing::new(serde_json::to_vec(&res).unwrap_or_else(|_| {
+                    br#"{"id":"unknown","ok":false,"error":"Failed to serialize response","code":"InternalError"}"#
+                        .to_vec()
+                }));
+            zeroize_rpc_response(&mut res);
+            let serialized_str = std::str::from_utf8(&serialized_bytes).unwrap_or(
+                r#"{"id":"unknown","ok":false,"error":"Failed to serialize response","code":"InternalError"}"#,
+            );
+            let out = consume_serialized(serialized_str);
+            zeroize_with_fence(&mut *serialized_bytes);
+            return out;
         }
     };
 
     let req_id = envelope.id.clone();
     let result = with_session(|session| dispatch_command(session, &envelope));
     zeroize_json_value(&mut envelope.payload);
+    zeroize_string(&mut envelope.id);
+    zeroize_string(&mut envelope.cmd);
 
     let mut response = match result {
-        Ok(data) => EnclaveRpcResponse {
+        Ok(data) => WorkerRpcResponse {
             id: req_id,
             ok: true,
             data: Some(data),
             error: None,
             code: None,
         },
-        Err(err) => EnclaveRpcResponse {
+        Err(err) => WorkerRpcResponse {
             id: req_id,
             ok: false,
             data: None,
@@ -143,20 +185,31 @@ pub fn dispatch_enclave_rpc(request_json: &str) -> String {
         },
     };
 
-    let serialized = serde_json::to_string(&response).unwrap_or_else(|_| {
-        r#"{"id":"unknown","ok":false,"error":"Failed to serialize response","code":"InternalError"}"#
-            .to_string()
-    });
-    if let Some(ref mut data) = response.data {
-        zeroize_json_value(data);
-    }
-    serialized
+    let mut serialized_bytes = Zeroizing::new(serde_json::to_vec(&response).unwrap_or_else(|_| {
+        br#"{"id":"unknown","ok":false,"error":"Failed to serialize response","code":"InternalError"}"#
+            .to_vec()
+    }));
+    zeroize_rpc_response(&mut response);
+    let serialized_str = std::str::from_utf8(&serialized_bytes).unwrap_or(
+        r#"{"id":"unknown","ok":false,"error":"Failed to serialize response","code":"InternalError"}"#,
+    );
+    let out = consume_serialized(serialized_str);
+    zeroize_with_fence(&mut *serialized_bytes);
+    out
+}
+
+pub fn dispatch_worker_rpc_owned(request_json: String) -> String {
+    dispatch_worker_rpc_with(request_json, str::to_string)
+}
+
+pub fn dispatch_worker_rpc(request_json: &str) -> String {
+    dispatch_worker_rpc_owned(request_json.to_string())
 }
 
 fn dispatch_command(
-    session: &mut EnclaveSession,
-    envelope: &EnclaveRpcEnvelope,
-) -> Result<serde_json::Value, EnclaveError> {
+    session: &mut WorkerSession,
+    envelope: &WorkerRpcEnvelope,
+) -> Result<serde_json::Value, WorkerError> {
     let now = current_time_ms();
     session.check_auto_lock(now);
     let payload = &envelope.payload;
@@ -166,7 +219,7 @@ fn dispatch_command(
             session.check_auto_lock(now);
             let status = session.status(now);
             serde_json::to_value(status)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "lock" => {
             session.lock();
@@ -177,7 +230,7 @@ fn dispatch_command(
             let mvk_raw = payload["mvk_b64"]
                 .as_str()
                 .or_else(|| payload["mvk"].as_str())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing mvk_b64".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing mvk_b64".to_string()))?;
             let mut raw_mvk = Zeroizing::new(parse_bytes_32(mvk_raw)?);
             let account_id_label = payload
                 .get("account_id")
@@ -189,16 +242,16 @@ fn dispatch_command(
             let (account_uuid, has_explicit_account) = match payload.get("account_uuid") {
                 Some(v) if !v.is_null() => {
                     let s = v.as_str().map(str::trim).ok_or_else(|| {
-                        EnclaveError::InvalidPayload("account_uuid must be a string".to_string())
+                        WorkerError::InvalidPayload("account_uuid must be a string".to_string())
                     })?;
                     if s.is_empty() || s.eq_ignore_ascii_case("default") {
-                        return Err(EnclaveError::InvalidPayload(
+                        return Err(WorkerError::InvalidPayload(
                             "account_uuid cannot be empty or 'default'".to_string(),
                         ));
                     }
                     let parsed = parse_uuid(s)?;
                     if parsed.iter().all(|&b| b == 0) {
-                        return Err(EnclaveError::InvalidPayload(
+                        return Err(WorkerError::InvalidPayload(
                             "All-zero account_uuid is not permitted".to_string(),
                         ));
                     }
@@ -207,13 +260,13 @@ fn dispatch_command(
                 _ => {
                     if let Some(ref label) = account_id_label {
                         if label.eq_ignore_ascii_case("default") {
-                            return Err(EnclaveError::InvalidPayload(
+                            return Err(WorkerError::InvalidPayload(
                                 "account_id cannot be 'default'".to_string(),
                             ));
                         }
                         if let Ok(parsed) = parse_uuid(label) {
                             if parsed.iter().all(|&b| b == 0) {
-                                return Err(EnclaveError::InvalidPayload(
+                                return Err(WorkerError::InvalidPayload(
                                     "All-zero account_id UUID is not permitted".to_string(),
                                 ));
                             }
@@ -242,10 +295,10 @@ fn dispatch_command(
 
             let epoch = if let Some(val) = payload.get("epoch") {
                 let e = val.as_u64().ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Epoch must be an integer".to_string())
+                    WorkerError::InvalidPayload("Epoch must be an integer".to_string())
                 })?;
                 if e == 0 || e > u8::MAX as u64 {
-                    return Err(EnclaveError::Core(
+                    return Err(WorkerError::Core(
                         elektrine_core::CoreError::InvalidKeyEpoch,
                     ));
                 }
@@ -275,14 +328,14 @@ fn dispatch_command(
             verify_optional_account_binding(payload, unlocked)?;
             let target_epoch = if let Some(val) = payload.get("epoch") {
                 let e = val.as_u64().ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Epoch must be an integer".to_string())
+                    WorkerError::InvalidPayload("Epoch must be an integer".to_string())
                 })?;
                 if e > 255 || e == 0 {
-                    return Err(EnclaveError::Core(
+                    return Err(WorkerError::Core(
                         elektrine_core::CoreError::InvalidKeyEpoch,
                     ));
                 }
-                KeyEpoch::new(e as u8).map_err(EnclaveError::from)?
+                KeyEpoch::new(e as u8).map_err(WorkerError::from)?
             } else {
                 unlocked.active_epoch
             };
@@ -290,7 +343,7 @@ fn dispatch_command(
             let (pk_bundle, _sk_bundle) = unlocked
                 .mvk
                 .derive_epoch_kem_keypair(target_epoch)
-                .map_err(EnclaveError::from)?;
+                .map_err(WorkerError::from)?;
 
             let pk_bytes = pk_bundle.to_bytes();
             let fp = encode_hex(&pk_bundle.fingerprint_blake3());
@@ -306,12 +359,14 @@ fn dispatch_command(
         "seal_header_hybrid" => {
             session.touch(now);
             let recipient_bundle = payload["recipient_bundle"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing recipient_bundle".to_string())
+                WorkerError::InvalidPayload("Missing recipient_bundle".to_string())
             })?;
-            let plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
+            let mut plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
             let aad = parse_optional_aad(&payload.get("aad").cloned())?;
 
-            let blob_b64 = seal_header_hybrid(recipient_bundle, &plaintext, aad.as_deref())?;
+            let blob_res = seal_header_hybrid(recipient_bundle, &plaintext, aad.as_deref());
+            zeroize_with_fence(&mut *plaintext);
+            let blob_b64 = blob_res?;
             Ok(serde_json::json!({
                 "blob": blob_b64,
                 "len": 2048
@@ -321,14 +376,14 @@ fn dispatch_command(
             session.touch(now);
             let blob_b64 = payload["blob"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing blob".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing blob".to_string()))?;
             let aad = parse_optional_aad(&payload.get("aad").cloned())?;
             let caller_keys = parse_optional_caller_hybrid_keys(payload)?;
             let (account_id, mailbox_id) = extract_mailbox_scope_ids(payload)?;
 
             let blob_bytes = decode_base64(blob_b64)?;
-            let blob = HeaderBlob::from_slice(&blob_bytes).map_err(EnclaveError::from)?;
-            let epoch = blob.key_epoch().map_err(EnclaveError::from)?;
+            let blob = HeaderBlob::from_slice(&blob_bytes).map_err(WorkerError::from)?;
+            let epoch = blob.key_epoch().map_err(WorkerError::from)?;
 
             let mut plain = session.with_hybrid_secret_key_scoped_opt(
                 account_id.as_deref(),
@@ -354,12 +409,14 @@ fn dispatch_command(
         "seal_body_hybrid" => {
             session.touch(now);
             let recipient_bundle = payload["recipient_bundle"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing recipient_bundle".to_string())
+                WorkerError::InvalidPayload("Missing recipient_bundle".to_string())
             })?;
-            let plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
+            let mut plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
             let aad = parse_optional_aad(&payload.get("aad").cloned())?;
 
-            let blob_b64 = seal_body_hybrid(recipient_bundle, &plaintext, aad.as_deref())?;
+            let blob_res = seal_body_hybrid(recipient_bundle, &plaintext, aad.as_deref());
+            zeroize_with_fence(&mut *plaintext);
+            let blob_b64 = blob_res?;
             Ok(serde_json::json!({
                 "blob": blob_b64,
                 "len": 65536
@@ -369,14 +426,14 @@ fn dispatch_command(
             session.touch(now);
             let blob_b64 = payload["blob"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing blob".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing blob".to_string()))?;
             let aad = parse_optional_aad(&payload.get("aad").cloned())?;
             let caller_keys = parse_optional_caller_hybrid_keys(payload)?;
             let (account_id, mailbox_id) = extract_mailbox_scope_ids(payload)?;
 
             let blob_bytes = decode_base64(blob_b64)?;
-            let blob = BodyBlob::from_slice(&blob_bytes).map_err(EnclaveError::from)?;
-            let epoch = blob.key_epoch().map_err(EnclaveError::from)?;
+            let blob = BodyBlob::from_slice(&blob_bytes).map_err(WorkerError::from)?;
+            let epoch = blob.key_epoch().map_err(WorkerError::from)?;
 
             let mut plain = session.with_hybrid_secret_key_scoped_opt(
                 account_id.as_deref(),
@@ -402,12 +459,14 @@ fn dispatch_command(
         "seal_chat_hybrid" => {
             session.touch(now);
             let recipient_bundle = payload["recipient_bundle"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing recipient_bundle".to_string())
+                WorkerError::InvalidPayload("Missing recipient_bundle".to_string())
             })?;
-            let plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
+            let mut plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
             let aad = parse_optional_aad(&payload.get("aad").cloned())?;
 
-            let frame_b64 = seal_chat_hybrid(recipient_bundle, &plaintext, aad.as_deref())?;
+            let frame_res = seal_chat_hybrid(recipient_bundle, &plaintext, aad.as_deref());
+            zeroize_with_fence(&mut *plaintext);
+            let frame_b64 = frame_res?;
             Ok(serde_json::json!({
                 "frame": frame_b64,
                 "len": 4096
@@ -417,14 +476,14 @@ fn dispatch_command(
             session.touch(now);
             let frame_b64 = payload["frame"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing frame".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing frame".to_string()))?;
             let aad = parse_optional_aad(&payload.get("aad").cloned())?;
             let caller_keys = parse_optional_caller_hybrid_keys(payload)?;
             let (account_id, mailbox_id) = extract_mailbox_scope_ids(payload)?;
 
             let frame_bytes = decode_base64(frame_b64)?;
-            let frame = ChatFrame::from_slice(&frame_bytes).map_err(EnclaveError::from)?;
-            let epoch = frame.key_epoch().map_err(EnclaveError::from)?;
+            let frame = ChatFrame::from_slice(&frame_bytes).map_err(WorkerError::from)?;
+            let epoch = frame.key_epoch().map_err(WorkerError::from)?;
 
             let mut plain = session.with_hybrid_secret_key_scoped_opt(
                 account_id.as_deref(),
@@ -452,17 +511,17 @@ fn dispatch_command(
                 .get("epoch")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Missing or invalid integer epoch".to_string())
+                    WorkerError::InvalidPayload("Missing or invalid integer epoch".to_string())
                 })?;
             if epoch_raw == 0 || epoch_raw > 255 {
-                return Err(EnclaveError::Core(
+                return Err(WorkerError::Core(
                     elektrine_core::CoreError::InvalidKeyEpoch,
                 ));
             }
             let (account_id, mailbox_id) = extract_mailbox_scope_ids(payload)?;
             let (x25519_sk, mlkem_sk) =
                 parse_optional_caller_hybrid_keys(payload)?.ok_or_else(|| {
-                    EnclaveError::InvalidPayload(
+                    WorkerError::InvalidPayload(
                         "Missing x25519_sk/x25519_priv and mlkem768_sk/mlkem_dk".to_string(),
                     )
                 })?;
@@ -479,7 +538,7 @@ fn dispatch_command(
         "unseal_mailbox_hybrid" => {
             let blob_b64 = payload["blob"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing blob".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing blob".to_string()))?;
             let kind = validate_mailbox_kind(
                 payload
                     .get("kind")
@@ -521,33 +580,35 @@ fn dispatch_command(
             session.touch(now);
             let epoch_raw = payload["epoch"]
                 .as_u64()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing epoch".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing epoch".to_string()))?;
             if epoch_raw > 255 || epoch_raw == 0 {
-                return Err(EnclaveError::Core(
+                return Err(WorkerError::Core(
                     elektrine_core::CoreError::InvalidKeyEpoch,
                 ));
             }
             let epoch = epoch_raw as u8;
             let seed_raw = payload["cas_master_seed"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing cas_master_seed".to_string())
+                WorkerError::InvalidPayload("Missing cas_master_seed".to_string())
             })?;
             let seed = Zeroizing::new(parse_bytes_32(seed_raw)?);
-            let account_uuid = parse_uuid(payload["account_uuid"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing account_uuid".to_string())
-            })?)?;
-            let chunk_id =
-                parse_uuid(payload["chunk_id"].as_str().ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Missing chunk_id".to_string())
+            let account_uuid =
+                parse_uuid(payload["account_uuid"].as_str().ok_or_else(|| {
+                    WorkerError::InvalidPayload("Missing account_uuid".to_string())
                 })?)?;
+            let chunk_id = parse_uuid(
+                payload["chunk_id"]
+                    .as_str()
+                    .ok_or_else(|| WorkerError::InvalidPayload("Missing chunk_id".to_string()))?,
+            )?;
             let chunk_index_raw = payload["chunk_index"]
                 .as_u64()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing chunk_index".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing chunk_index".to_string()))?;
             let chunk_index = u32::try_from(chunk_index_raw).map_err(|_| {
-                EnclaveError::InvalidPayload("chunk_index out of u32 range".to_string())
+                WorkerError::InvalidPayload("chunk_index out of u32 range".to_string())
             })?;
             let plaintext_b64 = payload["plaintext"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing plaintext".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing plaintext".to_string()))?;
             let mut plaintext = Zeroizing::new(decode_base64(plaintext_b64)?);
 
             let (chunk_b64, blake3_hex) = seal_cas_chunk(
@@ -569,25 +630,27 @@ fn dispatch_command(
         "unseal_cas_chunk" => {
             session.touch(now);
             let seed_raw = payload["cas_master_seed"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing cas_master_seed".to_string())
+                WorkerError::InvalidPayload("Missing cas_master_seed".to_string())
             })?;
             let seed = Zeroizing::new(parse_bytes_32(seed_raw)?);
-            let account_uuid = parse_uuid(payload["account_uuid"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing account_uuid".to_string())
-            })?)?;
-            let chunk_id =
-                parse_uuid(payload["chunk_id"].as_str().ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Missing chunk_id".to_string())
+            let account_uuid =
+                parse_uuid(payload["account_uuid"].as_str().ok_or_else(|| {
+                    WorkerError::InvalidPayload("Missing account_uuid".to_string())
                 })?)?;
+            let chunk_id = parse_uuid(
+                payload["chunk_id"]
+                    .as_str()
+                    .ok_or_else(|| WorkerError::InvalidPayload("Missing chunk_id".to_string()))?,
+            )?;
             let chunk_index_raw = payload["chunk_index"]
                 .as_u64()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing chunk_index".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing chunk_index".to_string()))?;
             let chunk_index = u32::try_from(chunk_index_raw).map_err(|_| {
-                EnclaveError::InvalidPayload("chunk_index out of u32 range".to_string())
+                WorkerError::InvalidPayload("chunk_index out of u32 range".to_string())
             })?;
             let chunk_b64 = payload["chunk"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing chunk".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing chunk".to_string()))?;
 
             let mut plain =
                 unseal_cas_chunk(&seed, &account_uuid, &chunk_id, chunk_index, chunk_b64)?;
@@ -601,19 +664,17 @@ fn dispatch_command(
             session.touch(now);
             let query = payload["query"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing query".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing query".to_string()))?;
             let scope = payload["scope"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing scope".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing scope".to_string()))?;
             let limit = match payload.get("limit") {
                 Some(v) if !v.is_null() => {
                     let raw = v.as_u64().ok_or_else(|| {
-                        EnclaveError::InvalidPayload(
-                            "limit must be an unsigned integer".to_string(),
-                        )
+                        WorkerError::InvalidPayload("limit must be an unsigned integer".to_string())
                     })?;
                     Some(u32::try_from(raw).map_err(|_| {
-                        EnclaveError::InvalidPayload("limit out of u32 range".to_string())
+                        WorkerError::InvalidPayload("limit out of u32 range".to_string())
                     })?)
                 }
                 _ => None,
@@ -621,39 +682,39 @@ fn dispatch_command(
 
             let res = build_fts5_query(query, scope, limit)?;
             serde_json::to_value(res)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "blind_voucher" => {
             session.touch(now);
             let pk_b64 = payload["issuer_pk_der"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
             let issuer_pk = parse_rsa_public_key(pk_b64)?;
             let issuer_pk_fp = rsa_public_key_fingerprint(&issuer_pk)?;
             let epoch_id_raw = payload["epoch_id"]
                 .as_u64()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing epoch_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing epoch_id".to_string()))?;
             let epoch_id = u32::try_from(epoch_id_raw).map_err(|_| {
-                EnclaveError::InvalidPayload("epoch_id out of u32 range".to_string())
+                WorkerError::InvalidPayload("epoch_id out of u32 range".to_string())
             })?;
             let purpose_str = payload["purpose"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing purpose".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing purpose".to_string()))?;
 
             let purpose = match purpose_str {
                 "maid_vpn_exit" => VoucherPurpose::MaidVpnExit,
                 "outbound_smtp_quota" => VoucherPurpose::OutboundSmtpQuota,
                 other => {
-                    return Err(EnclaveError::InvalidPayload(format!(
+                    return Err(WorkerError::InvalidPayload(format!(
                         "Invalid voucher purpose: '{other}'"
                     )));
                 }
             };
 
             let challenge =
-                PrivacyPassChallenge::generate(epoch_id, purpose).map_err(EnclaveError::from)?;
+                PrivacyPassChallenge::generate(epoch_id, purpose).map_err(WorkerError::from)?;
             let (blind_req, state) =
-                blind_privacy_pass_voucher(&issuer_pk, &challenge).map_err(EnclaveError::from)?;
+                blind_privacy_pass_voucher(&issuer_pk, &challenge).map_err(WorkerError::from)?;
 
             let blinding_state_id = uuid::Uuid::new_v4().to_string();
             session.store_blinding_state(
@@ -674,32 +735,30 @@ fn dispatch_command(
             session.touch(now);
             let pk_b64 = payload["issuer_pk_der"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
             let issuer_pk = parse_rsa_public_key(pk_b64)?;
             let issuer_pk_fp = rsa_public_key_fingerprint(&issuer_pk)?;
             let blind_sig_b64 = payload["blind_sig"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing blind_sig".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing blind_sig".to_string()))?;
             let blind_sig = decode_base64(blind_sig_b64)?;
             let blinding_state_id = payload["blinding_state_id"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing blinding_state_id".to_string())
+                WorkerError::InvalidPayload("Missing blinding_state_id".to_string())
             })?;
 
             let (state, challenge, stored_fp) = session
                 .take_blinding_state(blinding_state_id)
-                .ok_or_else(|| {
-                    EnclaveError::BlindingStateNotFound(blinding_state_id.to_string())
-                })?;
+                .ok_or_else(|| WorkerError::BlindingStateNotFound(blinding_state_id.to_string()))?;
 
             if issuer_pk_fp != stored_fp {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "Issuer public key does not match voucher blinding state".to_string(),
                 ));
             }
 
             let blind_resp = BlindVoucherResponse { blind_sig };
             let voucher = unblind_privacy_pass_voucher(&issuer_pk, &challenge, state, &blind_resp)
-                .map_err(EnclaveError::from)?;
+                .map_err(WorkerError::from)?;
 
             let nullifier = encode_hex(&voucher.replay_nullifier_sha256());
 
@@ -716,12 +775,12 @@ fn dispatch_command(
 
             let stamp_obj = payload
                 .get("stamp")
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing stamp".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing stamp".to_string()))?;
             let blake3_hex = stamp_obj["payload_blake3"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing stamp.payload_blake3".to_string())
+                WorkerError::InvalidPayload("Missing stamp.payload_blake3".to_string())
             })?;
             let hmac_hex = stamp_obj["server_hmac_sha256"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing stamp.server_hmac_sha256".to_string())
+                WorkerError::InvalidPayload("Missing stamp.server_hmac_sha256".to_string())
             })?;
 
             let stamp = FrankingStamp {
@@ -769,23 +828,23 @@ fn dispatch_command(
                 .get("password")
                 .or_else(|| payload.get("secret"))
                 .ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Missing password or secret".to_string())
+                    WorkerError::InvalidPayload("Missing password or secret".to_string())
                 })?;
             let mut secret = Zeroizing::new(parse_plaintext_or_base64(secret_val)?);
             let salt_val = payload
                 .get("salt")
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing salt".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing salt".to_string()))?;
             let mut salt = Zeroizing::new(parse_key_bytes_flexible(salt_val)?);
 
             let m_cost_raw = payload
                 .get("m")
                 .or_else(|| payload.get("m_cost_kib"))
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing m (KiB)".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing m (KiB)".to_string()))?;
             let m_cost = u32::try_from(m_cost_raw)
-                .map_err(|_| EnclaveError::InvalidPayload("m_cost out of u32 range".to_string()))?;
+                .map_err(|_| WorkerError::InvalidPayload("m_cost out of u32 range".to_string()))?;
             if !(19_456..=262_144).contains(&m_cost) {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "m_cost must be between 19456 and 262144 KiB".to_string(),
                 ));
             }
@@ -793,11 +852,11 @@ fn dispatch_command(
                 .get("t")
                 .or_else(|| payload.get("t_cost"))
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing t".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing t".to_string()))?;
             let t_cost = u32::try_from(t_cost_raw)
-                .map_err(|_| EnclaveError::InvalidPayload("t_cost out of u32 range".to_string()))?;
+                .map_err(|_| WorkerError::InvalidPayload("t_cost out of u32 range".to_string()))?;
             if !(2..=10).contains(&t_cost) {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "t_cost must be between 2 and 10".to_string(),
                 ));
             }
@@ -805,11 +864,11 @@ fn dispatch_command(
                 .get("p")
                 .or_else(|| payload.get("p_cost"))
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing p".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing p".to_string()))?;
             let p_cost = u32::try_from(p_cost_raw)
-                .map_err(|_| EnclaveError::InvalidPayload("p_cost out of u32 range".to_string()))?;
+                .map_err(|_| WorkerError::InvalidPayload("p_cost out of u32 range".to_string()))?;
             if !(1..=4).contains(&p_cost) {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "p_cost must be between 1 and 4".to_string(),
                 ));
             }
@@ -817,7 +876,7 @@ fn dispatch_command(
             let derived_res = derive_argon2id_raw(&secret, &salt, m_cost, t_cost, p_cost);
             zeroize_with_fence(&mut *secret);
             zeroize_with_fence(&mut *salt);
-            let derived = derived_res.map_err(EnclaveError::from)?;
+            let derived = derived_res.map_err(WorkerError::from)?;
             Ok(serde_json::json!({
                 "key": encode_base64(&*derived),
                 "key_hex": encode_hex(&*derived)
@@ -839,15 +898,13 @@ fn dispatch_command(
             let floor = match payload.get("floor") {
                 Some(v) if !v.is_null() => {
                     let raw = v.as_u64().ok_or_else(|| {
-                        EnclaveError::InvalidPayload(
-                            "floor must be an unsigned integer".to_string(),
-                        )
+                        WorkerError::InvalidPayload("floor must be an unsigned integer".to_string())
                     })?;
                     let parsed = usize::try_from(raw).map_err(|_| {
-                        EnclaveError::InvalidPayload("floor out of usize range".to_string())
+                        WorkerError::InvalidPayload("floor out of usize range".to_string())
                     })?;
                     if parsed > MAX_HYBRID_SEAL_FLOOR {
-                        return Err(EnclaveError::InvalidPayload(format!(
+                        return Err(WorkerError::InvalidPayload(format!(
                             "floor exceeds maximum allowed size ({MAX_HYBRID_SEAL_FLOOR} bytes)"
                         )));
                     }
@@ -862,37 +919,37 @@ fn dispatch_command(
             {
                 let bundle_bytes = decode_base64(bundle_b64)?;
                 let bundle =
-                    HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(EnclaveError::from)?;
+                    HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(WorkerError::from)?;
                 (bundle.key_epoch, bundle.x25519_pk, bundle.mlkem768_ek)
             } else {
                 let epoch_raw = payload
                     .get("epoch")
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| {
-                        EnclaveError::InvalidPayload("Missing or invalid integer epoch".to_string())
+                        WorkerError::InvalidPayload("Missing or invalid integer epoch".to_string())
                     })?;
                 if epoch_raw == 0 || epoch_raw > 255 {
-                    return Err(EnclaveError::Core(
+                    return Err(WorkerError::Core(
                         elektrine_core::CoreError::InvalidKeyEpoch,
                     ));
                 }
-                let epoch = KeyEpoch::new(epoch_raw as u8).map_err(EnclaveError::from)?;
+                let epoch = KeyEpoch::new(epoch_raw as u8).map_err(WorkerError::from)?;
                 let x_val = payload
                     .get("x25519_pk")
                     .or_else(|| payload.get("x25519_pub"))
                     .ok_or_else(|| {
-                        EnclaveError::InvalidPayload("Missing x25519_pk / x25519_pub".to_string())
+                        WorkerError::InvalidPayload("Missing x25519_pk / x25519_pub".to_string())
                     })?;
                 let m_val = payload
                     .get("mlkem768_ek")
                     .or_else(|| payload.get("mlkem_ek"))
                     .ok_or_else(|| {
-                        EnclaveError::InvalidPayload("Missing mlkem768_ek / mlkem_ek".to_string())
+                        WorkerError::InvalidPayload("Missing mlkem768_ek / mlkem_ek".to_string())
                     })?;
 
                 let x_bytes = parse_key_bytes_flexible(x_val)?;
                 if x_bytes.len() != 32 {
-                    return Err(EnclaveError::InvalidPayload(format!(
+                    return Err(WorkerError::InvalidPayload(format!(
                         "Expected 32-byte X25519 public key, found {}",
                         x_bytes.len()
                     )));
@@ -902,7 +959,7 @@ fn dispatch_command(
 
                 let m_bytes = parse_key_bytes_flexible(m_val)?;
                 if m_bytes.len() != MLKEM768_EK_LEN {
-                    return Err(EnclaveError::InvalidPayload(format!(
+                    return Err(WorkerError::InvalidPayload(format!(
                         "Expected {MLKEM768_EK_LEN}-byte ML-KEM-768 encapsulation key, found {}",
                         m_bytes.len()
                     )));
@@ -919,7 +976,7 @@ fn dispatch_command(
 
             let sealed =
                 seal_mailbox_hybrid_v4(epoch, &x25519_pk, &mlkem768_ek, &plaintext, kind, floor)
-                    .map_err(EnclaveError::from)?;
+                    .map_err(WorkerError::from)?;
 
             let mut out = serde_json::Map::new();
             out.insert("epoch".to_string(), serde_json::json!(sealed.epoch));
@@ -957,29 +1014,34 @@ fn dispatch_command(
             session.touch(now);
             let pk_b64 = payload["issuer_pk_der"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
             let issuer_pk = parse_rsa_public_key(pk_b64)?;
             let issuer_pk_fp = rsa_public_key_fingerprint(&issuer_pk)?;
             let token_val = payload
                 .get("token")
                 .or_else(|| payload.get("msg"))
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing token".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing token".to_string()))?;
             let mut token_bytes = Zeroizing::new(parse_key_bytes_flexible(token_val)?);
 
-            let out = blind_rsa_pss_sha256(&issuer_pk, &token_bytes).map_err(EnclaveError::from)?;
+            let mut out =
+                blind_rsa_pss_sha256(&issuer_pk, &token_bytes).map_err(WorkerError::from)?;
             zeroize_with_fence(&mut *token_bytes);
             let blinding_state_id = uuid::Uuid::new_v4().to_string();
+            let blinded_token_b64 = encode_base64(&out.blinded_msg);
+            let em_b64 = encode_base64(&out.em);
+            let r_inv_owned = Zeroizing::new(std::mem::take(&mut out.r_inv_be));
+            let em_owned = std::mem::take(&mut out.em);
             session.store_rsa_token_blinding_state(
                 blinding_state_id.clone(),
-                Zeroizing::new(out.r_inv_be.clone()),
-                out.em.clone(),
+                r_inv_owned,
+                em_owned,
                 issuer_pk_fp,
                 now,
             );
 
             Ok(serde_json::json!({
-                "blinded_token": encode_base64(&out.blinded_msg),
-                "em": encode_base64(&out.em),
+                "blinded_token": blinded_token_b64,
+                "em": em_b64,
                 "blinding_state_id": blinding_state_id
             }))
         }
@@ -987,13 +1049,13 @@ fn dispatch_command(
             session.touch(now);
             let pk_b64 = payload["issuer_pk_der"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing issuer_pk_der".to_string()))?;
             let issuer_pk = parse_rsa_public_key(pk_b64)?;
             let issuer_pk_fp = rsa_public_key_fingerprint(&issuer_pk)?;
             let blind_sig_val = payload
                 .get("blind_sig")
                 .or_else(|| payload.get("blind_signature"))
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing blind_sig".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing blind_sig".to_string()))?;
             let blind_sig = parse_key_bytes_flexible(blind_sig_val)?;
 
             if payload.get("r_inv").is_some()
@@ -1003,7 +1065,7 @@ fn dispatch_command(
                     .filter(|s| !s.trim().is_empty())
                     .is_none()
             {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "Direct r_inv unblinding is disabled; provide blinding_state_id".to_string(),
                 ));
             }
@@ -1012,16 +1074,16 @@ fn dispatch_command(
                 .get("blinding_state_id")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| EnclaveError::BlindingStateNotFound("missing".to_string()))?;
+                .ok_or_else(|| WorkerError::BlindingStateNotFound("missing".to_string()))?;
 
             let (mut r_inv_be, mut em_expected, stored_fp) = session
                 .take_rsa_token_blinding_state(state_id)
-                .ok_or_else(|| EnclaveError::BlindingStateNotFound(state_id.to_string()))?;
+                .ok_or_else(|| WorkerError::BlindingStateNotFound(state_id.to_string()))?;
 
             if issuer_pk_fp != stored_fp {
                 zeroize_with_fence(&mut *r_inv_be);
                 zeroize_with_fence(&mut *em_expected);
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "Issuer public key does not match RSA blinding state".to_string(),
                 ));
             }
@@ -1029,7 +1091,7 @@ fn dispatch_command(
             let sig_res = unblind_rsa_pss_sha256(&issuer_pk, &blind_sig, &r_inv_be, &em_expected);
             zeroize_with_fence(&mut *r_inv_be);
             zeroize_with_fence(&mut *em_expected);
-            let sig_bytes = sig_res.map_err(EnclaveError::from)?;
+            let sig_bytes = sig_res.map_err(WorkerError::from)?;
             Ok(serde_json::json!({
                 "signature": encode_base64(&sig_bytes),
                 "signature_hex": encode_hex(&sig_bytes)
@@ -1039,18 +1101,18 @@ fn dispatch_command(
             session.touch(now);
             let input_val = payload
                 .get("input")
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing input".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing input".to_string()))?;
             let input = Zeroizing::new(parse_plaintext_or_base64(input_val)?);
 
             let (blinded, state) =
                 if let Some(scalar_str) = payload.get("scalar").and_then(|v| v.as_str()) {
                     let mut scalar = Zeroizing::new(parse_bytes_512(scalar_str)?);
                     let res =
-                        voprf_client_blind_with_scalar(&input, &scalar).map_err(EnclaveError::from);
+                        voprf_client_blind_with_scalar(&input, &scalar).map_err(WorkerError::from);
                     zeroize_with_fence(&mut *scalar);
                     res?
                 } else {
-                    voprf_client_blind(&input).map_err(EnclaveError::from)?
+                    voprf_client_blind(&input).map_err(WorkerError::from)?
                 };
 
             let blinding_state_id = uuid::Uuid::new_v4().to_string();
@@ -1065,20 +1127,20 @@ fn dispatch_command(
         "voprf_unblind_and_finalize" => {
             session.touch(now);
             let state_id = payload["blinding_state_id"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing blinding_state_id".to_string())
+                WorkerError::InvalidPayload("Missing blinding_state_id".to_string())
             })?;
             let evaluated_str = payload["evaluated_element"].as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("Missing evaluated_element".to_string())
+                WorkerError::InvalidPayload("Missing evaluated_element".to_string())
             })?;
             let evaluated = parse_bytes_512(evaluated_str)?;
 
             let (state, mut input) = session
                 .take_voprf_blinding_state(state_id)
-                .ok_or_else(|| EnclaveError::BlindingStateNotFound(state_id.to_string()))?;
+                .ok_or_else(|| WorkerError::BlindingStateNotFound(state_id.to_string()))?;
 
             let output_res = voprf_client_unblind_and_finalize(&input, &state, &evaluated);
             zeroize_with_fence(&mut *input);
-            let output = output_res.map_err(EnclaveError::from)?;
+            let output = output_res.map_err(WorkerError::from)?;
 
             Ok(serde_json::json!({
                 "output": encode_base64(&*output),
@@ -1107,9 +1169,9 @@ fn dispatch_command(
             };
             let alias_index_raw = payload["alias_index"]
                 .as_u64()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing alias_index".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing alias_index".to_string()))?;
             let alias_index = u16::try_from(alias_index_raw).map_err(|_| {
-                EnclaveError::InvalidPayload("alias_index out of u16 range".to_string())
+                WorkerError::InvalidPayload("alias_index out of u16 range".to_string())
             })?;
             let burner_domain = payload
                 .get("burner_domain")
@@ -1123,7 +1185,7 @@ fn dispatch_command(
                 burner_domain,
             );
             zeroize_with_fence(&mut *alias_master_key);
-            let alias = alias_res.map_err(EnclaveError::from)?;
+            let alias = alias_res.map_err(WorkerError::from)?;
 
             Ok(serde_json::json!({
                 "alias": alias,
@@ -1148,7 +1210,7 @@ fn dispatch_command(
                 .or_else(|| payload.get("alias"))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Missing recipient_email or alias".to_string())
+                    WorkerError::InvalidPayload("Missing recipient_email or alias".to_string())
                 })?;
             let bitmap = match payload
                 .get("revoked_bitmap")
@@ -1162,7 +1224,7 @@ fn dispatch_command(
             let decoded_res =
                 decode_stateless_burner_alias(&alias_master_key, recipient_email, bitmap.as_ref());
             zeroize_with_fence(&mut *alias_master_key);
-            let decoded = decoded_res.map_err(EnclaveError::from)?;
+            let decoded = decoded_res.map_err(WorkerError::from)?;
 
             Ok(serde_json::json!({
                 "account_uuid": format_uuid(&decoded.account_uuid),
@@ -1201,7 +1263,7 @@ fn dispatch_command(
                 .get("message")
                 .or_else(|| payload.get("payload"))
                 .or_else(|| payload.get("activity"))
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing message".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing message".to_string()))?;
             let msg_bytes = Zeroizing::new(parse_plaintext_or_base64(msg_val)?);
 
             let (vk_bytes, sig_bytes) = if let Some(mvk_str) = payload
@@ -1237,7 +1299,7 @@ fn dispatch_command(
             };
             let device_id = payload["device_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing device_id".to_string()))?;
             let ciphersuite = payload.get("ciphersuite").and_then(|v| v.as_str());
             let state_b64 = payload.get("state_b64").and_then(|v| v.as_str());
             let out = session.openmls_mut(now).init_identity_with_seal(
@@ -1247,7 +1309,7 @@ fn dispatch_command(
                 Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_generate_key_package" => {
             session.touch(now);
@@ -1260,12 +1322,12 @@ fn dispatch_command(
             };
             let device_id = payload["device_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing device_id".to_string()))?;
             let out = session
                 .openmls_mut(now)
                 .generate_key_package_with_seal(device_id, Some(&seal_ctx))?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_create_group" => {
             session.touch(now);
@@ -1278,10 +1340,10 @@ fn dispatch_command(
             };
             let device_id = payload["device_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing device_id".to_string()))?;
             let group_id = payload["group_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing group_id".to_string()))?;
             let member_kps = parse_string_array(payload.get("member_key_packages_b64"));
             let pinned_keys = parse_optional_pinned_member_keys(payload)?;
             let out = session.openmls_mut(now).create_group_with_options(
@@ -1292,7 +1354,7 @@ fn dispatch_command(
                 Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_join_welcome" => {
             session.touch(now);
@@ -1305,7 +1367,7 @@ fn dispatch_command(
             };
             let welcome_b64 = payload["welcome_b64"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing welcome_b64".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing welcome_b64".to_string()))?;
             let expected_group_id = payload.get("expected_group_id").and_then(|v| v.as_str());
             let allow_classical = payload
                 .get("allow_classical")
@@ -1320,7 +1382,7 @@ fn dispatch_command(
                 Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_commit_roster" => {
             session.touch(now);
@@ -1333,10 +1395,10 @@ fn dispatch_command(
             };
             let device_id = payload["device_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing device_id".to_string()))?;
             let group_id = payload["group_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing group_id".to_string()))?;
             let add_kps = parse_string_array(payload.get("add_key_packages_b64"));
             let remove_ids = parse_string_array(payload.get("remove_device_ids"));
             let force_update = payload
@@ -1354,7 +1416,7 @@ fn dispatch_command(
                 Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_stage_commit" => {
             session.touch(now);
@@ -1367,10 +1429,10 @@ fn dispatch_command(
             };
             let device_id = payload["device_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing device_id".to_string()))?;
             let group_id = payload["group_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing group_id".to_string()))?;
             let add_kps = parse_string_array(payload.get("add_key_packages_b64"));
             let remove_ids = parse_string_array(payload.get("remove_device_ids"));
             let force_update = payload
@@ -1388,7 +1450,7 @@ fn dispatch_command(
                 Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_merge_pending_commit" => {
             session.touch(now);
@@ -1401,12 +1463,12 @@ fn dispatch_command(
             };
             let group_id = payload["group_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing group_id".to_string()))?;
             let out = session
                 .openmls_mut(now)
                 .merge_pending_commit_with_seal(group_id, Some(&seal_ctx))?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_clear_pending_commit" => {
             session.touch(now);
@@ -1419,12 +1481,12 @@ fn dispatch_command(
             };
             let group_id = payload["group_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing group_id".to_string()))?;
             let out = session
                 .openmls_mut(now)
                 .clear_pending_commit_with_seal(group_id, Some(&seal_ctx))?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_process_message" => {
             session.touch(now);
@@ -1437,10 +1499,10 @@ fn dispatch_command(
             };
             let group_id = payload["group_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing group_id".to_string()))?;
             let message_b64 = payload["message_b64"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing message_b64".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing message_b64".to_string()))?;
             let pinned_keys = parse_optional_pinned_member_keys(payload)?;
             let out = session.openmls_mut(now).process_message_with_options(
                 group_id,
@@ -1449,7 +1511,7 @@ fn dispatch_command(
                 Some(&seal_ctx),
             )?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_encrypt_application" => {
             session.touch(now);
@@ -1462,19 +1524,21 @@ fn dispatch_command(
             };
             let device_id = payload["device_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing device_id".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing device_id".to_string()))?;
             let group_id = payload["group_id"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing group_id".to_string()))?;
-            let plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing group_id".to_string()))?;
+            let mut plaintext = Zeroizing::new(parse_plaintext_or_base64(&payload["plaintext"])?);
             let out = session.openmls_mut(now).encrypt_application_with_seal(
                 device_id,
                 group_id,
                 &plaintext,
                 Some(&seal_ctx),
-            )?;
+            );
+            zeroize_with_fence(&mut *plaintext);
+            let out = out?;
             serde_json::to_value(&out)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "openmls_export_state" => {
             session.touch(now);
@@ -1504,7 +1568,7 @@ fn dispatch_command(
             };
             let state_b64 = payload["state_b64"]
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing state_b64".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing state_b64".to_string()))?;
             let allow_classical = payload
                 .get("allow_classical")
                 .and_then(|v| v.as_bool())
@@ -1521,18 +1585,18 @@ fn dispatch_command(
                 .get("secret_b64")
                 .or_else(|| payload.get("secret"))
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_b64".to_string()))?;
-            let secret_vec = Zeroizing::new(parse_bytes_32(secret_b64)?);
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing secret_b64".to_string()))?;
+            let mut secret_vec = Zeroizing::new(parse_bytes_32(secret_b64)?);
             let k_u64 = payload["threshold"]
                 .as_u64()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing threshold".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing threshold".to_string()))?;
             let n_u64 = payload["total_shards"]
                 .as_u64()
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing total_shards".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing total_shards".to_string()))?;
             let k = u8::try_from(k_u64)
-                .map_err(|_| EnclaveError::Core(elektrine_core::CoreError::ShamirSplitError))?;
+                .map_err(|_| WorkerError::Core(elektrine_core::CoreError::ShamirSplitError))?;
             let n = u8::try_from(n_u64)
-                .map_err(|_| EnclaveError::Core(elektrine_core::CoreError::ShamirSplitError))?;
+                .map_err(|_| WorkerError::Core(elektrine_core::CoreError::ShamirSplitError))?;
             let flags = payload
                 .get("flags")
                 .and_then(|v| v.as_u64())
@@ -1540,7 +1604,10 @@ fn dispatch_command(
                 .unwrap_or(elektrine_core::SHAMIR_FLAG_SRS_WRAPPED);
             let mut secret = Zeroizing::new([0u8; 32]);
             secret.copy_from_slice(&*secret_vec);
-            let shards = elektrine_core::shamir::split_secret(&secret, k, n, flags)?;
+            zeroize_with_fence(&mut *secret_vec);
+            let shards_res = elektrine_core::shamir::split_secret(&secret, k, n, flags);
+            zeroize_with_fence(&mut *secret);
+            let shards = shards_res?;
             let set_id_hex = shards
                 .first()
                 .map(|s| {
@@ -1550,27 +1617,28 @@ fn dispatch_command(
                         .collect::<String>()
                 })
                 .unwrap_or_default();
-            let codes: Vec<String> = shards
-                .iter()
-                .map(|s| s.to_code().to_string())
-                .collect();
-            Ok(serde_json::json!({
+            let mut codes: Vec<String> = shards.iter().map(|s| s.to_code().to_string()).collect();
+            let resp = serde_json::json!({
                 "set_id_hex": set_id_hex,
                 "threshold": k,
                 "total_shards": n,
                 "shards": codes,
-            }))
+            });
+            for code in &mut codes {
+                zeroize_string(code);
+            }
+            Ok(resp)
         }
         "shamir_reconstruct_secret" => {
             let raw_shards = payload
                 .get("shards")
                 .and_then(|v| v.as_array())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing shards array".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing shards array".to_string()))?;
             let mut parsed = Vec::with_capacity(raw_shards.len());
             for item in raw_shards {
-                let s = item
-                    .as_str()
-                    .ok_or(EnclaveError::Core(elektrine_core::CoreError::InvalidShamirShard))?;
+                let s = item.as_str().ok_or(WorkerError::Core(
+                    elektrine_core::CoreError::InvalidShamirShard,
+                ))?;
                 parsed.push(elektrine_core::shamir::ShamirShard::from_code(s)?);
             }
             let secret = elektrine_core::shamir::reconstruct_secret(&parsed)?;
@@ -1578,42 +1646,20 @@ fn dispatch_command(
                 "secret_b64": encode_base64(&*secret),
             }))
         }
-        "prove_kt_stark_transition" => {
-            let input: KtTransitionInput = serde_json::from_value(payload.clone())
-                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid KT STARK input: {e}")))?;
-            let proof = prove_kt_stark_transition(&input)?;
-            serde_json::to_value(&proof)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
-        }
-        "verify_kt_stark_transition" => {
-            let proof_val = payload.get("proof").unwrap_or(payload);
-            let proof: KtStarkProof = match serde_json::from_value(proof_val.clone()) {
-                Ok(p) => p,
-                Err(e) => {
-                    return Ok(serde_json::json!({
-                        "valid": false,
-                        "reason": format!("malformed_proof: {e}")
-                    }));
-                }
-            };
-            let result = verify_kt_stark_transition(&proof);
-            serde_json::to_value(&result)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
-        }
         "attested_rln_commit" => {
             let secret_bytes = Zeroizing::new(
                 payload
                     .get("secret_hex")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?
+                    .ok_or_else(|| WorkerError::InvalidPayload("Missing secret_hex".to_string()))?
                     .as_bytes()
                     .to_vec(),
             );
             let secret_hex = std::str::from_utf8(&secret_bytes)
-                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
+                .map_err(|e| WorkerError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
             let secret: Zeroizing<[u64; 4]> = Zeroizing::new(
                 elektrine_core::attested_rln::hex_to_fe4(secret_hex)
-                    .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?,
+                    .map_err(|e| WorkerError::InvalidPayload(format!("Invalid secret_hex: {e}")))?,
             );
             let commitment = elektrine_core::attested_rln::commit_identity(&secret);
             Ok(serde_json::json!({
@@ -1626,26 +1672,26 @@ fn dispatch_command(
                 payload
                     .get("secret_hex")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing secret_hex".to_string()))?
+                    .ok_or_else(|| WorkerError::InvalidPayload("Missing secret_hex".to_string()))?
                     .as_bytes()
                     .to_vec(),
             );
             let secret_hex = std::str::from_utf8(&secret_bytes)
-                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
+                .map_err(|e| WorkerError::InvalidPayload(format!("Invalid secret_hex: {e}")))?;
             let root_hex = payload
                 .get("merkle_root_hex")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
-                    EnclaveError::InvalidPayload("Missing merkle_root_hex".to_string())
+                    WorkerError::InvalidPayload("Missing merkle_root_hex".to_string())
                 })?;
             let domain = payload
                 .get("domain")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing domain".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing domain".to_string()))?;
             let epoch = payload
                 .get("epoch")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing epoch".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing epoch".to_string()))?;
             let slot = payload.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let message = payload
                 .get("message")
@@ -1664,17 +1710,15 @@ fn dispatch_command(
 
             let secret: Zeroizing<[u64; 4]> = Zeroizing::new(
                 elektrine_core::attested_rln::hex_to_fe4(secret_hex)
-                    .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid secret_hex: {e}")))?,
+                    .map_err(|e| WorkerError::InvalidPayload(format!("Invalid secret_hex: {e}")))?,
             );
             let merkle_root = elektrine_core::attested_rln::hex_to_fe4(root_hex)
-                .map_err(|e| EnclaveError::InvalidPayload(format!("Invalid root_hex: {e}")))?;
+                .map_err(|e| WorkerError::InvalidPayload(format!("Invalid root_hex: {e}")))?;
             let mut siblings = Vec::with_capacity(sibling_hexes.len());
             for h in &sibling_hexes {
-                siblings.push(
-                    elektrine_core::attested_rln::hex_to_fe4(h).map_err(|e| {
-                        EnclaveError::InvalidPayload(format!("Invalid sibling_hex: {e}"))
-                    })?,
-                );
+                siblings.push(elektrine_core::attested_rln::hex_to_fe4(h).map_err(|e| {
+                    WorkerError::InvalidPayload(format!("Invalid sibling_hex: {e}"))
+                })?);
             }
             let scope = elektrine_core::attested_rln::derive_scope(domain, epoch, slot);
             let msg_m = elektrine_core::attested_rln::hash_message(message.as_bytes());
@@ -1687,9 +1731,9 @@ fn dispatch_command(
                 elektrine_core::attested_rln::prove_rln(&witness, &merkle_root, &scope, &msg_m);
             drop(Zeroizing::new(std::mem::take(&mut witness.secret)));
             let proof = proof_res
-                .map_err(|e| EnclaveError::InvalidPayload(format!("RLN prove failed: {e}")))?;
+                .map_err(|e| WorkerError::InvalidPayload(format!("RLN prove failed: {e}")))?;
             serde_json::to_value(&proof)
-                .map_err(|e| EnclaveError::InternalError(format!("Serialization error: {e}")))
+                .map_err(|e| WorkerError::InternalError(format!("Serialization error: {e}")))
         }
         "attested_rln_verify" => {
             let proof_val = payload.get("proof").unwrap_or(payload);
@@ -1721,55 +1765,59 @@ fn dispatch_command(
                 payload
                     .get("scope_x_hex")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing scope_x_hex".to_string()))?,
+                    .ok_or_else(|| {
+                        WorkerError::InvalidPayload("Missing scope_x_hex".to_string())
+                    })?,
             )
-            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("{e}")))?;
             let nullifier = elektrine_core::attested_rln::hex_to_fe4(
                 payload
                     .get("nullifier_hex")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        EnclaveError::InvalidPayload("Missing nullifier_hex".to_string())
+                        WorkerError::InvalidPayload("Missing nullifier_hex".to_string())
                     })?,
             )
-            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("{e}")))?;
             let m1 = elektrine_core::attested_rln::hex_to_fe4(
                 payload
                     .get("msg_m1_hex")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing msg_m1_hex".to_string()))?,
+                    .ok_or_else(|| WorkerError::InvalidPayload("Missing msg_m1_hex".to_string()))?,
             )
-            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("{e}")))?;
             let y1 = elektrine_core::attested_rln::hex_to_fe4(
                 payload
                     .get("share_y1_hex")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        EnclaveError::InvalidPayload("Missing share_y1_hex".to_string())
+                        WorkerError::InvalidPayload("Missing share_y1_hex".to_string())
                     })?,
             )
-            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("{e}")))?;
             let m2 = elektrine_core::attested_rln::hex_to_fe4(
                 payload
                     .get("msg_m2_hex")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| EnclaveError::InvalidPayload("Missing msg_m2_hex".to_string()))?,
+                    .ok_or_else(|| WorkerError::InvalidPayload("Missing msg_m2_hex".to_string()))?,
             )
-            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("{e}")))?;
             let y2 = elektrine_core::attested_rln::hex_to_fe4(
                 payload
                     .get("share_y2_hex")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        EnclaveError::InvalidPayload("Missing share_y2_hex".to_string())
+                        WorkerError::InvalidPayload("Missing share_y2_hex".to_string())
                     })?,
             )
-            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("{e}")))?;
 
-            let secret = elektrine_core::attested_rln::recover_secret_from_shares(
-                &scope_x, &nullifier, &m1, &y1, &m2, &y2,
-            )
-            .map_err(|e| EnclaveError::InvalidPayload(format!("{e}")))?;
+            let secret = Zeroizing::new(
+                elektrine_core::attested_rln::recover_secret_from_shares(
+                    &scope_x, &nullifier, &m1, &y1, &m2, &y2,
+                )
+                .map_err(|e| WorkerError::InvalidPayload(format!("{e}")))?,
+            );
             let commitment = elektrine_core::attested_rln::commit_identity(&secret);
             Ok(serde_json::json!({
                 "slashed": true,
@@ -1788,30 +1836,34 @@ fn dispatch_command(
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(1);
             let current_epoch = KeyEpoch::new(current_epoch_raw)
-                .map_err(|_| EnclaveError::InvalidPayload("Invalid current_epoch".to_string()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Invalid current_epoch".to_string()))?;
             let next_epoch = current_epoch
                 .next()
-                .map_err(|_| EnclaveError::InvalidPayload("Epoch overflow".to_string()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Epoch overflow".to_string()))?;
 
-            let prev_kp = if let Some(b64) = payload.get("current_secret_b64").and_then(|v| v.as_str()) {
-                let raw = Zeroizing::new(decode_base64(b64)?);
-                let arr: [u8; EPOCH_SECRET_RAW_LEN] = raw.as_slice().try_into().map_err(|_| {
-                    EnclaveError::InvalidPayload(format!(
-                        "current_secret_b64 must decode to {EPOCH_SECRET_RAW_LEN} bytes"
-                    ))
-                })?;
-                IndependentEpochKeypair::from_entropy(current_epoch, &arr)
-                    .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?
-            } else {
-                IndependentEpochKeypair::generate(current_epoch)
-                    .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?
-            };
+            let prev_kp =
+                if let Some(b64) = payload.get("current_secret_b64").and_then(|v| v.as_str()) {
+                    let mut raw = Zeroizing::new(decode_base64(b64)?);
+                    let arr_res: Result<[u8; EPOCH_SECRET_RAW_LEN], _> = raw.as_slice().try_into();
+                    zeroize_with_fence(&mut *raw);
+                    let mut arr = Zeroizing::new(arr_res.map_err(|_| {
+                        WorkerError::InvalidPayload(format!(
+                            "current_secret_b64 must decode to {EPOCH_SECRET_RAW_LEN} bytes"
+                        ))
+                    })?);
+                    let kp_res = IndependentEpochKeypair::from_entropy(current_epoch, &arr);
+                    zeroize_with_fence(&mut *arr);
+                    kp_res.map_err(|e| WorkerError::InternalError(format!("{e:?}")))?
+                } else {
+                    IndependentEpochKeypair::generate(current_epoch)
+                        .map_err(|e| WorkerError::InternalError(format!("{e:?}")))?
+                };
 
             let next_kp = IndependentEpochKeypair::generate(next_epoch)
-                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("{e:?}")))?;
 
             let link = wrap_epoch_secret(&prev_kp, &next_kp)
-                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("{e:?}")))?;
 
             let pub_json = serde_json::json!({
                 "format": "elektrine-pqkem-pubkey-v1",
@@ -1842,29 +1894,35 @@ fn dispatch_command(
                 .get("current_epoch")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u8::try_from(v).ok())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing current_epoch".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing current_epoch".to_string()))?;
             let target_epoch_raw = payload
                 .get("target_epoch")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u8::try_from(v).ok())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing target_epoch".to_string()))?;
+                .ok_or_else(|| WorkerError::InvalidPayload("Missing target_epoch".to_string()))?;
             let cur_b64 = payload
                 .get("current_secret_b64")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| EnclaveError::InvalidPayload("Missing current_secret_b64".to_string()))?;
-            let cur_raw = Zeroizing::new(decode_base64(cur_b64)?);
-            let cur_arr: [u8; EPOCH_SECRET_RAW_LEN] = cur_raw.as_slice().try_into().map_err(|_| {
-                EnclaveError::InvalidPayload(format!(
+                .ok_or_else(|| {
+                    WorkerError::InvalidPayload("Missing current_secret_b64".to_string())
+                })?;
+            let mut cur_raw = Zeroizing::new(decode_base64(cur_b64)?);
+            let cur_arr_res: Result<[u8; EPOCH_SECRET_RAW_LEN], _> = cur_raw.as_slice().try_into();
+            zeroize_with_fence(&mut *cur_raw);
+            let mut cur_arr = Zeroizing::new(cur_arr_res.map_err(|_| {
+                WorkerError::InvalidPayload(format!(
                     "current_secret_b64 must decode to {EPOCH_SECRET_RAW_LEN} bytes"
                 ))
-            })?;
+            })?);
 
             let current_epoch = KeyEpoch::new(current_epoch_raw)
-                .map_err(|_| EnclaveError::InvalidPayload("Invalid current_epoch".to_string()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Invalid current_epoch".to_string()))?;
             let target_epoch = KeyEpoch::new(target_epoch_raw)
-                .map_err(|_| EnclaveError::InvalidPayload("Invalid target_epoch".to_string()))?;
-            let current_kp = IndependentEpochKeypair::from_entropy(current_epoch, &cur_arr)
-                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+                .map_err(|_| WorkerError::InvalidPayload("Invalid target_epoch".to_string()))?;
+            let current_kp_res = IndependentEpochKeypair::from_entropy(current_epoch, &cur_arr);
+            zeroize_with_fence(&mut *cur_arr);
+            let current_kp =
+                current_kp_res.map_err(|e| WorkerError::InternalError(format!("{e:?}")))?;
 
             let mut links = Vec::new();
             if let Some(arr) = payload.get("links").and_then(|v| v.as_array()) {
@@ -1873,21 +1931,29 @@ fn dispatch_command(
                         .get("prev_epoch")
                         .and_then(|v| v.as_u64())
                         .and_then(|v| u8::try_from(v).ok())
-                        .ok_or_else(|| EnclaveError::InvalidPayload("Invalid link prev_epoch".to_string()))?;
+                        .ok_or_else(|| {
+                            WorkerError::InvalidPayload("Invalid link prev_epoch".to_string())
+                        })?;
                     let by_ep = item
                         .get("wrapped_by_epoch")
                         .and_then(|v| v.as_u64())
                         .and_then(|v| u8::try_from(v).ok())
-                        .ok_or_else(|| EnclaveError::InvalidPayload("Invalid link wrapped_by_epoch".to_string()))?;
+                        .ok_or_else(|| {
+                            WorkerError::InvalidPayload("Invalid link wrapped_by_epoch".to_string())
+                        })?;
                     let blob_b64 = item
                         .get("sealed_secret_blob")
                         .and_then(|v| v.as_str())
-                        .ok_or_else(|| EnclaveError::InvalidPayload("Missing sealed_secret_blob".to_string()))?;
+                        .ok_or_else(|| {
+                            WorkerError::InvalidPayload("Missing sealed_secret_blob".to_string())
+                        })?;
                     links.push(WrappedEpochLink {
-                        prev_epoch: KeyEpoch::new(prev_ep)
-                            .map_err(|_| EnclaveError::InvalidPayload("Invalid link epoch".to_string()))?,
-                        wrapped_by_epoch: KeyEpoch::new(by_ep)
-                            .map_err(|_| EnclaveError::InvalidPayload("Invalid link epoch".to_string()))?,
+                        prev_epoch: KeyEpoch::new(prev_ep).map_err(|_| {
+                            WorkerError::InvalidPayload("Invalid link epoch".to_string())
+                        })?,
+                        wrapped_by_epoch: KeyEpoch::new(by_ep).map_err(|_| {
+                            WorkerError::InvalidPayload("Invalid link epoch".to_string())
+                        })?,
                         sealed_secret_blob: decode_base64(blob_b64)?,
                     });
                 }
@@ -1896,14 +1962,14 @@ fn dispatch_command(
             let chain = EpochKeyChain::from_parts(current_kp, links);
             let recovered = chain
                 .unwrap_epoch(target_epoch)
-                .map_err(|e| EnclaveError::InternalError(format!("{e:?}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("{e:?}")))?;
             Ok(serde_json::json!({
                 "epoch": recovered.epoch().as_u8(),
                 "x25519_pub": encode_base64(&recovered.public_bundle().x25519_pk),
                 "mlkem768_ek": encode_base64(&recovered.public_bundle().mlkem768_ek)
             }))
         }
-        unknown => Err(EnclaveError::UnknownCommand(unknown.to_string())),
+        unknown => Err(WorkerError::UnknownCommand(unknown.to_string())),
     }
 }
 
@@ -1919,7 +1985,7 @@ fn parse_string_array(val: Option<&serde_json::Value>) -> Vec<String> {
 
 fn parse_optional_pinned_member_keys(
     payload: &serde_json::Value,
-) -> Result<Option<HashMap<String, String>>, EnclaveError> {
+) -> Result<Option<HashMap<String, String>>, WorkerError> {
     let raw = payload
         .get("expected_member_keys")
         .or_else(|| payload.get("pinned_signature_pks"))
@@ -1928,14 +1994,14 @@ fn parse_optional_pinned_member_keys(
         return Ok(None);
     };
     let obj = val.as_object().ok_or_else(|| {
-        EnclaveError::InvalidPayload(
+        WorkerError::InvalidPayload(
             "expected_member_keys / pinned_signature_pks must be a JSON object".to_string(),
         )
     })?;
     let mut map = HashMap::with_capacity(obj.len());
     for (k, v) in obj {
         let pk_str = v.as_str().ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!(
+            WorkerError::InvalidPayload(format!(
                 "Pinned signature key for '{k}' must be a base64 string"
             ))
         })?;
@@ -1947,9 +2013,9 @@ fn parse_optional_pinned_member_keys(
 fn verify_optional_account_binding(
     payload: &serde_json::Value,
     unlocked: &UnlockedSession,
-) -> Result<(), EnclaveError> {
+) -> Result<(), WorkerError> {
     if unlocked.account_uuid.iter().all(|&b| b == 0) {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "All-zero unlocked account UUID is not permitted".to_string(),
         ));
     }
@@ -1959,7 +2025,7 @@ fn verify_optional_account_binding(
         {
             let raw = val
                 .as_str()
-                .ok_or_else(|| EnclaveError::InvalidPayload(format!("{key} must be a string")))?;
+                .ok_or_else(|| WorkerError::InvalidPayload(format!("{key} must be a string")))?;
             verify_scope_matches_unlocked_account(raw, unlocked)?;
         }
     }
@@ -1968,7 +2034,7 @@ fn verify_optional_account_binding(
 
 fn extract_mailbox_scope_ids(
     payload: &serde_json::Value,
-) -> Result<(Option<String>, String), EnclaveError> {
+) -> Result<(Option<String>, String), WorkerError> {
     let account_val = payload
         .get("account_id")
         .or_else(|| payload.get("account_uuid"))
@@ -1976,7 +2042,7 @@ fn extract_mailbox_scope_ids(
     let account_id = match account_val {
         Some(v) => {
             let s = v.as_str().ok_or_else(|| {
-                EnclaveError::InvalidPayload("account_id / account_uuid must be a string".into())
+                WorkerError::InvalidPayload("account_id / account_uuid must be a string".into())
             })?;
             Some(s.trim().to_string())
         }
@@ -1995,7 +2061,7 @@ type CallerHybridKeyPair = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
 
 fn parse_optional_caller_hybrid_keys(
     payload: &serde_json::Value,
-) -> Result<Option<CallerHybridKeyPair>, EnclaveError> {
+) -> Result<Option<CallerHybridKeyPair>, WorkerError> {
     let x_val = payload
         .get("x25519_sk")
         .or_else(|| payload.get("x25519_priv"))
@@ -2013,7 +2079,7 @@ fn parse_optional_caller_hybrid_keys(
             let m_bytes = Zeroizing::new(parse_key_bytes_flexible(m)?);
             Ok(Some((x_bytes, m_bytes)))
         }
-        _ => Err(EnclaveError::InvalidPayload(
+        _ => Err(WorkerError::InvalidPayload(
             "Both x25519_sk/x25519_priv and mlkem768_sk/mlkem_dk must be provided together"
                 .to_string(),
         )),
@@ -2041,7 +2107,7 @@ mod tests {
             }
         });
         let res: serde_json::Value =
-            serde_json::from_str(&dispatch_enclave_rpc(&req.to_string())).unwrap();
+            serde_json::from_str(&dispatch_worker_rpc(&req.to_string())).unwrap();
         assert_eq!(res["ok"], true);
         assert!(res["data"]["blinded_token"].is_string());
         assert!(res["data"]["blinding_state_id"].is_string());
@@ -2050,16 +2116,63 @@ mod tests {
     }
 
     #[test]
-    fn high16_zeroize_json_value_recursively_wipes_nested_strings() {
+    fn high16_zeroize_json_value_recursively_wipes_nested_strings_and_byte_arrays() {
         let mut val = serde_json::json!({
             "password": "super-secret-password",
+            "raw_bytes": [0xde, 0xad, 0xbe, 0xef],
             "nested": {
                 "mvk": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                "list": ["secret-item-1", "secret-item-2", 42]
+                "list": ["secret-item-1", "secret-item-2", 42, true]
             }
         });
         zeroize_json_value(&mut val);
         assert_eq!(val, serde_json::json!({}));
+    }
+
+    #[test]
+    fn dispatch_worker_rpc_with_zeroizes_request_and_serialized_buffers() {
+        // Verify zeroize_string overwrites underlying bytes in place before clear.
+        let mut req_copy = serde_json::json!({
+            "id": "z-1",
+            "cmd": "status",
+            "payload": { "secret_marker": "SENSITIVE_MARKER_XYZ_987654321" }
+        })
+        .to_string();
+        let cap = req_copy.capacity();
+        assert!(cap > 0);
+        zeroize_string(&mut req_copy);
+        assert!(req_copy.is_empty());
+
+        // Verify dispatch_worker_rpc_with works on valid & invalid JSON and exposes serialized
+        // response only inside the callback before zeroizing the internal buffer.
+        let mut observed_ok = false;
+        let ok_res: serde_json::Value = dispatch_worker_rpc_with(
+            serde_json::json!({
+                "id": "z-2",
+                "cmd": "shamir_split_secret",
+                "payload": {
+                    "secret_b64": encode_base64(&[0x77u8; 32]),
+                    "threshold": 2,
+                    "total_shards": 3,
+                    "flags": 1
+                }
+            })
+            .to_string(),
+            |serialized| {
+                observed_ok = serialized.contains("\"shards\"");
+                serde_json::from_str(serialized).unwrap()
+            },
+        );
+        assert!(observed_ok);
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["data"]["shards"].as_array().unwrap().len(), 3);
+
+        let bad_res: serde_json::Value = dispatch_worker_rpc_with(
+            "{\"secret\":\"SENSITIVE_INVALID_JSON".to_string(),
+            |serialized| serde_json::from_str(serialized).unwrap(),
+        );
+        assert_eq!(bad_res["ok"], false);
+        assert_eq!(bad_res["code"], "InvalidJson");
     }
 
     #[test]
@@ -2074,11 +2187,11 @@ mod tests {
             }
         });
         let u_res: serde_json::Value =
-            serde_json::from_str(&dispatch_enclave_rpc(&req_unlock.to_string())).unwrap();
+            serde_json::from_str(&dispatch_worker_rpc(&req_unlock.to_string())).unwrap();
         assert_eq!(u_res["ok"], true);
         let _ = req_unlock.take();
 
-        let pub_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let pub_res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({"id": "pk1", "cmd": "get_public_bundle", "payload": {"epoch": 1}})
                 .to_string(),
         ))
@@ -2086,7 +2199,7 @@ mod tests {
         assert_eq!(pub_res["ok"], true);
         let bundle_b64 = pub_res["data"]["public_bundle"].as_str().unwrap();
 
-        let sh: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let sh: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "sh",
                 "cmd": "seal_header_hybrid",
@@ -2095,7 +2208,7 @@ mod tests {
             .to_string(),
         ))
         .unwrap();
-        let uh: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let uh: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "uh",
                 "cmd": "unseal_header_hybrid",
@@ -2107,7 +2220,7 @@ mod tests {
         assert_eq!(uh["data"]["plaintext"], "hdr-ok");
         assert_eq!(uh["data"]["plaintext_encoding"], "utf8");
 
-        let sb: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let sb: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "sb",
                 "cmd": "seal_body_hybrid",
@@ -2116,7 +2229,7 @@ mod tests {
             .to_string(),
         ))
         .unwrap();
-        let ub: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let ub: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "ub",
                 "cmd": "unseal_body_hybrid",
@@ -2127,7 +2240,7 @@ mod tests {
         .unwrap();
         assert_eq!(ub["data"]["plaintext"], "body-ok");
 
-        let sc: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let sc: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "sc",
                 "cmd": "seal_chat_hybrid",
@@ -2136,7 +2249,7 @@ mod tests {
             .to_string(),
         ))
         .unwrap();
-        let uc: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let uc: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "uc",
                 "cmd": "unseal_chat_hybrid",
@@ -2147,7 +2260,7 @@ mod tests {
         .unwrap();
         assert_eq!(uc["data"]["plaintext"], "chat-ok");
 
-        let sm: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let sm: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "sm",
                 "cmd": "seal_mailbox_hybrid",
@@ -2165,7 +2278,7 @@ mod tests {
         .unwrap();
         assert_eq!(sm["ok"], true);
         assert!(sm["data"].get("ciphertext").is_none());
-        let um: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let um: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "um",
                 "cmd": "unseal_mailbox_hybrid",
@@ -2176,7 +2289,7 @@ mod tests {
         .unwrap();
         assert_eq!(um["data"]["plaintext"], "blob-only-msg");
 
-        let _ = dispatch_enclave_rpc(
+        let _ = dispatch_worker_rpc(
             &serde_json::json!({"id": "lk", "cmd": "lock", "payload": {}}).to_string(),
         );
     }
@@ -2184,7 +2297,7 @@ mod tests {
     #[test]
     fn shamir_split_and_reconstruct_rpc_roundtrip() {
         let secret = [0x42u8; 32];
-        let split_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let split_res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "ss1",
                 "cmd": "shamir_split_secret",
@@ -2202,7 +2315,7 @@ mod tests {
         let shards = split_res["data"]["shards"].as_array().unwrap();
         assert_eq!(shards.len(), 3);
 
-        let rec_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let rec_res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "sr1",
                 "cmd": "shamir_reconstruct_secret",
@@ -2218,65 +2331,11 @@ mod tests {
     }
 
     #[test]
-    fn kt_stark_transition_rpc_prove_and_verify_roundtrip() {
-        let empty_root_b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        let new_root = [0x5Au8; 32];
-        let prove_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
-            &serde_json::json!({
-                "id": "kt-p1",
-                "cmd": "prove_kt_stark_transition",
-                "payload": {
-                    "origin": "elektrine.com/kt/v1",
-                    "old_size": 0,
-                    "old_root": empty_root_b64,
-                    "new_size": 7,
-                    "new_root": encode_base64(&new_root),
-                    "consistency_path": []
-                }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(prove_res["ok"], true);
-        let proof = prove_res["data"].clone();
-        assert_eq!(proof["version"], "elektrine-kt-stark-goldilocks-v2");
-
-        // Verify wrapped in { proof: ... }
-        let verify_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
-            &serde_json::json!({
-                "id": "kt-v1",
-                "cmd": "verify_kt_stark_transition",
-                "payload": { "proof": proof }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(verify_res["ok"], true);
-        assert_eq!(verify_res["data"]["valid"], true);
-        assert_eq!(verify_res["data"]["queries_checked"], 40);
-
-        // Verify flat proof payload with tampered fri_final fails
-        let mut tampered = proof.clone();
-        tampered["fri_final"] = serde_json::json!(["0", "0"]);
-        let bad_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
-            &serde_json::json!({
-                "id": "kt-v2",
-                "cmd": "verify_kt_stark_transition",
-                "payload": tampered
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(bad_res["ok"], true);
-        assert_eq!(bad_res["data"]["valid"], false);
-    }
-
-    #[test]
     fn attested_rln_rpc_commit_prove_verify_and_slash_roundtrip() {
         let secret = elektrine_core::attested_rln::bytes_to_fe4(b"wasm-rln-test\0", b"alice");
         let secret_hex = elektrine_core::attested_rln::fe4_to_hex(&secret);
 
-        let commit_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let commit_res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "rln-c1",
                 "cmd": "attested_rln_commit",
@@ -2297,7 +2356,7 @@ mod tests {
             .map(elektrine_core::attested_rln::fe4_to_hex)
             .collect();
 
-        let p1: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let p1: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "rln-p1",
                 "cmd": "attested_rln_prove",
@@ -2318,7 +2377,7 @@ mod tests {
         assert_eq!(p1["ok"], true);
         let proof1 = p1["data"].clone();
 
-        let v1: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let v1: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "rln-v1",
                 "cmd": "attested_rln_verify",
@@ -2330,7 +2389,7 @@ mod tests {
         assert_eq!(v1["ok"], true);
         assert_eq!(v1["data"]["valid"], true);
 
-        let p2: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let p2: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "rln-p2",
                 "cmd": "attested_rln_prove",
@@ -2355,7 +2414,7 @@ mod tests {
         let pub2: elektrine_core::attested_rln::RlnPublicInputs =
             serde_json::from_value(p2["data"]["public_inputs"].clone()).unwrap();
 
-        let slash_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let slash_res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "rln-s1",
                 "cmd": "attested_rln_recover_slash",
@@ -2379,7 +2438,7 @@ mod tests {
 
     #[test]
     fn h14_openmls_rpc_handlers_reject_when_locked_and_enforce_account_binding() {
-        let mut session = EnclaveSession::new();
+        let mut session = WorkerSession::new();
         let locked_cmds = [
             (
                 "openmls_init_identity",
@@ -2429,7 +2488,7 @@ mod tests {
         ];
 
         for (cmd, payload) in locked_cmds {
-            let env = EnclaveRpcEnvelope {
+            let env = WorkerRpcEnvelope {
                 id: format!("locked-{cmd}"),
                 cmd: cmd.to_string(),
                 payload,
@@ -2437,13 +2496,13 @@ mod tests {
             let err = dispatch_command(&mut session, &env).unwrap_err();
             assert_eq!(
                 err.error_code(),
-                "EnclaveLocked",
-                "{cmd} must fail with EnclaveLocked when session is locked, got: {err:?}"
+                "WorkerLocked",
+                "{cmd} must fail with WorkerLocked when session is locked, got: {err:?}"
             );
         }
 
         // Unlock for account A, verify openmls_export_state succeeds sealed, and rejects mismatched account_uuid.
-        let unlock_env = EnclaveRpcEnvelope {
+        let unlock_env = WorkerRpcEnvelope {
             id: "unlock-a".to_string(),
             cmd: "unlock_raw".to_string(),
             payload: serde_json::json!({
@@ -2456,7 +2515,7 @@ mod tests {
 
         let export_ok = dispatch_command(
             &mut session,
-            &EnclaveRpcEnvelope {
+            &WorkerRpcEnvelope {
                 id: "exp-ok".to_string(),
                 cmd: "openmls_export_state".to_string(),
                 payload: serde_json::json!({
@@ -2469,7 +2528,7 @@ mod tests {
 
         let mismatch_err = dispatch_command(
             &mut session,
-            &EnclaveRpcEnvelope {
+            &WorkerRpcEnvelope {
                 id: "exp-mismatch".to_string(),
                 cmd: "openmls_export_state".to_string(),
                 payload: serde_json::json!({
@@ -2480,19 +2539,22 @@ mod tests {
         .unwrap_err();
         assert_eq!(mismatch_err.error_code(), "InvalidPayload");
         assert!(
-            mismatch_err.to_string().to_ascii_lowercase().contains("account"),
+            mismatch_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("account"),
             "unexpected error: {mismatch_err}"
         );
     }
 
     #[test]
     fn epoch_chain_rotate_and_unwrap_rpc_roundtrip() {
-        let mut session = EnclaveSession::new();
+        let mut session = WorkerSession::new();
         let seed_e1 = encode_base64(&[0x19u8; 96]);
 
         let rot12 = dispatch_command(
             &mut session,
-            &EnclaveRpcEnvelope {
+            &WorkerRpcEnvelope {
                 id: "rot-12".to_string(),
                 cmd: "epoch_chain_rotate".to_string(),
                 payload: serde_json::json!({
@@ -2507,7 +2569,7 @@ mod tests {
 
         let rot23 = dispatch_command(
             &mut session,
-            &EnclaveRpcEnvelope {
+            &WorkerRpcEnvelope {
                 id: "rot-23".to_string(),
                 cmd: "epoch_chain_rotate".to_string(),
                 payload: serde_json::json!({
@@ -2522,7 +2584,7 @@ mod tests {
         // Unwrap epoch 1 from epoch 3 using the two wrapped links.
         let unwr = dispatch_command(
             &mut session,
-            &EnclaveRpcEnvelope {
+            &WorkerRpcEnvelope {
                 id: "unwr-1".to_string(),
                 cmd: "epoch_chain_unwrap".to_string(),
                 payload: serde_json::json!({
@@ -2539,7 +2601,7 @@ mod tests {
         // With link 1->2 pruned, unwrapping epoch 1 fails closed.
         let pruned_err = dispatch_command(
             &mut session,
-            &EnclaveRpcEnvelope {
+            &WorkerRpcEnvelope {
                 id: "unwr-pruned".to_string(),
                 cmd: "epoch_chain_unwrap".to_string(),
                 payload: serde_json::json!({

@@ -10,26 +10,22 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::{Deserialize, Serialize};
 
-use crate::EnclaveError;
+use crate::WorkerError;
 
 pub const OPENMLS_PROTOCOL: &str = "openmls-rfc9420-v1";
 pub const APP_EXPORT_LABEL: &str = "elektrine-chat-app-v1";
 pub const EPOCH_EXPORT_LABEL: &str = "elektrine-chat-epoch-v1";
-pub const HIDDEN_CONTEXT_EXPORT_LABEL: &str = "elektrine-hidden-mls-ctx-v1";
-pub const HIDDEN_GROUP_CONTEXT_MAGIC: &[u8; 6] = b"EKHM01";
 pub const PQ_CIPHERSUITE: Ciphersuite =
     Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
 
 const SEALED_SNAPSHOT_MAGIC: &[u8; 6] = b"EMLS1\x00";
-const MAX_HIDDEN_CONTEXT_BYTES: usize = 256 * 1024;
-const HIDDEN_CONTEXT_AAD_PREFIX: &[u8] = b"EKHM01:aad:";
 
 pub struct SnapshotSealContext<'a> {
     pub key: &'a [u8; 32],
     pub aad: &'a [u8],
 }
 
-pub(crate) fn zeroize_string(s: &mut String) {
+pub fn zeroize_string(s: &mut String) {
     // SAFETY: replacing bytes with 0x00 preserves valid UTF-8 before clear/drop.
     unsafe {
         zeroize_with_fence(s.as_bytes_mut());
@@ -40,13 +36,13 @@ pub(crate) fn zeroize_string(s: &mut String) {
 pub fn seal_snapshot_b64(
     raw_snapshot_b64: &str,
     ctx: &SnapshotSealContext<'_>,
-) -> Result<String, EnclaveError> {
+) -> Result<String, WorkerError> {
     let raw = Zeroizing::new(
         BASE64
             .decode(raw_snapshot_b64.trim().as_bytes())
-            .map_err(|_| EnclaveError::InternalError("Invalid OpenMLS snapshot base64".into()))?,
+            .map_err(|_| WorkerError::InternalError("Invalid OpenMLS snapshot base64".into()))?,
     );
-    let ct = xchacha20_poly1305_seal(ctx.key, &raw, ctx.aad).map_err(EnclaveError::from)?;
+    let ct = xchacha20_poly1305_seal(ctx.key, &raw, ctx.aad).map_err(WorkerError::from)?;
     let mut envelope = Vec::with_capacity(SEALED_SNAPSHOT_MAGIC.len() + ct.len());
     envelope.extend_from_slice(SEALED_SNAPSHOT_MAGIC);
     envelope.extend_from_slice(&ct);
@@ -64,41 +60,41 @@ fn unseal_snapshot_bytes(
     snapshot_b64: &str,
     seal_ctx: Option<&SnapshotSealContext<'_>>,
     allow_unsealed_migration: bool,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
     const MAX_SNAPSHOT_B64_BYTES: usize = 6 * 1024 * 1024;
     const MAX_SNAPSHOT_JSON_BYTES: usize = 4 * 1024 * 1024;
 
     let trimmed = snapshot_b64.trim();
     if trimmed.len() > MAX_SNAPSHOT_B64_BYTES {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "OpenMLS snapshot exceeds maximum size".into(),
         ));
     }
     let decoded = Zeroizing::new(
         BASE64
             .decode(trimmed.as_bytes())
-            .map_err(|_| EnclaveError::InvalidPayload("Invalid OpenMLS snapshot base64".into()))?,
+            .map_err(|_| WorkerError::InvalidPayload("Invalid OpenMLS snapshot base64".into()))?,
     );
     let raw = if decoded.starts_with(SEALED_SNAPSHOT_MAGIC) {
-        let ctx = seal_ctx.ok_or(EnclaveError::EnclaveLocked)?;
+        let ctx = seal_ctx.ok_or(WorkerError::WorkerLocked)?;
         let ct = &decoded[SEALED_SNAPSHOT_MAGIC.len()..];
-        xchacha20_poly1305_open(ctx.key, ct, ctx.aad).map_err(EnclaveError::from)?
+        xchacha20_poly1305_open(ctx.key, ct, ctx.aad).map_err(WorkerError::from)?
     } else if seal_ctx.is_some() && !allow_unsealed_migration {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "OpenMLS snapshot authentication failed: unsealed plaintext snapshot rejected when sealing key is active".into(),
         ));
     } else {
         decoded
     };
     if raw.len() > MAX_SNAPSHOT_JSON_BYTES {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "OpenMLS snapshot exceeds maximum decoded size".into(),
         ));
     }
     Ok(raw)
 }
 
-pub fn resolve_ciphersuite(name: Option<&str>) -> Result<Ciphersuite, EnclaveError> {
+pub fn resolve_ciphersuite(name: Option<&str>) -> Result<Ciphersuite, WorkerError> {
     match name.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         None | Some("") | Some("pq") | Some("mls_128_mlkem768x25519_aes256gcm_sha384_ed25519") => {
             Ok(PQ_CIPHERSUITE)
@@ -109,7 +105,7 @@ pub fn resolve_ciphersuite(name: Option<&str>) -> Result<Ciphersuite, EnclaveErr
         | Some("mls_128_dhkemx25519_chacha20poly1305_sha256_ed25519") => {
             Ok(Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519)
         }
-        Some(other) => Err(EnclaveError::InvalidPayload(format!(
+        Some(other) => Err(WorkerError::InvalidPayload(format!(
             "Unsupported OpenMLS ciphersuite: {other}"
         ))),
     }
@@ -149,111 +145,6 @@ pub fn ciphersuite_name(cs: Ciphersuite) -> String {
 pub struct OpenMlsMemberInfo {
     pub device_id: String,
     pub signature_pk_b64: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HiddenGroupMember {
-    pub device_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature_pk_b64: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HiddenGroupContextPayload {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<String>,
-    #[serde(default)]
-    pub members: Vec<HiddenGroupMember>,
-    #[serde(default)]
-    pub roles: HashMap<String, String>,
-}
-
-/// Builds canonical AAD binding a sealed hidden MLS group context to
-/// `(opaque_bucket_id, epoch)`:
-/// `"EKHM01:aad:" || u32_be(bucket_id.len()) || bucket_id_utf8 || u64_be(epoch)`.
-pub fn hidden_group_context_aad(opaque_bucket_id: &str, epoch: u64) -> Vec<u8> {
-    let bucket_bytes = opaque_bucket_id.as_bytes();
-    let mut aad = Vec::with_capacity(HIDDEN_CONTEXT_AAD_PREFIX.len() + 4 + bucket_bytes.len() + 8);
-    aad.extend_from_slice(HIDDEN_CONTEXT_AAD_PREFIX);
-    aad.extend_from_slice(&(bucket_bytes.len() as u32).to_be_bytes());
-    aad.extend_from_slice(bucket_bytes);
-    aad.extend_from_slice(&epoch.to_be_bytes());
-    aad
-}
-
-/// Encrypts `{name, avatar, members, roles}` under a 32-byte MLS export secret
-/// using XChaCha20-Poly1305 with the `EKHM01` prefix and AAD bound to
-/// `(opaque_bucket_id, epoch)`.
-pub fn seal_hidden_group_context_with_secret(
-    export_secret: &[u8; 32],
-    opaque_bucket_id: &str,
-    epoch: u64,
-    context: &HiddenGroupContextPayload,
-) -> Result<Vec<u8>, EnclaveError> {
-    let bucket_id = opaque_bucket_id.trim();
-    if bucket_id.is_empty() {
-        return Err(EnclaveError::InvalidPayload(
-            "opaque_bucket_id must not be empty".into(),
-        ));
-    }
-
-    let plaintext = Zeroizing::new(serde_json::to_vec(context).map_err(|e| {
-        EnclaveError::InternalError(format!("Hidden MLS group context encode: {e}"))
-    })?);
-    if plaintext.len() > MAX_HIDDEN_CONTEXT_BYTES - HIDDEN_GROUP_CONTEXT_MAGIC.len() - 40 {
-        return Err(EnclaveError::InvalidPayload(
-            "Hidden MLS group context exceeds maximum size".into(),
-        ));
-    }
-
-    let aad = hidden_group_context_aad(bucket_id, epoch);
-    let ct =
-        xchacha20_poly1305_seal(export_secret, &plaintext, &aad).map_err(EnclaveError::from)?;
-    let mut out = Vec::with_capacity(HIDDEN_GROUP_CONTEXT_MAGIC.len() + ct.len());
-    out.extend_from_slice(HIDDEN_GROUP_CONTEXT_MAGIC);
-    out.extend_from_slice(&ct);
-    Ok(out)
-}
-
-/// Decrypts an `EKHM01`-prefixed XChaCha20-Poly1305 hidden MLS group context
-/// blob under a 32-byte MLS export secret and AAD bound to `(opaque_bucket_id, epoch)`.
-pub fn unseal_hidden_group_context_with_secret(
-    export_secret: &[u8; 32],
-    opaque_bucket_id: &str,
-    epoch: u64,
-    sealed_bytes: &[u8],
-) -> Result<HiddenGroupContextPayload, EnclaveError> {
-    let bucket_id = opaque_bucket_id.trim();
-    if bucket_id.is_empty() {
-        return Err(EnclaveError::InvalidPayload(
-            "opaque_bucket_id must not be empty".into(),
-        ));
-    }
-    if sealed_bytes.len() > MAX_HIDDEN_CONTEXT_BYTES {
-        return Err(EnclaveError::InvalidPayload(
-            "Hidden MLS group context exceeds maximum size".into(),
-        ));
-    }
-    if !sealed_bytes.starts_with(HIDDEN_GROUP_CONTEXT_MAGIC) {
-        return Err(EnclaveError::InvalidPayload(
-            "Hidden MLS group context missing EKHM01 prefix".into(),
-        ));
-    }
-    let body = &sealed_bytes[HIDDEN_GROUP_CONTEXT_MAGIC.len()..];
-    if body.len() < 24 + 16 {
-        return Err(EnclaveError::InvalidPayload(
-            "Hidden MLS group context is truncated".into(),
-        ));
-    }
-    let aad = hidden_group_context_aad(bucket_id, epoch);
-    let plaintext =
-        xchacha20_poly1305_open(export_secret, body, &aad).map_err(EnclaveError::from)?;
-    serde_json::from_slice::<HiddenGroupContextPayload>(&plaintext).map_err(|e| {
-        EnclaveError::InvalidPayload(format!("Invalid hidden MLS group context JSON: {e}"))
-    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -567,18 +458,18 @@ impl OpenMlsEngine {
         self.groups.contains_key(group_id_str)
     }
 
-    pub fn export_snapshot_b64(&self) -> Result<String, EnclaveError> {
+    pub fn export_snapshot_b64(&self) -> Result<String, WorkerError> {
         self.export_snapshot_b64_with_seal(None)
     }
 
     pub fn export_snapshot_b64_with_seal(
         &self,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<String, EnclaveError> {
+    ) -> Result<String, WorkerError> {
         let storage_entries = {
             let guard =
                 self.provider.storage().values.read().map_err(|_| {
-                    EnclaveError::InternalError("OpenMLS storage lock poisoned".into())
+                    WorkerError::InternalError("OpenMLS storage lock poisoned".into())
                 })?;
             guard
                 .iter()
@@ -610,11 +501,10 @@ impl OpenMlsEngine {
         };
         let json =
             Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|e| {
-                EnclaveError::InternalError(format!("OpenMLS snapshot encode: {e}"))
+                WorkerError::InternalError(format!("OpenMLS snapshot encode: {e}"))
             })?);
         if let Some(ctx) = seal_ctx {
-            let ct =
-                xchacha20_poly1305_seal(ctx.key, &json, ctx.aad).map_err(EnclaveError::from)?;
+            let ct = xchacha20_poly1305_seal(ctx.key, &json, ctx.aad).map_err(WorkerError::from)?;
             let mut envelope = Vec::with_capacity(SEALED_SNAPSHOT_MAGIC.len() + ct.len());
             envelope.extend_from_slice(SEALED_SNAPSHOT_MAGIC);
             envelope.extend_from_slice(&ct);
@@ -624,7 +514,7 @@ impl OpenMlsEngine {
         }
     }
 
-    pub fn import_snapshot_b64(&mut self, snapshot_b64: &str) -> Result<(), EnclaveError> {
+    pub fn import_snapshot_b64(&mut self, snapshot_b64: &str) -> Result<(), WorkerError> {
         self.import_snapshot_b64_with_options(snapshot_b64, false, None)
     }
 
@@ -633,14 +523,14 @@ impl OpenMlsEngine {
         snapshot_b64: &str,
         allow_classical: bool,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<(), EnclaveError> {
+    ) -> Result<(), WorkerError> {
         const MAX_SNAPSHOT_ENTRIES: usize = 8192;
 
         let raw = unseal_snapshot_bytes(snapshot_b64, seal_ctx, false)?;
         let snapshot: OpenMlsSnapshot = serde_json::from_slice(&raw)
-            .map_err(|_| EnclaveError::InvalidPayload("Invalid OpenMLS snapshot JSON".into()))?;
+            .map_err(|_| WorkerError::InvalidPayload("Invalid OpenMLS snapshot JSON".into()))?;
         if snapshot.v != 1 {
-            return Err(EnclaveError::InvalidPayload(
+            return Err(WorkerError::InvalidPayload(
                 "Unsupported OpenMLS snapshot version".into(),
             ));
         }
@@ -648,7 +538,7 @@ impl OpenMlsEngine {
             || snapshot.identities.len() > 64
             || snapshot.group_ids_b64.len() > 1024
         {
-            return Err(EnclaveError::InvalidPayload(
+            return Err(WorkerError::InvalidPayload(
                 "OpenMLS snapshot exceeds entry limits".into(),
             ));
         }
@@ -657,14 +547,14 @@ impl OpenMlsEngine {
         {
             let mut guard =
                 staged.provider.storage().values.write().map_err(|_| {
-                    EnclaveError::InternalError("OpenMLS storage lock poisoned".into())
+                    WorkerError::InternalError("OpenMLS storage lock poisoned".into())
                 })?;
             for (k_b64, v_b64) in &snapshot.storage {
                 let k = BASE64.decode(k_b64.as_bytes()).map_err(|_| {
-                    EnclaveError::InvalidPayload("Corrupt OpenMLS storage key".into())
+                    WorkerError::InvalidPayload("Corrupt OpenMLS storage key".into())
                 })?;
                 let v = BASE64.decode(v_b64.as_bytes()).map_err(|_| {
-                    EnclaveError::InvalidPayload("Corrupt OpenMLS storage value".into())
+                    WorkerError::InvalidPayload("Corrupt OpenMLS storage value".into())
                 })?;
                 guard.insert(k, v);
             }
@@ -672,23 +562,23 @@ impl OpenMlsEngine {
 
         for rec in &snapshot.identities {
             let cs = Ciphersuite::try_from(rec.ciphersuite_id)
-                .map_err(|_| EnclaveError::InvalidPayload("Unknown OpenMLS ciphersuite".into()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Unknown OpenMLS ciphersuite".into()))?;
             if !allow_classical && cs != PQ_CIPHERSUITE {
-                return Err(EnclaveError::InvalidPayload(format!(
+                return Err(WorkerError::InvalidPayload(format!(
                     "OpenMLS snapshot identity ciphersuite downgrade rejected: {}",
                     ciphersuite_name(cs)
                 )));
             }
             let pk_bytes = BASE64
                 .decode(rec.signature_pk_b64.as_bytes())
-                .map_err(|_| EnclaveError::InvalidPayload("Corrupt signature_pk_b64".into()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Corrupt signature_pk_b64".into()))?;
             let signer = SignatureKeyPair::read(
                 staged.provider.storage(),
                 &pk_bytes,
                 cs.signature_algorithm(),
             )
             .ok_or_else(|| {
-                EnclaveError::InvalidPayload("OpenMLS signature key missing from storage".into())
+                WorkerError::InvalidPayload("OpenMLS signature key missing from storage".into())
             })?;
             let credential_with_key = CredentialWithKey {
                 credential: BasicCredential::new(rec.device_id.as_bytes().to_vec()).into(),
@@ -707,16 +597,16 @@ impl OpenMlsEngine {
         for gid_b64 in &snapshot.group_ids_b64 {
             let gid_bytes = BASE64
                 .decode(gid_b64.as_bytes())
-                .map_err(|_| EnclaveError::InvalidPayload("Corrupt group_id_b64".into()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Corrupt group_id_b64".into()))?;
             let gid_str = String::from_utf8(gid_bytes.clone())
-                .map_err(|_| EnclaveError::InvalidPayload("Non-UTF8 OpenMLS group_id".into()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Non-UTF8 OpenMLS group_id".into()))?;
             let group_id = GroupId::from_slice(&gid_bytes);
             if let Some(group) = MlsGroup::load(staged.provider.storage(), &group_id)
-                .map_err(|e| EnclaveError::InternalError(format!("OpenMLS group load: {e}")))?
+                .map_err(|e| WorkerError::InternalError(format!("OpenMLS group load: {e}")))?
             {
                 let group_cs = group.ciphersuite();
                 if !allow_classical && group_cs != PQ_CIPHERSUITE {
-                    return Err(EnclaveError::InvalidPayload(format!(
+                    return Err(WorkerError::InvalidPayload(format!(
                         "OpenMLS snapshot group ciphersuite downgrade rejected: {}",
                         ciphersuite_name(group_cs)
                     )));
@@ -736,7 +626,7 @@ impl OpenMlsEngine {
         device_id: &str,
         ciphersuite_opt: Option<&str>,
         snapshot_b64: Option<&str>,
-    ) -> Result<OpenMlsIdentityOutput, EnclaveError> {
+    ) -> Result<OpenMlsIdentityOutput, WorkerError> {
         self.init_identity_with_seal(device_id, ciphersuite_opt, snapshot_b64, None)
     }
 
@@ -746,10 +636,10 @@ impl OpenMlsEngine {
         ciphersuite_opt: Option<&str>,
         snapshot_b64: Option<&str>,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsIdentityOutput, EnclaveError> {
+    ) -> Result<OpenMlsIdentityOutput, WorkerError> {
         let device_id = device_id.trim();
         if device_id.is_empty() {
-            return Err(EnclaveError::InvalidPayload("Missing device_id".into()));
+            return Err(WorkerError::InvalidPayload("Missing device_id".into()));
         }
 
         let cs = resolve_ciphersuite(ciphersuite_opt)?;
@@ -761,7 +651,7 @@ impl OpenMlsEngine {
 
         if let Some(existing) = self.identities.get(device_id) {
             if existing.ciphersuite != cs {
-                return Err(EnclaveError::InvalidPayload(format!(
+                return Err(WorkerError::InvalidPayload(format!(
                     "OpenMLS identity ciphersuite mismatch/downgrade rejected: existing {}, requested {}",
                     ciphersuite_name(existing.ciphersuite),
                     ciphersuite_name(cs)
@@ -769,10 +659,10 @@ impl OpenMlsEngine {
             }
         } else {
             let signer = SignatureKeyPair::new(cs.signature_algorithm())
-                .map_err(|e| EnclaveError::InternalError(format!("OpenMLS keygen failed: {e}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("OpenMLS keygen failed: {e}")))?;
             signer
                 .store(self.provider.storage())
-                .map_err(|e| EnclaveError::InternalError(format!("OpenMLS key store: {e}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("OpenMLS key store: {e}")))?;
             let credential_with_key = CredentialWithKey {
                 credential: BasicCredential::new(device_id.as_bytes().to_vec()).into(),
                 signature_key: signer.public().into(),
@@ -793,7 +683,7 @@ impl OpenMlsEngine {
     pub fn generate_key_package(
         &mut self,
         device_id: &str,
-    ) -> Result<OpenMlsIdentityOutput, EnclaveError> {
+    ) -> Result<OpenMlsIdentityOutput, WorkerError> {
         self.generate_key_package_with_seal(device_id, None)
     }
 
@@ -801,9 +691,9 @@ impl OpenMlsEngine {
         &mut self,
         device_id: &str,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsIdentityOutput, EnclaveError> {
+    ) -> Result<OpenMlsIdentityOutput, WorkerError> {
         let id = self.identities.get(device_id).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
+            WorkerError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
         })?;
         let bundle = KeyPackage::builder()
             .build(
@@ -812,11 +702,11 @@ impl OpenMlsEngine {
                 &id.signer,
                 id.credential_with_key.clone(),
             )
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS KeyPackage build: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS KeyPackage build: {e}")))?;
 
         let kp_msg: MlsMessageOut = bundle.key_package().clone().into();
         let kp_bytes = kp_msg.tls_serialize_detached().map_err(|e| {
-            EnclaveError::InternalError(format!("OpenMLS KeyPackage serialize: {e}"))
+            WorkerError::InternalError(format!("OpenMLS KeyPackage serialize: {e}"))
         })?;
 
         let sig_pk_b64 = BASE64.encode(id.credential_with_key.signature_key.as_slice());
@@ -838,7 +728,7 @@ impl OpenMlsEngine {
         device_id: &str,
         group_id_str: &str,
         member_key_packages_b64: &[String],
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         self.create_group_with_options(device_id, group_id_str, member_key_packages_b64, None, None)
     }
 
@@ -849,17 +739,17 @@ impl OpenMlsEngine {
         member_key_packages_b64: &[String],
         expected_member_keys: Option<&HashMap<String, String>>,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         if group_id_str.is_empty() {
-            return Err(EnclaveError::InvalidPayload("Empty group_id".into()));
+            return Err(WorkerError::InvalidPayload("Empty group_id".into()));
         }
         if self.groups.contains_key(group_id_str) {
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "OpenMLS group already exists: {group_id_str}"
             )));
         }
         let id = self.identities.get(device_id).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
+            WorkerError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
         })?;
 
         let kps = if !member_key_packages_b64.is_empty() {
@@ -886,7 +776,7 @@ impl OpenMlsEngine {
             group_id,
             id.credential_with_key.clone(),
         )
-        .map_err(|e| EnclaveError::InternalError(format!("OpenMLS group create: {e}")))?;
+        .map_err(|e| WorkerError::InternalError(format!("OpenMLS group create: {e}")))?;
 
         let mut commit_b64 = None;
         let mut welcome_b64 = None;
@@ -894,17 +784,17 @@ impl OpenMlsEngine {
         if !kps.is_empty() {
             let (commit_msg, welcome_msg, _group_info) = group
                 .add_members(&self.provider, &id.signer, &kps)
-                .map_err(|e| EnclaveError::InternalError(format!("OpenMLS add_members: {e}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("OpenMLS add_members: {e}")))?;
             group
                 .merge_pending_commit(&self.provider)
-                .map_err(|e| EnclaveError::InternalError(format!("OpenMLS merge commit: {e}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("OpenMLS merge commit: {e}")))?;
 
             let commit_bytes = commit_msg
                 .tls_serialize_detached()
-                .map_err(|e| EnclaveError::InternalError(format!("OpenMLS commit encode: {e}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("OpenMLS commit encode: {e}")))?;
             let welcome_bytes = welcome_msg
                 .tls_serialize_detached()
-                .map_err(|e| EnclaveError::InternalError(format!("OpenMLS welcome encode: {e}")))?;
+                .map_err(|e| WorkerError::InternalError(format!("OpenMLS welcome encode: {e}")))?;
             commit_b64 = Some(BASE64.encode(&commit_bytes));
             welcome_b64 = Some(BASE64.encode(&welcome_bytes));
         }
@@ -936,7 +826,7 @@ impl OpenMlsEngine {
         welcome_b64: &str,
         expected_group_id: Option<&str>,
         allow_classical: bool,
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         self.join_welcome_with_options(welcome_b64, expected_group_id, allow_classical, None, None)
     }
 
@@ -947,16 +837,16 @@ impl OpenMlsEngine {
         allow_classical: bool,
         expected_member_keys: Option<&HashMap<String, String>>,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         let raw = BASE64
             .decode(welcome_b64.trim().as_bytes())
-            .map_err(|_| EnclaveError::InvalidPayload("Invalid welcome_b64".into()))?;
+            .map_err(|_| WorkerError::InvalidPayload("Invalid welcome_b64".into()))?;
         let mls_msg_in = MlsMessageIn::tls_deserialize_exact(&raw)
-            .map_err(|e| EnclaveError::InvalidPayload(format!("Malformed MLS Welcome: {e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("Malformed MLS Welcome: {e}")))?;
         let welcome = match mls_msg_in.extract() {
             MlsMessageBodyIn::Welcome(w) => w,
             _ => {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "Expected RFC 9420 Welcome message".into(),
                 ));
             }
@@ -967,30 +857,30 @@ impl OpenMlsEngine {
             .build();
         let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config, welcome, None)
             .map_err(|e| {
-            EnclaveError::InvalidPayload(format!("OpenMLS Welcome rejected: {e}"))
+            WorkerError::InvalidPayload(format!("OpenMLS Welcome rejected: {e}"))
         })?;
 
         let group_id_str = std::str::from_utf8(staged.group_context().group_id().as_slice())
             .map_err(|_| {
-                EnclaveError::InvalidPayload("OpenMLS Welcome has non-UTF8 group_id".into())
+                WorkerError::InvalidPayload("OpenMLS Welcome has non-UTF8 group_id".into())
             })?
             .to_string();
         if let Some(expected) = expected_group_id
             && !expected.is_empty()
             && group_id_str != expected
         {
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "OpenMLS Welcome group_id mismatch: expected {expected}, got {group_id_str}"
             )));
         }
         if self.groups.contains_key(&group_id_str) {
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "OpenMLS group already exists: {group_id_str}"
             )));
         }
         let cs = staged.group_context().ciphersuite();
         if !allow_classical && cs != PQ_CIPHERSUITE {
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "OpenMLS Welcome ciphersuite downgrade rejected: {}",
                 ciphersuite_name(cs)
             )));
@@ -1005,7 +895,7 @@ impl OpenMlsEngine {
                     signature_pk_b64: BASE64.encode(&m.signature_key),
                 })
             })
-            .collect::<Result<Vec<_>, EnclaveError>>()?;
+            .collect::<Result<Vec<_>, WorkerError>>()?;
 
         if let Some(pins) = expected_member_keys {
             verify_members_against_pins(&staged_members, pins, None)?;
@@ -1013,7 +903,7 @@ impl OpenMlsEngine {
 
         let group = staged
             .into_group(&self.provider)
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS join failed: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS join failed: {e}")))?;
 
         let epoch = group.epoch().as_u64();
         let (member_device_ids, members) = group_members(&group)?;
@@ -1044,7 +934,7 @@ impl OpenMlsEngine {
         group_id_str: &str,
         add_key_packages_b64: &[String],
         remove_device_ids: &[String],
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         self.commit_roster_with_options(
             device_id,
             group_id_str,
@@ -1061,7 +951,7 @@ impl OpenMlsEngine {
         add_key_packages_b64: &[String],
         remove_device_ids: &[String],
         force_update: bool,
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         self.commit_roster_full(
             device_id,
             group_id_str,
@@ -1083,7 +973,7 @@ impl OpenMlsEngine {
         force_update: bool,
         expected_member_keys: Option<&HashMap<String, String>>,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         let (commit_b64, welcome_b64) = self.build_and_stage_commit(
             device_id,
             group_id_str,
@@ -1094,11 +984,11 @@ impl OpenMlsEngine {
         )?;
 
         let group = self.groups.get_mut(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+            WorkerError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
         })?;
         group
             .merge_pending_commit(&self.provider)
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS commit merge: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS commit merge: {e}")))?;
 
         let cs = group.ciphersuite();
         let epoch = group.epoch().as_u64();
@@ -1132,7 +1022,7 @@ impl OpenMlsEngine {
         force_update: bool,
         expected_member_keys: Option<&HashMap<String, String>>,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsStagedCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsStagedCommitOutput, WorkerError> {
         let (commit_b64, welcome_b64) = self.build_and_stage_commit(
             device_id,
             group_id_str,
@@ -1143,7 +1033,7 @@ impl OpenMlsEngine {
         )?;
 
         let group = self.groups.get(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+            WorkerError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
         })?;
         let cs = group.ciphersuite();
         let epoch = group.epoch().as_u64();
@@ -1167,7 +1057,7 @@ impl OpenMlsEngine {
     pub fn merge_pending_commit(
         &mut self,
         group_id_str: &str,
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         self.merge_pending_commit_with_seal(group_id_str, None)
     }
 
@@ -1175,18 +1065,18 @@ impl OpenMlsEngine {
         &mut self,
         group_id_str: &str,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsCommitOutput, EnclaveError> {
+    ) -> Result<OpenMlsCommitOutput, WorkerError> {
         let group = self.groups.get_mut(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+            WorkerError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
         })?;
         if group.pending_commit().is_none() {
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "No pending OpenMLS commit to merge for group: {group_id_str}"
             )));
         }
         group
             .merge_pending_commit(&self.provider)
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS commit merge: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS commit merge: {e}")))?;
 
         let cs = group.ciphersuite();
         let epoch = group.epoch().as_u64();
@@ -1213,7 +1103,7 @@ impl OpenMlsEngine {
     pub fn clear_pending_commit(
         &mut self,
         group_id_str: &str,
-    ) -> Result<OpenMlsClearPendingOutput, EnclaveError> {
+    ) -> Result<OpenMlsClearPendingOutput, WorkerError> {
         self.clear_pending_commit_with_seal(group_id_str, None)
     }
 
@@ -1221,15 +1111,15 @@ impl OpenMlsEngine {
         &mut self,
         group_id_str: &str,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsClearPendingOutput, EnclaveError> {
+    ) -> Result<OpenMlsClearPendingOutput, WorkerError> {
         let group = self.groups.get_mut(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+            WorkerError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
         })?;
         let had_pending = group.pending_commit().is_some();
         group
             .clear_pending_commit(self.provider.storage())
             .map_err(|e| {
-                EnclaveError::InternalError(format!("OpenMLS clear pending commit: {e}"))
+                WorkerError::InternalError(format!("OpenMLS clear pending commit: {e}"))
             })?;
         let epoch = group.epoch().as_u64();
         let state_b64 = self.export_snapshot_b64_with_seal(seal_ctx)?;
@@ -1251,9 +1141,9 @@ impl OpenMlsEngine {
         remove_device_ids: &[String],
         force_update: bool,
         expected_member_keys: Option<&HashMap<String, String>>,
-    ) -> Result<(String, Option<String>), EnclaveError> {
+    ) -> Result<(String, Option<String>), WorkerError> {
         let id = self.identities.get(device_id).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
+            WorkerError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
         })?;
         let add_kps = self.decode_key_packages(add_key_packages_b64)?;
         if let Some(pins) = expected_member_keys {
@@ -1261,7 +1151,7 @@ impl OpenMlsEngine {
         }
 
         let group = self.groups.get_mut(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+            WorkerError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
         })?;
 
         let mut remove_indices: Vec<LeafNodeIndex> = Vec::new();
@@ -1288,26 +1178,26 @@ impl OpenMlsEngine {
 
         let bundle = builder
             .load_psks(self.provider.storage())
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS load_psks: {e}")))?
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS load_psks: {e}")))?
             .build(
                 self.provider.rand(),
                 self.provider.crypto(),
                 &id.signer,
                 |p| matches!(p.sender(), Sender::Member(idx) if *idx == own_leaf_index),
             )
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS commit build: {e}")))?
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS commit build: {e}")))?
             .stage_commit(&self.provider)
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS commit stage: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS commit stage: {e}")))?;
 
         let (commit_msg, welcome_opt, _group_info) = bundle.into_contents();
         let commit_bytes = commit_msg
             .tls_serialize_detached()
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS commit serialize: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS commit serialize: {e}")))?;
         let welcome_b64 = match welcome_opt {
             Some(w) => {
                 let msg_out = MlsMessageOut::from_welcome(w, ProtocolVersion::Mls10);
                 let bytes = msg_out.tls_serialize_detached().map_err(|e| {
-                    EnclaveError::InternalError(format!("OpenMLS welcome serialize: {e}"))
+                    WorkerError::InternalError(format!("OpenMLS welcome serialize: {e}"))
                 })?;
                 Some(BASE64.encode(&bytes))
             }
@@ -1320,7 +1210,7 @@ impl OpenMlsEngine {
         &mut self,
         group_id_str: &str,
         message_b64: &str,
-    ) -> Result<OpenMlsProcessedOutput, EnclaveError> {
+    ) -> Result<OpenMlsProcessedOutput, WorkerError> {
         self.process_message_with_options(group_id_str, message_b64, None, None)
     }
 
@@ -1330,23 +1220,23 @@ impl OpenMlsEngine {
         message_b64: &str,
         expected_member_keys: Option<&HashMap<String, String>>,
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsProcessedOutput, EnclaveError> {
+    ) -> Result<OpenMlsProcessedOutput, WorkerError> {
         let raw = BASE64
             .decode(message_b64.trim().as_bytes())
-            .map_err(|_| EnclaveError::InvalidPayload("Invalid message_b64".into()))?;
+            .map_err(|_| WorkerError::InvalidPayload("Invalid message_b64".into()))?;
         let mls_msg_in = MlsMessageIn::tls_deserialize_exact(&raw)
-            .map_err(|e| EnclaveError::InvalidPayload(format!("Malformed MLS message: {e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("Malformed MLS message: {e}")))?;
         let protocol_msg: ProtocolMessage = mls_msg_in
             .try_into_protocol_message()
-            .map_err(|_| EnclaveError::InvalidPayload("Expected MLS protocol message".into()))?;
+            .map_err(|_| WorkerError::InvalidPayload("Expected MLS protocol message".into()))?;
 
         let group = self.groups.get_mut(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+            WorkerError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
         })?;
 
         let processed = group
             .process_message(&self.provider, protocol_msg)
-            .map_err(|e| EnclaveError::InvalidPayload(format!("OpenMLS message rejected: {e}")))?;
+            .map_err(|e| WorkerError::InvalidPayload(format!("OpenMLS message rejected: {e}")))?;
 
         let sender_device_id = strict_credential_device_id(processed.credential())?;
         let sender_signature_pk_b64 = match processed.sender() {
@@ -1359,7 +1249,7 @@ impl OpenMlsEngine {
 
         if let Some(pins) = expected_member_keys {
             let Some(ref sig_pk_b64) = sender_signature_pk_b64 else {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "OpenMLS message from non-member sender rejected when expected_member_keys pinning is active".into(),
                 ));
             };
@@ -1392,7 +1282,7 @@ impl OpenMlsEngine {
                 group
                     .merge_staged_commit(&self.provider, *staged)
                     .map_err(|e| {
-                        EnclaveError::InvalidPayload(format!("OpenMLS staged commit failed: {e}"))
+                        WorkerError::InvalidPayload(format!("OpenMLS staged commit failed: {e}"))
                     })?;
                 if is_self_removed || !group.is_active() {
                     self_removed = true;
@@ -1426,18 +1316,18 @@ impl OpenMlsEngine {
                 group
                     .store_pending_proposal(self.provider.storage(), *proposal)
                     .map_err(|e| {
-                        EnclaveError::InternalError(format!("OpenMLS store proposal: {e}"))
+                        WorkerError::InternalError(format!("OpenMLS store proposal: {e}"))
                     })?;
                 ("proposal".to_string(), None, None, None)
             }
             ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
-                return Err(EnclaveError::InvalidPayload(
+                return Err(WorkerError::InvalidPayload(
                     "External join proposals are disabled".into(),
                 ));
             }
             ProcessedMessageContent::OwnPendingCommit => {
                 group.merge_pending_commit(&self.provider).map_err(|e| {
-                    EnclaveError::InternalError(format!("OpenMLS merge own commit: {e}"))
+                    WorkerError::InternalError(format!("OpenMLS merge own commit: {e}"))
                 })?;
                 let (ak, es) = Self::export_epoch_keys(&self.provider, group, group_id_str)?;
                 ("commit".to_string(), Some(ak), Some(es), None)
@@ -1481,7 +1371,7 @@ impl OpenMlsEngine {
         device_id: &str,
         group_id_str: &str,
         plaintext: &[u8],
-    ) -> Result<OpenMlsEncryptedMessageOutput, EnclaveError> {
+    ) -> Result<OpenMlsEncryptedMessageOutput, WorkerError> {
         self.encrypt_application_with_seal(device_id, group_id_str, plaintext, None)
     }
 
@@ -1491,20 +1381,20 @@ impl OpenMlsEngine {
         group_id_str: &str,
         plaintext: &[u8],
         seal_ctx: Option<&SnapshotSealContext<'_>>,
-    ) -> Result<OpenMlsEncryptedMessageOutput, EnclaveError> {
+    ) -> Result<OpenMlsEncryptedMessageOutput, WorkerError> {
         let id = self.identities.get(device_id).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
+            WorkerError::InvalidPayload(format!("OpenMLS identity not initialized: {device_id}"))
         })?;
         let group = self.groups.get_mut(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
+            WorkerError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
         })?;
 
         let msg_out = group
             .create_message(&self.provider, &id.signer, plaintext)
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS encrypt message: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS encrypt message: {e}")))?;
         let bytes = msg_out
             .tls_serialize_detached()
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS message serialize: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS message serialize: {e}")))?;
         let epoch = group.epoch().as_u64();
         let state_b64 = self.export_snapshot_b64_with_seal(seal_ctx)?;
 
@@ -1517,18 +1407,18 @@ impl OpenMlsEngine {
         })
     }
 
-    fn decode_key_packages(&self, list_b64: &[String]) -> Result<Vec<KeyPackage>, EnclaveError> {
+    fn decode_key_packages(&self, list_b64: &[String]) -> Result<Vec<KeyPackage>, WorkerError> {
         let mut out = Vec::with_capacity(list_b64.len());
         for kp_b64 in list_b64 {
             let raw = BASE64
                 .decode(kp_b64.trim().as_bytes())
-                .map_err(|_| EnclaveError::InvalidPayload("Invalid key_package_b64".into()))?;
+                .map_err(|_| WorkerError::InvalidPayload("Invalid key_package_b64".into()))?;
             let msg_in = MlsMessageIn::tls_deserialize_exact(&raw)
-                .map_err(|e| EnclaveError::InvalidPayload(format!("Malformed KeyPackage: {e}")))?;
+                .map_err(|e| WorkerError::InvalidPayload(format!("Malformed KeyPackage: {e}")))?;
             let kp_in = match msg_in.extract() {
                 MlsMessageBodyIn::KeyPackage(kp) => kp,
                 _ => {
-                    return Err(EnclaveError::InvalidPayload(
+                    return Err(WorkerError::InvalidPayload(
                         "Expected RFC 9420 KeyPackage message".into(),
                     ));
                 }
@@ -1536,7 +1426,7 @@ impl OpenMlsEngine {
             let kp = kp_in
                 .validate(self.provider.crypto(), ProtocolVersion::Mls10)
                 .map_err(|e| {
-                    EnclaveError::InvalidPayload(format!("Invalid KeyPackage signature: {e}"))
+                    WorkerError::InvalidPayload(format!("Invalid KeyPackage signature: {e}"))
                 })?;
             let _ = strict_credential_device_id(kp.leaf_node().credential())?;
             out.push(kp);
@@ -1548,7 +1438,7 @@ impl OpenMlsEngine {
         provider: &OpenMlsRustCrypto,
         group: &MlsGroup,
         group_id_str: &str,
-    ) -> Result<(String, String), EnclaveError> {
+    ) -> Result<(String, String), WorkerError> {
         let mut app_key = group
             .export_secret(
                 provider.crypto(),
@@ -1556,7 +1446,7 @@ impl OpenMlsEngine {
                 group_id_str.as_bytes(),
                 32,
             )
-            .map_err(|e| EnclaveError::InternalError(format!("OpenMLS app export_secret: {e}")))?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS app export_secret: {e}")))?;
         let mut epoch_secret = group
             .export_secret(
                 provider.crypto(),
@@ -1564,9 +1454,7 @@ impl OpenMlsEngine {
                 group_id_str.as_bytes(),
                 32,
             )
-            .map_err(|e| {
-                EnclaveError::InternalError(format!("OpenMLS epoch export_secret: {e}"))
-            })?;
+            .map_err(|e| WorkerError::InternalError(format!("OpenMLS epoch export_secret: {e}")))?;
 
         let app_b64 = BASE64.encode(&app_key);
         let epoch_b64 = BASE64.encode(&epoch_secret);
@@ -1574,110 +1462,23 @@ impl OpenMlsEngine {
         zeroize_with_fence(&mut epoch_secret);
         Ok((app_b64, epoch_b64))
     }
-
-    /// Exports the 32-byte epoch-bound MLS secret dedicated to sealing/unsealing
-    /// the hidden MLS Group Context Extension for `opaque_bucket_id`.
-    pub fn export_hidden_context_secret(
-        &self,
-        group_id_str: &str,
-        opaque_bucket_id: &str,
-    ) -> Result<(Zeroizing<[u8; 32]>, u64), EnclaveError> {
-        let bucket_id = opaque_bucket_id.trim();
-        if bucket_id.is_empty() {
-            return Err(EnclaveError::InvalidPayload(
-                "opaque_bucket_id must not be empty".into(),
-            ));
-        }
-        let group = self.groups.get(group_id_str).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!("OpenMLS group not found: {group_id_str}"))
-        })?;
-        let mut raw = group
-            .export_secret(
-                self.provider.crypto(),
-                HIDDEN_CONTEXT_EXPORT_LABEL,
-                bucket_id.as_bytes(),
-                32,
-            )
-            .map_err(|e| {
-                EnclaveError::InternalError(format!("OpenMLS hidden context export_secret: {e}"))
-            })?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        if raw.len() != 32 {
-            zeroize_with_fence(&mut raw);
-            return Err(EnclaveError::InternalError(
-                "Unexpected hidden context export_secret length".into(),
-            ));
-        }
-        key.copy_from_slice(&raw);
-        zeroize_with_fence(&mut raw);
-        Ok((key, group.epoch().as_u64()))
-    }
-
-    /// Seals `{name, avatar, members, roles}` strictly under the current MLS group
-    /// export secret using XChaCha20-Poly1305 with the `EKHM01` prefix and AAD bound
-    /// to `(opaque_bucket_id, epoch)`.
-    pub fn seal_hidden_group_context(
-        &self,
-        group_id_str: &str,
-        opaque_bucket_id: &str,
-        context: &HiddenGroupContextPayload,
-    ) -> Result<Vec<u8>, EnclaveError> {
-        let (key, epoch) = self.export_hidden_context_secret(group_id_str, opaque_bucket_id)?;
-        seal_hidden_group_context_with_secret(&key, opaque_bucket_id, epoch, context)
-    }
-
-    /// Unseals an `EKHM01`-prefixed encrypted MLS Group Context Extension using the
-    /// current MLS group export secret and AAD bound to `(opaque_bucket_id, epoch)`.
-    pub fn unseal_hidden_group_context(
-        &self,
-        group_id_str: &str,
-        opaque_bucket_id: &str,
-        sealed_bytes: &[u8],
-    ) -> Result<HiddenGroupContextPayload, EnclaveError> {
-        let (key, epoch) = self.export_hidden_context_secret(group_id_str, opaque_bucket_id)?;
-        unseal_hidden_group_context_with_secret(&key, opaque_bucket_id, epoch, sealed_bytes)
-    }
-
-    /// Base64 wrapper around `seal_hidden_group_context`.
-    pub fn seal_hidden_group_context_b64(
-        &self,
-        group_id_str: &str,
-        opaque_bucket_id: &str,
-        context: &HiddenGroupContextPayload,
-    ) -> Result<String, EnclaveError> {
-        let bytes = self.seal_hidden_group_context(group_id_str, opaque_bucket_id, context)?;
-        Ok(BASE64.encode(&bytes))
-    }
-
-    /// Base64 wrapper around `unseal_hidden_group_context`.
-    pub fn unseal_hidden_group_context_b64(
-        &self,
-        group_id_str: &str,
-        opaque_bucket_id: &str,
-        sealed_b64: &str,
-    ) -> Result<HiddenGroupContextPayload, EnclaveError> {
-        let bytes = BASE64
-            .decode(sealed_b64.trim().as_bytes())
-            .map_err(|_| EnclaveError::InvalidPayload("Invalid hidden group context base64".into()))?;
-        self.unseal_hidden_group_context(group_id_str, opaque_bucket_id, &bytes)
-    }
 }
 
-fn strict_credential_device_id(credential: &Credential) -> Result<String, EnclaveError> {
+fn strict_credential_device_id(credential: &Credential) -> Result<String, WorkerError> {
     let s = std::str::from_utf8(credential.serialized_content()).map_err(|_| {
-        EnclaveError::InvalidPayload(
+        WorkerError::InvalidPayload(
             "OpenMLS BasicCredential contains non-UTF-8 identity bytes".into(),
         )
     })?;
     if s.is_empty() {
-        return Err(EnclaveError::InvalidPayload(
+        return Err(WorkerError::InvalidPayload(
             "OpenMLS BasicCredential identity is empty".into(),
         ));
     }
     Ok(s.to_string())
 }
 
-fn group_members(group: &MlsGroup) -> Result<(Vec<String>, Vec<OpenMlsMemberInfo>), EnclaveError> {
+fn group_members(group: &MlsGroup) -> Result<(Vec<String>, Vec<OpenMlsMemberInfo>), WorkerError> {
     let mut ids = Vec::new();
     let mut infos = Vec::new();
     for m in group.members() {
@@ -1695,21 +1496,21 @@ fn group_members(group: &MlsGroup) -> Result<(Vec<String>, Vec<OpenMlsMemberInfo
 fn verify_leaf_node_against_pins(
     leaf_node: &LeafNode,
     expected: &HashMap<String, String>,
-) -> Result<(), EnclaveError> {
+) -> Result<(), WorkerError> {
     let device_id = strict_credential_device_id(leaf_node.credential())?;
     let actual_pk = leaf_node.signature_key().as_slice();
     let expected_b64 = expected.get(&device_id).ok_or_else(|| {
-        EnclaveError::InvalidPayload(format!(
+        WorkerError::InvalidPayload(format!(
             "OpenMLS leaf node device_id '{device_id}' is not in pinned member keys"
         ))
     })?;
     let expected_pk = BASE64.decode(expected_b64.trim().as_bytes()).map_err(|_| {
-        EnclaveError::InvalidPayload(format!(
+        WorkerError::InvalidPayload(format!(
             "Invalid base64 in pinned signature key for '{device_id}'"
         ))
     })?;
     if expected_pk.as_slice() != actual_pk {
-        return Err(EnclaveError::InvalidPayload(format!(
+        return Err(WorkerError::InvalidPayload(format!(
             "OpenMLS leaf node signature_pk mismatch for device_id '{device_id}'"
         )));
     }
@@ -1719,7 +1520,7 @@ fn verify_leaf_node_against_pins(
 fn verify_key_packages_against_pins(
     kps: &[KeyPackage],
     expected: &HashMap<String, String>,
-) -> Result<(), EnclaveError> {
+) -> Result<(), WorkerError> {
     for kp in kps {
         verify_leaf_node_against_pins(kp.leaf_node(), expected)?;
     }
@@ -1730,20 +1531,20 @@ fn verify_members_against_pins(
     members: &[OpenMlsMemberInfo],
     expected: &HashMap<String, String>,
     skip_self: Option<&str>,
-) -> Result<(), EnclaveError> {
+) -> Result<(), WorkerError> {
     for member in members {
         if skip_self == Some(member.device_id.as_str()) && !expected.contains_key(&member.device_id)
         {
             continue;
         }
         let expected_b64 = expected.get(&member.device_id).ok_or_else(|| {
-            EnclaveError::InvalidPayload(format!(
+            WorkerError::InvalidPayload(format!(
                 "OpenMLS member '{}' is not in pinned member keys",
                 member.device_id
             ))
         })?;
         let expected_pk = BASE64.decode(expected_b64.trim().as_bytes()).map_err(|_| {
-            EnclaveError::InvalidPayload(format!(
+            WorkerError::InvalidPayload(format!(
                 "Invalid base64 in pinned signature key for '{}'",
                 member.device_id
             ))
@@ -1751,10 +1552,10 @@ fn verify_members_against_pins(
         let actual_pk = BASE64
             .decode(member.signature_pk_b64.trim().as_bytes())
             .map_err(|_| {
-                EnclaveError::InternalError("Invalid base64 in member signature_pk_b64".into())
+                WorkerError::InternalError("Invalid base64 in member signature_pk_b64".into())
             })?;
         if expected_pk != actual_pk {
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "OpenMLS member signature_pk mismatch for device_id '{}'",
                 member.device_id
             )));
@@ -1995,9 +1796,9 @@ mod tests {
         assert!(
             matches!(
                 target.import_snapshot_b64_with_options(&sealed_id.state_b64, false, None),
-                Err(EnclaveError::EnclaveLocked)
+                Err(WorkerError::WorkerLocked)
             ),
-            "importing sealed snapshot while locked must fail with EnclaveLocked"
+            "importing sealed snapshot while locked must fail with WorkerLocked"
         );
         let wrong_key = [0x5Au8; 32];
         let wrong_ctx = SnapshotSealContext {
@@ -2451,212 +2252,6 @@ mod tests {
         assert!(
             ext_err.to_string().contains("non-member sender"),
             "expected non-member sender pin error, got: {ext_err}"
-        );
-    }
-
-    #[test]
-    fn hidden_group_context_seal_unseal_aad_binding_and_pcs_epoch_isolation() {
-        let mut alice = OpenMlsEngine::new();
-        let mut bob = OpenMlsEngine::new();
-        let mut charlie = OpenMlsEngine::new();
-
-        let alice_id = alice
-            .init_identity("dev-hm-alice", Some("pq"), None)
-            .unwrap();
-        let bob_id = bob.init_identity("dev-hm-bob", Some("pq"), None).unwrap();
-        let charlie_id = charlie
-            .init_identity("dev-hm-charlie", Some("pq"), None)
-            .unwrap();
-
-        let bucket_id = "0123456789abcdef0123456789abcdef";
-        let group_id = format!("hidden:{bucket_id}");
-
-        let created = alice
-            .create_group(
-                "dev-hm-alice",
-                &group_id,
-                &[bob_id.key_package_b64.clone(), charlie_id.key_package_b64.clone()],
-            )
-            .unwrap();
-        assert_eq!(created.epoch, 1);
-
-        bob.join_welcome(
-            created.welcome_b64.as_deref().unwrap(),
-            Some(&group_id),
-            false,
-        )
-        .unwrap();
-        charlie
-            .join_welcome(
-                created.welcome_b64.as_deref().unwrap(),
-                Some(&group_id),
-                false,
-            )
-            .unwrap();
-
-        let mut roles = HashMap::new();
-        roles.insert("dev-hm-alice".to_string(), "admin".to_string());
-        roles.insert("dev-hm-bob".to_string(), "member".to_string());
-        roles.insert("dev-hm-charlie".to_string(), "member".to_string());
-
-        let ctx_v1 = HiddenGroupContextPayload {
-            name: "Zero-Roster Ops".to_string(),
-            avatar: Some("https://cdn.example/avatar.webp".to_string()),
-            members: vec![
-                HiddenGroupMember {
-                    device_id: "dev-hm-alice".to_string(),
-                    display_name: Some("Alice".to_string()),
-                    signature_pk_b64: Some(alice_id.signature_pk_b64.clone()),
-                },
-                HiddenGroupMember {
-                    device_id: "dev-hm-bob".to_string(),
-                    display_name: Some("Bob".to_string()),
-                    signature_pk_b64: Some(bob_id.signature_pk_b64.clone()),
-                },
-                HiddenGroupMember {
-                    device_id: "dev-hm-charlie".to_string(),
-                    display_name: Some("Charlie".to_string()),
-                    signature_pk_b64: Some(charlie_id.signature_pk_b64.clone()),
-                },
-            ],
-            roles,
-        };
-
-        let sealed_v1 = alice
-            .seal_hidden_group_context(&group_id, bucket_id, &ctx_v1)
-            .unwrap();
-        assert!(
-            sealed_v1.starts_with(HIDDEN_GROUP_CONTEXT_MAGIC),
-            "sealed hidden context must start with EKHM01 prefix"
-        );
-        // Must not leak plaintext metadata in ciphertext bytes
-        assert!(
-            !sealed_v1
-                .windows(b"Zero-Roster Ops".len())
-                .any(|w| w == b"Zero-Roster Ops")
-        );
-
-        let unsealed_bob = bob
-            .unseal_hidden_group_context(&group_id, bucket_id, &sealed_v1)
-            .unwrap();
-        assert_eq!(unsealed_bob, ctx_v1);
-
-        let sealed_b64 = alice
-            .seal_hidden_group_context_b64(&group_id, bucket_id, &ctx_v1)
-            .unwrap();
-        let unsealed_b64 = bob
-            .unseal_hidden_group_context_b64(&group_id, bucket_id, &sealed_b64)
-            .unwrap();
-        assert_eq!(unsealed_b64, ctx_v1);
-
-        // Wrong opaque_bucket_id fails both export secret context and AAD binding
-        assert!(
-            bob.unseal_hidden_group_context(
-                &group_id,
-                "fedcba9876543210fedcba9876543210",
-                &sealed_v1
-            )
-            .is_err()
-        );
-
-        // Wrong prefix fails
-        let mut bad_prefix = sealed_v1.clone();
-        bad_prefix[0] ^= 0xFF;
-        assert!(
-            bob.unseal_hidden_group_context(&group_id, bucket_id, &bad_prefix)
-                .is_err()
-        );
-
-        // Tampered ciphertext/tag fails authentication
-        let mut tampered = sealed_v1.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0x01;
-        assert!(
-            bob.unseal_hidden_group_context(&group_id, bucket_id, &tampered)
-                .is_err()
-        );
-
-        // Remove Charlie (advancing epoch 1 -> 2): Post-Compromise Security isolates new context
-        let removed = alice
-            .commit_roster(
-                "dev-hm-alice",
-                &group_id,
-                &[],
-                &["dev-hm-charlie".to_string()],
-            )
-            .unwrap();
-        assert_eq!(removed.epoch, 2);
-        let bob_e2 = bob
-            .process_message(&group_id, removed.commit_b64.as_deref().unwrap())
-            .unwrap();
-        assert_eq!(bob_e2.epoch, 2);
-
-        let mut ctx_v2 = ctx_v1.clone();
-        ctx_v2.name = "Zero-Roster Ops (Post-Removal)".to_string();
-        ctx_v2.members.retain(|m| m.device_id != "dev-hm-charlie");
-        ctx_v2.roles.remove("dev-hm-charlie");
-
-        let sealed_v2 = alice
-            .seal_hidden_group_context(&group_id, bucket_id, &ctx_v2)
-            .unwrap();
-        assert_eq!(
-            bob.unseal_hidden_group_context(&group_id, bucket_id, &sealed_v2)
-                .unwrap(),
-            ctx_v2
-        );
-        // Evicted Charlie (stuck at epoch 1) cannot unseal epoch-2 group context
-        assert!(
-            charlie
-                .unseal_hidden_group_context(&group_id, bucket_id, &sealed_v2)
-                .is_err()
-        );
-        // Replaying epoch-1 context into epoch 2 fails both export key and AAD epoch check
-        assert!(
-            bob.unseal_hidden_group_context(&group_id, bucket_id, &sealed_v1)
-                .is_err()
-        );
-
-        // Direct AAD mismatch check under identical secret key
-        let fixed_key = [0x42u8; 32];
-        let direct_sealed =
-            seal_hidden_group_context_with_secret(&fixed_key, bucket_id, 7, &ctx_v2).unwrap();
-        assert_eq!(
-            unseal_hidden_group_context_with_secret(&fixed_key, bucket_id, 7, &direct_sealed)
-                .unwrap(),
-            ctx_v2
-        );
-        assert!(
-            unseal_hidden_group_context_with_secret(&fixed_key, bucket_id, 8, &direct_sealed)
-                .is_err(),
-            "epoch mismatch in AAD must fail authentication even with identical key"
-        );
-        assert!(
-            unseal_hidden_group_context_with_secret(
-                &fixed_key,
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                7,
-                &direct_sealed
-            )
-            .is_err(),
-            "bucket_id mismatch in AAD must fail authentication even with identical key"
-        );
-
-        // Cross-language JS (hidden_mls_rooms.js) -> Rust (elektrine-wasm) EKHM01 vector
-        let js_sealed_b64 = "RUtITTAxEBESExQVFhcYGRobHB0eHyAhIiMkJSYnMst8QzwzE+aArbxvxOinRrbylUKpr0GYiHU6dAeIzTVei2Zheh4m1Jokrejz9QI8hx6mNykRQEvZc4Xy6aXcQwCaUXmwD+hvALAVfZEk9A7VKsVtrUwL7lAS/CL6HQdQ+xhsO/VSsbtlRbBtyOC1JxgRWy4qzjZQO8z7x6jQlJ6aiQfMcdyJ/U//MwhjPk9JECGy0Bcc2SnKO2CMMQplX7u5A5e6fE3yODPb1oA=";
-        let js_sealed_bytes = BASE64.decode(js_sealed_b64.as_bytes()).unwrap();
-        let unsealed_from_js =
-            unseal_hidden_group_context_with_secret(&fixed_key, bucket_id, 7, &js_sealed_bytes)
-                .expect("Rust must unseal JS-produced EKHM01 encrypted group context bit-for-bit");
-        assert_eq!(unsealed_from_js.name, "Zero-Roster Ops");
-        assert_eq!(
-            unsealed_from_js.avatar.as_deref(),
-            Some("https://cdn.example/room.png")
-        );
-        assert_eq!(unsealed_from_js.members.len(), 1);
-        assert_eq!(unsealed_from_js.members[0].device_id, "dev-alice");
-        assert_eq!(
-            unsealed_from_js.roles.get("dev-alice").map(String::as_str),
-            Some("admin")
         );
     }
 }

@@ -163,12 +163,16 @@ async fn p11_webdav_head_returns_content_length_without_decrypting() {
         .body_blob
         .clone();
     assert!(sealed_blob.is_some());
-    store
-        .webdav_items
-        .get_mut("/files/sample.bin")
-        .unwrap()
-        .data = vec![b'X'; 4096];
-    assert_eq!(store.webdav_payload_len("/files/sample.bin").unwrap(), 4096);
+    assert!(
+        store
+            .webdav_items
+            .get("/files/sample.bin")
+            .unwrap()
+            .data
+            .is_empty(),
+        "VaultStore must zeroize plaintext WebDavItem.data after sealing"
+    );
+    assert_eq!(store.webdav_payload_len("/files/sample.bin").unwrap(), 123);
     assert_eq!(
         store
             .unseal_webdav_payload("/files/sample.bin")
@@ -207,7 +211,7 @@ async fn p11_webdav_head_returns_content_length_without_decrypting() {
     assert!(
         head_block
             .to_ascii_lowercase()
-            .contains("content-length: 4096")
+            .contains("content-length: 123")
     );
     assert!(body_block.is_empty());
     reset_webdav_auth_failures();

@@ -609,6 +609,8 @@ pub fn verify_dns_witness_observation(
         .map_err(|_| "Ed25519 signature verification failed".to_string())
 }
 
+const MIN_DOH_QUORUM: usize = 2;
+
 enum DohQueryOutcome {
     Agreed(Vec<String>),
     Alert(String),
@@ -623,9 +625,15 @@ async fn query_doh_multi(
     want_rr_type: u16,
     normalize: fn(&str) -> Option<String>,
 ) -> DohQueryOutcome {
+    let mut seen_endpoints: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut agreed: Option<Vec<String>> = None;
+    let mut agreeing_responders: usize = 0;
 
     for endpoint in doh_urls {
+        let canonical_ep = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+        if canonical_ep.is_empty() || !seen_endpoints.insert(canonical_ep) {
+            continue;
+        }
         let sep = if endpoint.contains('?') { '&' } else { '?' };
         let url = format!("{endpoint}{sep}name={qname}&type={qtype}&do=1");
         let resp = match client
@@ -665,19 +673,24 @@ async fn query_doh_multi(
                 .collect(),
         );
         match &agreed {
-            None => agreed = Some(vals),
+            None => {
+                agreed = Some(vals);
+                agreeing_responders = 1;
+            }
             Some(prev) if prev != &vals => {
                 return DohQueryOutcome::Alert(format!(
                     "{qname} {qtype}: DNSSEC split-view mismatch across external resolvers"
                 ));
             }
-            Some(_) => {}
+            Some(_) => {
+                agreeing_responders += 1;
+            }
         }
     }
 
     match agreed {
-        Some(vals) => DohQueryOutcome::Agreed(vals),
-        None => DohQueryOutcome::Degraded,
+        Some(vals) if agreeing_responders >= MIN_DOH_QUORUM => DohQueryOutcome::Agreed(vals),
+        _ => DohQueryOutcome::Degraded,
     }
 }
 
@@ -1582,7 +1595,15 @@ mod tests {
         let vk = sk.verifying_key();
         let client = build_dns_witness_http_client(Duration::from_secs(3)).unwrap();
 
-        let (doh_ok, sts_ok, site_ok) = spawn_mock_dns_and_sts(
+        let (doh_ok_1, sts_ok, site_ok) = spawn_mock_dns_and_sts(
+            DEFAULT_PINNED_DS.to_string(),
+            vec!["ns1.elektrine.com.".into(), "ns2.elektrine.com.".into()],
+            vec!["10 mx.elektrine.com.".into(), "20 mx2.elektrine.com.".into()],
+            "version: STSv1\nmode: enforce\nmx: mx.elektrine.com\nmx: mx2.elektrine.com\nmax_age: 604800\n"
+                .into(),
+        )
+        .await;
+        let (doh_ok_2, _, _) = spawn_mock_dns_and_sts(
             DEFAULT_PINNED_DS.to_string(),
             vec!["ns1.elektrine.com.".into(), "ns2.elektrine.com.".into()],
             vec!["10 mx.elektrine.com.".into(), "20 mx2.elektrine.com.".into()],
@@ -1592,7 +1613,7 @@ mod tests {
         .await;
 
         let cfg = DnsWitnessConfig {
-            doh_urls: vec![doh_ok.clone(), doh_ok],
+            doh_urls: vec![doh_ok_1, doh_ok_2],
             mta_sts_url: sts_ok,
             site_base_url: site_ok,
             ..DnsWitnessConfig::default()
@@ -1650,7 +1671,15 @@ mod tests {
         assert!(verify_dns_witness_observation(&tampered_caa, &vk).is_err());
 
         // Registrar DS swap produces a signed `alert` observation.
-        let (doh_bad, sts_bad, site_bad) = spawn_mock_dns_and_sts(
+        let (doh_bad_1, sts_bad, site_bad) = spawn_mock_dns_and_sts(
+            format!("99999 13 2 {}", "aa".repeat(32)),
+            vec!["ns1.elektrine.com.".into(), "ns2.elektrine.com.".into()],
+            vec!["10 mx.elektrine.com.".into(), "20 mx2.elektrine.com.".into()],
+            "version: STSv1\nmode: enforce\nmx: mx.elektrine.com\nmx: mx2.elektrine.com\nmax_age: 604800\n"
+                .into(),
+        )
+        .await;
+        let (doh_bad_2, _, _) = spawn_mock_dns_and_sts(
             format!("99999 13 2 {}", "aa".repeat(32)),
             vec!["ns1.elektrine.com.".into(), "ns2.elektrine.com.".into()],
             vec!["10 mx.elektrine.com.".into(), "20 mx2.elektrine.com.".into()],
@@ -1659,7 +1688,7 @@ mod tests {
         )
         .await;
         let bad_cfg = DnsWitnessConfig {
-            doh_urls: vec![doh_bad.clone(), doh_bad],
+            doh_urls: vec![doh_bad_1, doh_bad_2],
             mta_sts_url: sts_bad,
             site_base_url: site_bad,
             ..DnsWitnessConfig::default()
@@ -1855,5 +1884,127 @@ mod tests {
             .await;
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(obs3.rekor_anchor.as_ref().unwrap().log_index, 1002);
+    }
+
+    #[tokio::test]
+    async fn query_doh_multi_requires_quorum_of_two_independent_agreeing_responders() {
+        use axum::http::StatusCode;
+
+        let client = build_dns_witness_http_client(Duration::from_secs(3)).unwrap();
+        let (doh_good, _, _) = spawn_mock_dns_and_sts(
+            DEFAULT_PINNED_DS.to_string(),
+            vec!["ns1.elektrine.com.".into(), "ns2.elektrine.com.".into()],
+            vec!["10 mx.elektrine.com.".into(), "20 mx2.elektrine.com.".into()],
+            String::new(),
+        )
+        .await;
+
+        // Failing responder returning HTTP 500.
+        let fail_http_app = Router::new().route("/doh", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
+        let fail_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_http_url = format!("http://{}/doh", fail_http_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(fail_http_listener, fail_http_app).await;
+        });
+
+        // Failing responder returning DNS SERVFAIL (Status: 2).
+        let servfail_app = Router::new().route(
+            "/doh",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "Status": 2,
+                    "AD": false,
+                    "Answer": []
+                }))
+            }),
+        );
+        let servfail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let servfail_url = format!("http://{}/doh", servfail_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(servfail_listener, servfail_app).await;
+        });
+
+        // 1. Single responder + HTTP 500 error MUST be Degraded (never Agreed!).
+        let res_http_err = query_doh_multi(
+            &client,
+            &[doh_good.clone(), fail_http_url],
+            "elektrine.com",
+            "DS",
+            DNS_TYPE_DS,
+            normalize_ds_record,
+        )
+        .await;
+        assert!(
+            matches!(res_http_err, DohQueryOutcome::Degraded),
+            "1 agreeing + 1 HTTP 500 must be Degraded, never Agreed"
+        );
+
+        // 2. Single responder + SERVFAIL MUST be Degraded (never Agreed!).
+        let res_servfail = query_doh_multi(
+            &client,
+            &[doh_good.clone(), servfail_url],
+            "elektrine.com",
+            "DS",
+            DNS_TYPE_DS,
+            normalize_ds_record,
+        )
+        .await;
+        assert!(
+            matches!(res_servfail, DohQueryOutcome::Degraded),
+            "1 agreeing + 1 SERVFAIL must be Degraded, never Agreed"
+        );
+
+        // 3. Duplicate identical URL MUST NOT count as 2 independent responders.
+        let res_dup = query_doh_multi(
+            &client,
+            &[doh_good.clone(), doh_good.clone()],
+            "elektrine.com",
+            "DS",
+            DNS_TYPE_DS,
+            normalize_ds_record,
+        )
+        .await;
+        assert!(
+            matches!(res_dup, DohQueryOutcome::Degraded),
+            "duplicate identical DoH URL must not satisfy quorum"
+        );
+
+        // 4. Two independent agreeing responders return Agreed.
+        let (doh_good_2, _, _) = spawn_mock_dns_and_sts(
+            DEFAULT_PINNED_DS.to_string(),
+            vec!["ns1.elektrine.com.".into(), "ns2.elektrine.com.".into()],
+            vec!["10 mx.elektrine.com.".into(), "20 mx2.elektrine.com.".into()],
+            String::new(),
+        )
+        .await;
+        let res_quorum = query_doh_multi(
+            &client,
+            &[doh_good.clone(), doh_good_2],
+            "elektrine.com",
+            "DS",
+            DNS_TYPE_DS,
+            normalize_ds_record,
+        )
+        .await;
+        assert!(matches!(res_quorum, DohQueryOutcome::Agreed(_)));
+
+        // 5. Two independent disagreeing responders return Alert (split-view!).
+        let (doh_split, _, _) = spawn_mock_dns_and_sts(
+            format!("99999 13 2 {}", "bb".repeat(32)),
+            vec!["ns1.elektrine.com.".into(), "ns2.elektrine.com.".into()],
+            vec!["10 mx.elektrine.com.".into(), "20 mx2.elektrine.com.".into()],
+            String::new(),
+        )
+        .await;
+        let res_split = query_doh_multi(
+            &client,
+            &[doh_good, doh_split],
+            "elektrine.com",
+            "DS",
+            DNS_TYPE_DS,
+            normalize_ds_record,
+        )
+        .await;
+        assert!(matches!(res_split, DohQueryOutcome::Alert(_)));
     }
 }

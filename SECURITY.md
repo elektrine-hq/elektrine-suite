@@ -5,7 +5,7 @@
 This policy covers the crates and runtime components in this repository:
 
 - `crates/elektrined` (`elektrined` local mail/DAV bridge daemon)
-- `crates/elektrine-wasm` (`wasm32` browser SharedWorker crypto enclave)
+- `crates/elektrine-wasm` (`wasm32` browser WASM crypto worker)
 - `crates/kt-witness` (C2SP `tlog-witness` cosigner)
 - `vendor/elektrine-core` (shared cryptography core from `elektrine-hq/elektrine-mta`)
 

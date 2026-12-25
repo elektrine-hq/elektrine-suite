@@ -1,9 +1,10 @@
 use data_encoding::BASE64;
 use ed25519_dalek::SigningKey;
 use kt_witness::{
-    AntiRollbackPolicy, WitnessConfig, WitnessRuntime, c2sp_key_id,
-    fetch_peer_floor_logs_with_witness_keys, load_or_generate_key_file, missing_peer_floor_origins,
-    parse_ed25519_seed_b64, parse_min_tree_sizes_spec, parse_pinned_logs_spec, validate_c2sp_name,
+    AntiRollbackPolicy, WitnessConfig, WitnessKeyOrigin, WitnessRuntime, c2sp_key_id,
+    fetch_peer_floor_logs_with_witness_keys, load_or_generate_key_file,
+    load_or_generate_key_file_with_origin, missing_peer_floor_origins, parse_ed25519_seed_b64,
+    parse_min_tree_sizes_spec, parse_pinned_logs_spec, validate_c2sp_name,
     validate_peer_floor_config, validate_peer_floor_coverage,
 };
 use std::collections::BTreeMap;
@@ -17,11 +18,11 @@ fn usage() -> ! {
          Usage:\n  \
            kt-witness keygen --name <witness.example.com> [--key-file <path>]\n  \
            kt-witness serve [--listen 0.0.0.0:8090] [--name <witness.example.com>]\n                   \
-                            [--key-file <path>] [--state-file <path> | --ephemeral-state]\n                   \
+                            [--ephemeral-key | --key-file <path>] [--state-file <path> | --ephemeral-state]\n                   \
                             [--log-origin <origin> --log-pubkey <b64> | --logs <origin|b64;...>]\n                   \
                             [--min-tree-size <size|origin=size;...>] [--require-existing-state]\n                   \
                             [--peer-floor-urls <http://host:port/pubkey,...>] [--peer-pubkeys <name|b64;...>] [--require-peer-floor]\n\n\
-         Env vars: KT_WITNESS_NAME, KT_WITNESS_LISTEN, KT_WITNESS_KEY_FILE,\n\
+         Env vars: KT_WITNESS_NAME, KT_WITNESS_LISTEN, KT_WITNESS_EPHEMERAL_KEY, KT_WITNESS_KEY_FILE,\n\
                    KT_WITNESS_PRIVATE_KEY, KT_WITNESS_STATE_FILE, KT_WITNESS_EPHEMERAL_STATE,\n\
                    KT_WITNESS_LOG_ORIGIN, KT_WITNESS_LOG_PUBKEY, KT_WITNESS_LOGS,\n\
                    KT_WITNESS_MIN_TREE_SIZE, KT_WITNESS_REQUIRE_EXISTING_STATE,\n\
@@ -308,28 +309,51 @@ async fn async_main() {
         std::process::exit(1);
     });
 
-    let signing_seed = Zeroizing::new(
-        if let Some(raw_env) = std::env::var("KT_WITNESS_PRIVATE_KEY")
+    let ephemeral_key = serve_args.iter().any(|a| a == "--ephemeral-key")
+        || std::env::var("KT_WITNESS_EPHEMERAL_KEY")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let raw_env = Zeroizing::new(raw_env);
-            parse_ed25519_seed_b64(&raw_env)
-        } else if let Some(path) = arg_value(serve_args, "--key-file")
-            .or_else(|| std::env::var("KT_WITNESS_KEY_FILE").ok())
-        {
-            load_or_generate_key_file(&PathBuf::from(path))
-        } else {
-            Err(
-                "either --key-file / KT_WITNESS_KEY_FILE or KT_WITNESS_PRIVATE_KEY is required"
-                    .into(),
-            )
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+    let env_private_key = std::env::var("KT_WITNESS_PRIVATE_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(Zeroizing::new);
+    let key_file_arg = arg_value(serve_args, "--key-file")
+        .or_else(|| std::env::var("KT_WITNESS_KEY_FILE").ok())
+        .filter(|s| !s.trim().is_empty());
+
+    let (signing_seed, key_origin) = if ephemeral_key {
+        if env_private_key.is_some() || key_file_arg.is_some() {
+            eprintln!(
+                "error: --ephemeral-key / KT_WITNESS_EPHEMERAL_KEY cannot be combined with KT_WITNESS_PRIVATE_KEY or --key-file"
+            );
+            std::process::exit(1);
         }
-        .unwrap_or_else(|e| {
+        let mut s = [0u8; 32];
+        if let Err(e) = getrandom::fill(&mut s) {
+            eprintln!("error: CSPRNG error generating ephemeral witness key: {e}");
+            std::process::exit(1);
+        }
+        (Zeroizing::new(s), WitnessKeyOrigin::EnclaveEphemeral)
+    } else if let Some(raw_env) = env_private_key {
+        let seed = parse_ed25519_seed_b64(&raw_env).unwrap_or_else(|e| {
             eprintln!("error: {e}");
             std::process::exit(1);
-        }),
-    );
+        });
+        (Zeroizing::new(seed), WitnessKeyOrigin::OperatorEnv)
+    } else if let Some(path) = key_file_arg {
+        let (seed, origin) =
+            load_or_generate_key_file_with_origin(&PathBuf::from(path)).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+        (Zeroizing::new(seed), origin)
+    } else {
+        eprintln!(
+            "error: one of --ephemeral-key / KT_WITNESS_EPHEMERAL_KEY, --key-file / KT_WITNESS_KEY_FILE, or KT_WITNESS_PRIVATE_KEY is required"
+        );
+        std::process::exit(1);
+    };
 
     let state_file = arg_value(serve_args, "--state-file")
         .or_else(|| std::env::var("KT_WITNESS_STATE_FILE").ok())
@@ -466,7 +490,7 @@ async fn async_main() {
         report.logs
     };
 
-    let rt = WitnessRuntime::new_with_anti_rollback(
+    let rt = WitnessRuntime::new_with_anti_rollback_and_key_origin(
         WitnessConfig {
             witness_name: witness_name.clone(),
             signing_seed: *signing_seed,
@@ -478,6 +502,7 @@ async fn async_main() {
             require_existing_state,
             peer_floor_logs,
         },
+        key_origin,
     )
     .unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -485,9 +510,10 @@ async fn async_main() {
     });
 
     eprintln!(
-        "kt-witness '{}' listening on {} (pubkey={}, verifier={})",
+        "kt-witness '{}' listening on {} (key_origin={}, pubkey={}, verifier={})",
         rt.witness_name,
         listen_addr,
+        rt.key_origin.as_str(),
         rt.public_key_b64(),
         rt.c2sp_verifier_key()
     );

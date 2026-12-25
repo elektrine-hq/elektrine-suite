@@ -368,11 +368,12 @@ pub(super) fn queue_outbound_for_copied_or_moved(
 ) {
     if dst_resolved.eq_ignore_ascii_case("Drafts") {
         if let Some(msg) = v.get_mail(dst_resolved, msg_id) {
-            let (body, html_body, _atts) = v.unseal_mail_content(&msg).unwrap_or_else(|_| {
+            let (body, html_body, _atts, raw_rfc822) = v.unseal_mail_full(&msg).unwrap_or_else(|_| {
                 (
                     msg.body_plaintext.clone(),
                     msg.body_html.clone(),
                     Vec::new(),
+                    msg.raw_rfc822.clone(),
                 )
             });
             v.queue_mail_op(OutboundMailOp::SaveDraft {
@@ -385,7 +386,7 @@ pub(super) fn queue_outbound_for_copied_or_moved(
                 subject: msg.subject.clone(),
                 body,
                 html_body,
-                raw_rfc822: msg.raw_rfc822.clone(),
+                raw_rfc822,
             });
         }
     } else if dst_resolved.eq_ignore_ascii_case("Trash") {

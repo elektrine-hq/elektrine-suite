@@ -1,4 +1,4 @@
-use crate::EnclaveError;
+use crate::WorkerError;
 use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
     BodyBlob, CAS_CHUNK_LEN, CAS_CHUNK_OVERHEAD, CasChunk, ChatFrame, FrankingStamp, HeaderBlob,
@@ -16,27 +16,27 @@ pub fn encode_base64(data: &[u8]) -> String {
     BASE64.encode(data)
 }
 
-pub fn decode_base64(s: &str) -> Result<Vec<u8>, EnclaveError> {
+pub fn decode_base64(s: &str) -> Result<Vec<u8>, WorkerError> {
     BASE64
         .decode(s.trim().as_bytes())
-        .map_err(|e| EnclaveError::InvalidPayload(format!("Base64 decoding failed: {e}")))
+        .map_err(|e| WorkerError::InvalidPayload(format!("Base64 decoding failed: {e}")))
 }
 
 pub fn encode_hex(data: &[u8]) -> String {
     HEXLOWER.encode(data)
 }
 
-pub fn decode_hex(s: &str) -> Result<Vec<u8>, EnclaveError> {
+pub fn decode_hex(s: &str) -> Result<Vec<u8>, WorkerError> {
     HEXLOWER_PERMISSIVE
         .decode(s.trim().as_bytes())
-        .map_err(|e| EnclaveError::InvalidPayload(format!("Hex decoding failed: {e}")))
+        .map_err(|e| WorkerError::InvalidPayload(format!("Hex decoding failed: {e}")))
 }
 
-pub fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveError> {
+pub fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], WorkerError> {
     let mut bytes = Zeroizing::new(decode_hex(s)?);
     if bytes.len() != N {
         zeroize_with_fence(&mut *bytes);
-        return Err(EnclaveError::InvalidPayload(format!(
+        return Err(WorkerError::InvalidPayload(format!(
             "Expected {N} bytes in hex, found {}",
             bytes.len()
         )));
@@ -47,7 +47,7 @@ pub fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveError
     Ok(out)
 }
 
-pub fn parse_bytes_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveError> {
+pub fn parse_bytes_fixed<const N: usize>(s: &str) -> Result<[u8; N], WorkerError> {
     let clean = s.trim();
     if let Some(hex_part) = clean.strip_prefix("hex:") {
         return decode_hex_fixed::<N>(hex_part.trim());
@@ -56,7 +56,7 @@ pub fn parse_bytes_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveErro
         let mut bytes = Zeroizing::new(decode_base64(b64_part.trim())?);
         if bytes.len() != N {
             zeroize_with_fence(&mut *bytes);
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "Expected {N} bytes in Base64, found {}",
                 bytes.len()
             )));
@@ -72,7 +72,7 @@ pub fn parse_bytes_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveErro
         let mut bytes = Zeroizing::new(decode_base64(clean)?);
         if bytes.len() != N {
             zeroize_with_fence(&mut *bytes);
-            return Err(EnclaveError::InvalidPayload(format!(
+            return Err(WorkerError::InvalidPayload(format!(
                 "Expected {N} bytes in Base64, found {}",
                 bytes.len()
             )));
@@ -84,19 +84,19 @@ pub fn parse_bytes_fixed<const N: usize>(s: &str) -> Result<[u8; N], EnclaveErro
     }
 }
 
-pub fn parse_bytes_32(s: &str) -> Result<[u8; 32], EnclaveError> {
+pub fn parse_bytes_32(s: &str) -> Result<[u8; 32], WorkerError> {
     parse_bytes_fixed::<32>(s)
 }
 
-pub fn parse_bytes_64(s: &str) -> Result<[u8; 64], EnclaveError> {
+pub fn parse_bytes_64(s: &str) -> Result<[u8; 64], WorkerError> {
     parse_bytes_fixed::<64>(s)
 }
 
-pub fn parse_bytes_512(s: &str) -> Result<[u8; 512], EnclaveError> {
+pub fn parse_bytes_512(s: &str) -> Result<[u8; 512], WorkerError> {
     parse_bytes_fixed::<512>(s)
 }
 
-pub fn parse_uuid(s: &str) -> Result<[u8; 16], EnclaveError> {
+pub fn parse_uuid(s: &str) -> Result<[u8; 16], WorkerError> {
     let clean = s.trim();
     if let Ok(parsed) = Uuid::parse_str(clean) {
         return Ok(*parsed.as_bytes());
@@ -104,7 +104,7 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16], EnclaveError> {
     if clean.len() == 32 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
         return decode_hex_fixed::<16>(clean);
     }
-    Err(EnclaveError::InvalidPayload(format!(
+    Err(WorkerError::InvalidPayload(format!(
         "Invalid UUID or 16-byte hex representation: '{clean}'"
     )))
 }
@@ -113,7 +113,7 @@ pub fn format_uuid(bytes: &[u8; 16]) -> String {
     Uuid::from_bytes(*bytes).to_string()
 }
 
-pub fn parse_rsa_public_key(der_b64: &str) -> Result<PublicKey, EnclaveError> {
+pub fn parse_rsa_public_key(der_b64: &str) -> Result<PublicKey, WorkerError> {
     let der = decode_base64(der_b64)?;
     if let Ok(pk) = PublicKey::from_pkcs1_der(&der) {
         return Ok(pk);
@@ -121,21 +121,21 @@ pub fn parse_rsa_public_key(der_b64: &str) -> Result<PublicKey, EnclaveError> {
     if let Ok(pk) = PublicKey::from_public_key_der(&der) {
         return Ok(pk);
     }
-    Err(EnclaveError::InvalidPayload(
+    Err(WorkerError::InvalidPayload(
         "Invalid RSA public key DER encoding (neither PKCS#1 nor PKCS#8 format)".to_string(),
     ))
 }
 
-pub fn rsa_public_key_fingerprint(pk: &PublicKey) -> Result<[u8; 32], EnclaveError> {
+pub fn rsa_public_key_fingerprint(pk: &PublicKey) -> Result<[u8; 32], WorkerError> {
     let spki = pk.to_public_key_der().map_err(|e| {
-        EnclaveError::InternalError(format!(
+        WorkerError::InternalError(format!(
             "Failed to encode RSA SPKI DER for fingerprint: {e}"
         ))
     })?;
     Ok(*blake3::hash(spki.as_bytes()).as_bytes())
 }
 
-pub fn parse_plaintext_or_base64(val: &serde_json::Value) -> Result<Vec<u8>, EnclaveError> {
+pub fn parse_plaintext_or_base64(val: &serde_json::Value) -> Result<Vec<u8>, WorkerError> {
     match val {
         serde_json::Value::Object(map) => {
             if let Some(b64) = map.get("base64").and_then(|v| v.as_str()) {
@@ -143,13 +143,13 @@ pub fn parse_plaintext_or_base64(val: &serde_json::Value) -> Result<Vec<u8>, Enc
             } else if let Some(utf8) = map.get("utf8").and_then(|v| v.as_str()) {
                 Ok(utf8.as_bytes().to_vec())
             } else {
-                Err(EnclaveError::InvalidPayload(
+                Err(WorkerError::InvalidPayload(
                     "Expected object with 'base64' or 'utf8' field".to_string(),
                 ))
             }
         }
         serde_json::Value::Array(arr) => {
-            let mut bytes = Vec::with_capacity(arr.len());
+            let mut bytes = Zeroizing::new(Vec::with_capacity(arr.len()));
             for v in arr {
                 if let Some(b) = v.as_u64()
                     && b <= 255
@@ -157,11 +157,12 @@ pub fn parse_plaintext_or_base64(val: &serde_json::Value) -> Result<Vec<u8>, Enc
                     bytes.push(b as u8);
                     continue;
                 }
-                return Err(EnclaveError::InvalidPayload(
+                zeroize_with_fence(&mut *bytes);
+                return Err(WorkerError::InvalidPayload(
                     "Expected byte array in range 0..=255".to_string(),
                 ));
             }
-            Ok(bytes)
+            Ok(std::mem::take(&mut *bytes))
         }
         serde_json::Value::String(s) => {
             if let Some(rest) = s.strip_prefix("base64:") {
@@ -171,15 +172,13 @@ pub fn parse_plaintext_or_base64(val: &serde_json::Value) -> Result<Vec<u8>, Enc
             }
         }
         serde_json::Value::Null => Ok(Vec::new()),
-        _ => Err(EnclaveError::InvalidPayload(
+        _ => Err(WorkerError::InvalidPayload(
             "Expected string or Base64 payload".to_string(),
         )),
     }
 }
 
-pub fn parse_optional_aad(
-    val: &Option<serde_json::Value>,
-) -> Result<Option<Vec<u8>>, EnclaveError> {
+pub fn parse_optional_aad(val: &Option<serde_json::Value>) -> Result<Option<Vec<u8>>, WorkerError> {
     match val {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(s)) => {
@@ -190,7 +189,7 @@ pub fn parse_optional_aad(
             }
         }
         Some(serde_json::Value::Array(arr)) => {
-            let mut bytes = Vec::with_capacity(arr.len());
+            let mut bytes = Zeroizing::new(Vec::with_capacity(arr.len()));
             for v in arr {
                 if let Some(b) = v.as_u64()
                     && b <= 255
@@ -198,11 +197,12 @@ pub fn parse_optional_aad(
                     bytes.push(b as u8);
                     continue;
                 }
-                return Err(EnclaveError::InvalidPayload(
+                zeroize_with_fence(&mut *bytes);
+                return Err(WorkerError::InvalidPayload(
                     "Expected AAD byte array in range 0..=255".to_string(),
                 ));
             }
-            Ok(Some(bytes))
+            Ok(Some(std::mem::take(&mut *bytes)))
         }
         Some(serde_json::Value::Object(map)) => {
             if let Some(b64) = map.get("base64").and_then(|v| v.as_str()) {
@@ -230,17 +230,17 @@ pub fn parse_optional_aad(
             } else {
                 return Ok(Some(Vec::new()));
             }
-            Err(EnclaveError::InvalidPayload(
+            Err(WorkerError::InvalidPayload(
                 "Expected string or Uint8Array AAD".to_string(),
             ))
         }
-        Some(_) => Err(EnclaveError::InvalidPayload(
+        Some(_) => Err(WorkerError::InvalidPayload(
             "Expected string or Uint8Array AAD".to_string(),
         )),
     }
 }
 
-pub fn parse_key_bytes_flexible(val: &serde_json::Value) -> Result<Vec<u8>, EnclaveError> {
+pub fn parse_key_bytes_flexible(val: &serde_json::Value) -> Result<Vec<u8>, WorkerError> {
     match val {
         serde_json::Value::String(s) => {
             let clean = s.trim();
@@ -262,7 +262,7 @@ pub fn parse_key_bytes_flexible(val: &serde_json::Value) -> Result<Vec<u8>, Encl
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
             parse_plaintext_or_base64(val)
         }
-        _ => Err(EnclaveError::InvalidPayload(
+        _ => Err(WorkerError::InvalidPayload(
             "Expected Base64/hex string or byte array key".to_string(),
         )),
     }
@@ -272,11 +272,11 @@ pub fn seal_header_hybrid(
     recipient_bundle_b64: &str,
     plaintext: &[u8],
     aad: Option<&[u8]>,
-) -> Result<String, EnclaveError> {
+) -> Result<String, WorkerError> {
     let bundle_bytes = decode_base64(recipient_bundle_b64)?;
-    let bundle = HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(EnclaveError::from)?;
+    let bundle = HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(WorkerError::from)?;
     let blob = seal_header_blob_hybrid(&bundle, plaintext, aad.unwrap_or(b""))
-        .map_err(EnclaveError::from)?;
+        .map_err(WorkerError::from)?;
     Ok(encode_base64(blob.as_bytes()))
 }
 
@@ -284,17 +284,17 @@ pub fn unseal_header_hybrid_blob(
     sk_bundle: &HybridSecretKeyBundle,
     blob: &HeaderBlob,
     aad: Option<&[u8]>,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
-    unseal_header_blob_hybrid(sk_bundle, blob, aad.unwrap_or(b"")).map_err(EnclaveError::from)
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
+    unseal_header_blob_hybrid(sk_bundle, blob, aad.unwrap_or(b"")).map_err(WorkerError::from)
 }
 
 pub fn unseal_header_hybrid(
     sk_bundle: &HybridSecretKeyBundle,
     blob_b64: &str,
     aad: Option<&[u8]>,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
     let blob_bytes = decode_base64(blob_b64)?;
-    let blob = HeaderBlob::from_slice(&blob_bytes).map_err(EnclaveError::from)?;
+    let blob = HeaderBlob::from_slice(&blob_bytes).map_err(WorkerError::from)?;
     unseal_header_hybrid_blob(sk_bundle, &blob, aad)
 }
 
@@ -302,11 +302,11 @@ pub fn seal_body_hybrid(
     recipient_bundle_b64: &str,
     plaintext: &[u8],
     aad: Option<&[u8]>,
-) -> Result<String, EnclaveError> {
+) -> Result<String, WorkerError> {
     let bundle_bytes = decode_base64(recipient_bundle_b64)?;
-    let bundle = HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(EnclaveError::from)?;
-    let blob = seal_body_blob_hybrid(&bundle, plaintext, aad.unwrap_or(b""))
-        .map_err(EnclaveError::from)?;
+    let bundle = HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(WorkerError::from)?;
+    let blob =
+        seal_body_blob_hybrid(&bundle, plaintext, aad.unwrap_or(b"")).map_err(WorkerError::from)?;
     Ok(encode_base64(blob.as_bytes()))
 }
 
@@ -314,17 +314,17 @@ pub fn unseal_body_hybrid_blob(
     sk_bundle: &HybridSecretKeyBundle,
     blob: &BodyBlob,
     aad: Option<&[u8]>,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
-    unseal_body_blob_hybrid(sk_bundle, blob, aad.unwrap_or(b"")).map_err(EnclaveError::from)
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
+    unseal_body_blob_hybrid(sk_bundle, blob, aad.unwrap_or(b"")).map_err(WorkerError::from)
 }
 
 pub fn unseal_body_hybrid(
     sk_bundle: &HybridSecretKeyBundle,
     blob_b64: &str,
     aad: Option<&[u8]>,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
     let blob_bytes = decode_base64(blob_b64)?;
-    let blob = BodyBlob::from_slice(&blob_bytes).map_err(EnclaveError::from)?;
+    let blob = BodyBlob::from_slice(&blob_bytes).map_err(WorkerError::from)?;
     unseal_body_hybrid_blob(sk_bundle, &blob, aad)
 }
 
@@ -332,11 +332,11 @@ pub fn seal_chat_hybrid(
     recipient_bundle_b64: &str,
     plaintext: &[u8],
     aad: Option<&[u8]>,
-) -> Result<String, EnclaveError> {
+) -> Result<String, WorkerError> {
     let bundle_bytes = decode_base64(recipient_bundle_b64)?;
-    let bundle = HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(EnclaveError::from)?;
+    let bundle = HybridPublicKeyBundle::from_bytes(&bundle_bytes).map_err(WorkerError::from)?;
     let frame = seal_chat_frame_hybrid(&bundle, plaintext, aad.unwrap_or(b""))
-        .map_err(EnclaveError::from)?;
+        .map_err(WorkerError::from)?;
     Ok(encode_base64(frame.as_bytes()))
 }
 
@@ -344,17 +344,17 @@ pub fn unseal_chat_hybrid_frame(
     sk_bundle: &HybridSecretKeyBundle,
     frame: &ChatFrame,
     aad: Option<&[u8]>,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
-    unseal_chat_frame_hybrid(sk_bundle, frame, aad.unwrap_or(b"")).map_err(EnclaveError::from)
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
+    unseal_chat_frame_hybrid(sk_bundle, frame, aad.unwrap_or(b"")).map_err(WorkerError::from)
 }
 
 pub fn unseal_chat_hybrid(
     sk_bundle: &HybridSecretKeyBundle,
     frame_b64: &str,
     aad: Option<&[u8]>,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
     let frame_bytes = decode_base64(frame_b64)?;
-    let frame = ChatFrame::from_slice(&frame_bytes).map_err(EnclaveError::from)?;
+    let frame = ChatFrame::from_slice(&frame_bytes).map_err(WorkerError::from)?;
     unseal_chat_hybrid_frame(sk_bundle, &frame, aad)
 }
 
@@ -365,8 +365,8 @@ pub fn seal_cas_chunk_binary(
     chunk_id: &[u8; 16],
     chunk_index: u32,
     plaintext: &[u8],
-) -> Result<(Vec<u8>, [u8; 32]), EnclaveError> {
-    let key_epoch = KeyEpoch::new(epoch).map_err(EnclaveError::from)?;
+) -> Result<(Vec<u8>, [u8; 32]), WorkerError> {
+    let key_epoch = KeyEpoch::new(epoch).map_err(WorkerError::from)?;
     let mut scratch_frame = Zeroizing::new(vec![0u8; CAS_CHUNK_LEN - CAS_CHUNK_OVERHEAD]);
     let mut out_chunk = CasChunk::zeroed();
 
@@ -381,7 +381,7 @@ pub fn seal_cas_chunk_binary(
         &mut out_chunk,
     );
     zeroize_with_fence(&mut *scratch_frame);
-    seal_res.map_err(EnclaveError::from)?;
+    seal_res.map_err(WorkerError::from)?;
 
     let chunk_bytes = out_chunk.as_bytes();
     let blake3_hash = *blake3::hash(chunk_bytes).as_bytes();
@@ -395,7 +395,7 @@ pub fn seal_cas_chunk(
     chunk_id: &[u8; 16],
     chunk_index: u32,
     plaintext: &[u8],
-) -> Result<(String, String), EnclaveError> {
+) -> Result<(String, String), WorkerError> {
     let (chunk_bytes, blake3_hash) = seal_cas_chunk_binary(
         epoch,
         cas_master_seed,
@@ -415,10 +415,10 @@ pub fn unseal_cas_chunk_binary(
     chunk_id: &[u8; 16],
     chunk_index: u32,
     chunk_bytes: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
-    let chunk = CasChunk::from_slice(chunk_bytes).map_err(EnclaveError::from)?;
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
+    let chunk = CasChunk::from_slice(chunk_bytes).map_err(WorkerError::from)?;
     core_unseal_cas_chunk(cas_master_seed, account_uuid, chunk_id, chunk_index, &chunk)
-        .map_err(EnclaveError::from)
+        .map_err(WorkerError::from)
 }
 
 pub fn unseal_cas_chunk(
@@ -427,7 +427,7 @@ pub fn unseal_cas_chunk(
     chunk_id: &[u8; 16],
     chunk_index: u32,
     chunk_b64: &str,
-) -> Result<Zeroizing<Vec<u8>>, EnclaveError> {
+) -> Result<Zeroizing<Vec<u8>>, WorkerError> {
     let chunk_bytes = decode_base64(chunk_b64)?;
     unseal_cas_chunk_binary(
         cas_master_seed,

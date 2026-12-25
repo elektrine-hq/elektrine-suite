@@ -6,8 +6,8 @@
 //! keys, and AMD SEV-SNP ARK root fingerprints):
 //!
 //! 1. Pinned canary ML-DSA-65 public key (`/canary-key.mldsa65.pem`)
-//! 2. Signing keys ledger (`/api/transparency/keys` + `.mldsa65.sig` + `.asc`)
-//! 3. Pinned UKI launch measurements (`/api/attestations/uki-pins` + `.mldsa65.sig` + `.asc`)
+//! 2. Signing keys ledger (`/api/transparency/keys` + `.mldsa65.sig`)
+//! 3. Pinned UKI launch measurements (`/api/attestations/uki-pins` + `.mldsa65.sig`)
 //! 4. Warrant canary (`/canary/current.md` + `.mldsa65.sig` + freshness)
 //! 5. Key Transparency signed tree head (Ed25519), C2SP witness checkpoint quorum,
 //!    and KT witness SEV-SNP reports (`/api/kt/head`, `/api/kt/checkpoint`, `/api/kt/witnesses`)
@@ -599,13 +599,6 @@ fn verify_ed25519_b64(pub_b64: &str, msg: &[u8], sig_b64: &str) -> bool {
     };
     let sig = Ed25519Signature::from_bytes(&sig_arr);
     vk.verify(msg, &sig).is_ok()
-}
-
-fn has_pgp_signature_armor(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    text.contains("-----BEGIN PGP SIGNATURE-----") && text.contains("-----END PGP SIGNATURE-----")
 }
 
 // --- Minimal strict ASN.1 DER / X.509 / AMD SEV-SNP verifier ----------------
@@ -1473,17 +1466,15 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
         ),
     }
 
-    // 2. Signing Keys Ledger
-    if let (Ok((200, keys_bytes)), Ok((asc_code, asc_bytes)), Ok((pq_code, pq_bytes))) = (
+    // 2. Signing Keys Ledger (FIPS 204 ML-DSA-65)
+    if let (Ok((200, keys_bytes)), Ok((pq_code, pq_bytes))) = (
         get_bytes(&client, &origin, "/api/transparency/keys").await,
-        get_bytes(&client, &origin, "/api/transparency/keys.asc").await,
         get_bytes(&client, &origin, "/api/transparency/keys.mldsa65.sig").await,
     ) {
         let pq_ok = pq_code == 200
             && canary_pq_pub
                 .as_deref()
                 .is_some_and(|pk| verify_mldsa65_raw(&keys_bytes, &pq_bytes, pk));
-        let asc_ok = asc_code == 200 && has_pgp_signature_armor(&asc_bytes);
         if pq_ok
             && let Ok(parsed) = serde_json::from_slice::<Value>(&keys_bytes)
             && let Some(list) = parsed.get("infrastructure_keys").and_then(Value::as_array)
@@ -1504,62 +1495,60 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
         }
         add(
             "signing-keys",
-            "Signing Keys Ledger (ML-DSA-65 + .asc)",
-            if pq_ok && asc_ok {
+            "Signing Keys Ledger (ML-DSA-65)",
+            if pq_ok {
                 CheckStatus::Pass
             } else {
                 CheckStatus::Fail
             },
-            if pq_ok && asc_ok {
-                "ML-DSA-65 verified · OpenPGP .asc armor present".into()
+            if pq_ok {
+                "ML-DSA-65 signature verified against pinned canary key".into()
             } else {
-                format!("Failed (mldsa65={pq_ok}, asc_armor={asc_ok})")
+                format!("Failed (mldsa65={pq_ok}, http={pq_code})")
             },
         );
     } else {
         add(
             "signing-keys",
-            "Signing Keys Ledger (ML-DSA-65 + .asc)",
+            "Signing Keys Ledger (ML-DSA-65)",
             CheckStatus::Fail,
             "Failed to fetch /api/transparency/keys".into(),
         );
     }
 
-    // 3. Pinned UKI Measurements
+    // 3. Pinned UKI Measurements (FIPS 204 ML-DSA-65)
     let mut uki_pins: Option<UkiPins> = None;
-    if let (Ok((200, pins_bytes)), Ok((asc_code, asc_bytes)), Ok((pq_code, pq_bytes))) = (
+    if let (Ok((200, pins_bytes)), Ok((pq_code, pq_bytes))) = (
         get_bytes(&client, &origin, "/api/attestations/uki-pins").await,
-        get_bytes(&client, &origin, "/api/attestations/uki-pins.asc").await,
         get_bytes(&client, &origin, "/api/attestations/uki-pins.mldsa65.sig").await,
     ) {
         let pq_ok = pq_code == 200
             && canary_pq_pub
                 .as_deref()
                 .is_some_and(|pk| verify_mldsa65_raw(&pins_bytes, &pq_bytes, pk));
-        let asc_ok = asc_code == 200 && has_pgp_signature_armor(&asc_bytes);
         if pq_ok && let Ok(parsed) = serde_json::from_slice::<Value>(&pins_bytes) {
             uki_pins = Some(UkiPins::from_value(&parsed));
         }
         let count = uki_pins.as_ref().map_or(0, |p| p.all.len());
-        let ok = pq_ok && asc_ok && count > 0;
+        let ok = pq_ok && count > 0;
         add(
             "uki-pins",
-            "Pinned UKI Measurements (ML-DSA-65 + .asc)",
+            "Pinned UKI Measurements (ML-DSA-65)",
             if ok {
                 CheckStatus::Pass
             } else {
                 CheckStatus::Fail
             },
             if ok {
-                format!("{count} pinned UKI launch digest(s) verified (ML-DSA-65 · .asc armor present)")
+                format!("{count} pinned UKI launch digest(s) verified (ML-DSA-65)")
             } else {
-                format!("Failed (mldsa65={pq_ok}, asc_armor={asc_ok}, count={count})")
+                format!("Failed (mldsa65={pq_ok}, http={pq_code}, count={count})")
             },
         );
     } else {
         add(
             "uki-pins",
-            "Pinned UKI Measurements (ML-DSA-65 + .asc)",
+            "Pinned UKI Measurements (ML-DSA-65)",
             CheckStatus::Fail,
             "Failed to fetch /api/attestations/uki-pins".into(),
         );
@@ -2125,7 +2114,7 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
         );
     }
 
-    // Monarch health
+    // Monarch health (unverified self-reported endpoint; never emits CheckStatus::Pass)
     match get_bytes(&client, &origin, "/health/monarch").await {
         Ok((200, m_bytes)) => {
             if let Ok(m) = serde_json::from_slice::<Value>(&m_bytes) {
@@ -2134,18 +2123,19 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 let unsealed = m.get("unsealed_nodes").and_then(Value::as_u64).unwrap_or(0);
                 let total = m.get("total_nodes").and_then(Value::as_u64).unwrap_or(0);
                 let sev = m.get("sev_snp_nodes").and_then(Value::as_u64).unwrap_or(0);
-                let status = if status_str == "unsealed" && quorum {
-                    CheckStatus::Pass
-                } else if status_str == "not_configured" || status_str == "degraded" {
+                let status = if (status_str == "unsealed" && quorum)
+                    || status_str == "not_configured"
+                    || status_str == "degraded"
+                {
                     CheckStatus::Warn
                 } else {
                     CheckStatus::Fail
                 };
                 add(
                     "monarch",
-                    "Monarch Key Servers",
+                    "Monarch Key Servers (unverified self-reported health)",
                     status,
-                    format!("{status_str} · {unsealed}/{total} unsealed · {sev} SEV-SNP"),
+                    format!("{status_str} · {unsealed}/{total} unsealed · {sev} self-reported SEV-SNP (unverified health endpoint; inspect raw SEV-SNP reports in attestation-log)"),
                 );
             } else {
                 add("monarch", "Monarch Key Servers", CheckStatus::Fail, "Invalid JSON".into());
@@ -2239,20 +2229,20 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                         });
                     }
                 }
-                let ok = hash_ok && signed_matches_assets && ed_ok && (!has_pq || pq_ok);
+                let ok = hash_ok && signed_matches_assets && ed_ok && pq_ok;
+                let check_status = if ok {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                };
                 add(
                     "build-manifest",
                     "Frontend Build Manifest (Offline Ed25519 + ML-DSA-65)",
+                    check_status,
                     if ok {
-                        CheckStatus::Pass
-                    } else {
-                        CheckStatus::Fail
-                    },
-                    if ok {
-                        format!(
-                            "Canonical SHA-256 + offline Ed25519{} verified",
-                            if pq_ok { " + ML-DSA-65" } else { "" }
-                        )
+                        "Canonical SHA-256 + offline Ed25519 + ML-DSA-65 verified".to_string()
+                    } else if hash_ok && signed_matches_assets && ed_ok && !has_pq {
+                        "Failed: ML-DSA-65 pq_signature is missing (PQ downgrade rejected)".to_string()
                     } else {
                         format!(
                             "Failed (hash={hash_ok}, signed_match={signed_matches_assets}, ed25519={ed_ok}, mldsa65={pq_ok})"
@@ -2301,30 +2291,34 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 let ed_ok = payload_res.as_deref().is_some_and(|payload| {
                     trusted_ed_keys.contains(signer) && verify_ed25519_b64(signer, payload, sig)
                 });
-                let pq_ok = match cont.get("mldsa65_sig").and_then(Value::as_str) {
+                let (pq_ok, pq_missing) = match cont.get("mldsa65_sig").and_then(Value::as_str) {
                     Some(pq_b64) if !pq_b64.trim().is_empty() => {
-                        payload_res.as_deref().is_some_and(|payload| {
+                        let ok = payload_res.as_deref().is_some_and(|payload| {
                             decode_b64_loose(pq_b64).is_some_and(|sig_bytes| {
                                 verify_mldsa65_raw(payload, &sig_bytes, &release_pq_pub)
                                     || canary_pq_pub
                                         .as_deref()
                                         .is_some_and(|pk| verify_mldsa65_raw(payload, &sig_bytes, pk))
                             })
-                        })
+                        });
+                        (ok, false)
                     }
-                    _ => true,
+                    _ => (false, true),
                 };
                 let ok = ed_ok && pq_ok && unexpired;
+                let check_status = if ok {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                };
                 add(
                     "continuity",
                     "Sovereign Continuity Manifest",
+                    check_status,
                     if ok {
-                        CheckStatus::Pass
-                    } else {
-                        CheckStatus::Fail
-                    },
-                    if ok {
-                        format!("seq #{seq} · Ed25519 verified & unexpired")
+                        format!("seq #{seq} · Ed25519 + ML-DSA-65 verified & unexpired")
+                    } else if ed_ok && unexpired && pq_missing {
+                        format!("Failed: seq #{seq} ML-DSA-65 signature is missing (PQ downgrade rejected)")
                     } else {
                         format!("Failed (ed25519={ed_ok}, mldsa65={pq_ok}, unexpired={unexpired})")
                     },
@@ -2380,20 +2374,20 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 Ok((404, _)) => (false, true),
                 _ => (false, false),
             };
-            let ok = ed_ok && (pq_ok || pq_missing);
+            let ok = ed_ok && pq_ok;
+            let sums_status = if ok {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Fail
+            };
             add(
                 "elektrined-sums",
                 "elektrined Release SHA256SUMS",
+                sums_status,
                 if ok {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
-                },
-                if ok {
-                    format!(
-                        "Ed25519{} verified",
-                        if pq_ok { " + ML-DSA-65" } else { "" }
-                    )
+                    "Ed25519 + ML-DSA-65 verified".into()
+                } else if ed_ok && pq_missing {
+                    "Failed: SHA256SUMS.mldsa65.sig is missing (PQ downgrade rejected)".into()
                 } else {
                     format!("Failed (ed25519={ed_ok}, mldsa65={pq_ok})")
                 },
@@ -2638,5 +2632,112 @@ mod tests {
             "got: {redir_err}"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_fails_closed_on_stripped_mldsa65_and_never_passes_unverified_monarch_health() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/health/monarch",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "status": "unsealed",
+                        "quorum_met": true,
+                        "unsealed_nodes": 2,
+                        "total_nodes": 3,
+                        "sev_snp_nodes": 2
+                    }))
+                }),
+            )
+            .route(
+                "/.well-known/elektrine-build.json",
+                get(|| async {
+                    // Valid assets hash + signed object with NO pq_signature (PQ stripped).
+                    let canon = serde_json::json!({
+                        "algorithm": "sha384",
+                        "assets": {"app.js": "sha384-abc"},
+                        "format": "elektrine-frontend-manifest-v1"
+                    });
+                    let manifest_str = serde_json::to_string(&canon).unwrap();
+                    let sha = sha256_hex(manifest_str.as_bytes());
+                    axum::Json(serde_json::json!({
+                        "algorithm": "sha384",
+                        "assets": {"app.js": "sha384-abc"},
+                        "manifest_sha256": sha,
+                        "signed": {
+                            "manifest": manifest_str,
+                            "signature": "AAAA"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/.well-known/elektrine-continuity.json",
+                get(|| async {
+                    // Continuity manifest with stripped mldsa65_sig.
+                    axum::Json(serde_json::json!({
+                        "sequence": 1,
+                        "signed_by": DEFAULT_RELEASE_PUBKEY_B64,
+                        "ed25519_sig": "AAAA",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    }))
+                }),
+            )
+            .route(
+                "/elektrined/SHA256SUMS",
+                get(|| async { (StatusCode::OK, "00".repeat(32) + "  elektrined\n") }),
+            )
+            .route(
+                "/elektrined/SHA256SUMS.sig",
+                get(|| async { (StatusCode::OK, "AAAA\n") }),
+            )
+            .route(
+                "/elektrined/SHA256SUMS.mldsa65.sig",
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            tor_enabled: false,
+            ..Config::default()
+        };
+        let report = run_transparency_audit(&cfg).await.unwrap();
+        srv.abort();
+
+        // /health/monarch is unverified self-reported health -> MUST NEVER emit Pass!
+        let monarch = report
+            .checks
+            .iter()
+            .find(|c| c.id == "monarch")
+            .expect("monarch check present");
+        assert_eq!(
+            monarch.status,
+            CheckStatus::Warn,
+            "unverified /health/monarch must emit Warn, never Pass"
+        );
+
+        // Stripped ML-DSA-65 signatures MUST emit Fail (so CLI exits non-zero!).
+        for id in ["build-manifest", "continuity", "elektrined-sums"] {
+            let check = report
+                .checks
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("missing check {id}"));
+            assert_eq!(
+                check.status,
+                CheckStatus::Fail,
+                "check {id} must Fail when ML-DSA-65 signature is missing/stripped"
+            );
+        }
+        assert!(report.summary.fail >= 3);
     }
 }

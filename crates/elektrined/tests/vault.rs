@@ -208,12 +208,32 @@ fn lock_zeroizes_mail_plaintext_and_unlock_restores_it() {
     assert_eq!(restored.subject, "Confidential Update");
     assert_eq!(restored.from, "alice@elektrine.com");
     assert_eq!(restored.to, "bob@elektrine.com");
-    assert_eq!(restored.body_plaintext, "Body text.");
-    assert_eq!(restored.attachments[0].filename, "proof.txt");
-    assert_eq!(restored.attachments[0].data, b"secret-attachment");
+    // VaultStore must NOT retain redundant full plaintext mail body/attachments or WebDAV
+    // data in RAM alongside the sealed PQ blobs; unseal on demand instead.
+    assert!(restored.body_plaintext.is_empty());
+    assert!(restored.body_html.is_none());
+    assert!(restored.attachments.is_empty());
+    assert!(restored.raw_rfc822.is_none());
+    assert!(
+        vault
+            .get_webdav_item("/files/secret.txt")
+            .unwrap()
+            .data
+            .is_empty()
+    );
+
+    let (unsealed_body, _, unsealed_atts) = vault.unseal_mail_content(&restored).unwrap();
+    assert_eq!(unsealed_body, "Body text.");
+    assert_eq!(unsealed_atts.len(), 1);
+    assert_eq!(unsealed_atts[0].filename, "proof.txt");
+    assert_eq!(unsealed_atts[0].data, b"secret-attachment");
     assert_eq!(
-        vault.get_webdav_item("/files/secret.txt").unwrap().data,
+        vault.unseal_webdav_payload("/files/secret.txt").unwrap(),
         b"top-secret-webdav-cache"
+    );
+    assert_eq!(
+        vault.webdav_payload_len("/files/secret.txt").unwrap(),
+        b"top-secret-webdav-cache".len()
     );
 }
 
@@ -452,4 +472,83 @@ fn html_to_plaintext_never_panics_on_multibyte_utf8_near_ampersand() {
         assert!(!out.is_empty());
     }
     assert_eq!(html_to_plaintext("A &amp; B &lt;3&gt;"), "A & B <3>");
+}
+
+#[test]
+fn vault_does_not_retain_plaintext_copies_and_reseals_on_rekey() {
+    let mut vault = VaultStore::new_unlocked_default();
+    let att = Attachment {
+        filename: "secret.bin".to_string(),
+        content_type: "application/octet-stream".to_string(),
+        data: b"attachment-secret-bytes".to_vec(),
+    };
+    let stored = vault
+        .store_mail_with_html(
+            "INBOX",
+            "alice@elektrine.com".to_string(),
+            "bob@elektrine.com".to_string(),
+            "Top Secret".to_string(),
+            "Sun, 15 Nov 2026 12:00:00 GMT".to_string(),
+            "Sensitive mail body plaintext".to_string(),
+            Some("<p>Sensitive HTML body</p>".to_string()),
+            vec![att],
+            HashSet::new(),
+        )
+        .unwrap();
+
+    // Stored message must NOT keep plaintext copies in RAM alongside sealed blobs.
+    let in_mem = vault.get_mail_ref("INBOX", &stored.id).unwrap();
+    assert!(in_mem.body_plaintext.is_empty());
+    assert!(in_mem.body_html.is_none());
+    assert!(in_mem.attachments.is_empty());
+    assert!(in_mem.raw_rfc822.is_none());
+
+    // Small PQ WebDAV item and large overflow (> 64 KiB) WebDAV item both zeroize `item.data`.
+    let small_payload = b"small-secret-webdav-item".to_vec();
+    let large_payload = vec![0x5Au8; 70_000];
+    vault
+        .store_webdav_item(WebDavItem {
+            path: "/files/small.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            etag: "\"e1\"".to_string(),
+            modified_at: "Sun, 15 Nov 2026 12:00:00 GMT".to_string(),
+            data: small_payload.clone(),
+            body_blob: None,
+        })
+        .unwrap();
+    vault
+        .store_webdav_item(WebDavItem {
+            path: "/files/large.bin".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            etag: "\"e2\"".to_string(),
+            modified_at: "Sun, 15 Nov 2026 12:00:00 GMT".to_string(),
+            data: large_payload.clone(),
+            body_blob: None,
+        })
+        .unwrap();
+
+    assert!(vault.get_webdav_item("/files/small.txt").unwrap().data.is_empty());
+    assert!(vault.get_webdav_item("/files/large.bin").unwrap().data.is_empty());
+    assert_eq!(vault.webdav_payload_len("/files/small.txt").unwrap(), small_payload.len());
+    assert_eq!(vault.webdav_payload_len("/files/large.bin").unwrap(), large_payload.len());
+
+    // Re-key while unlocked: must reseal all sealed blobs under the new MDK without retaining plaintext.
+    vault
+        .unlock_with_mdk([0x44u8; 32], CustodyMode::SovereignZeroKnowledge)
+        .unwrap();
+
+    let after_rekey = vault.get_mail_ref("INBOX", &stored.id).unwrap();
+    assert!(after_rekey.body_plaintext.is_empty());
+    assert!(after_rekey.body_html.is_none());
+    assert!(after_rekey.attachments.is_empty());
+    assert!(vault.get_webdav_item("/files/small.txt").unwrap().data.is_empty());
+    assert!(vault.get_webdav_item("/files/large.bin").unwrap().data.is_empty());
+
+    let (body, html, atts) = vault.unseal_mail_content(after_rekey).unwrap();
+    assert_eq!(body, "Sensitive mail body plaintext");
+    assert_eq!(html.as_deref(), Some("<p>Sensitive HTML body</p>"));
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].data, b"attachment-secret-bytes");
+    assert_eq!(vault.unseal_webdav_payload("/files/small.txt").unwrap(), small_payload);
+    assert_eq!(vault.unseal_webdav_payload("/files/large.bin").unwrap(), large_payload);
 }

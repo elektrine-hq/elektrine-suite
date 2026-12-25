@@ -1264,19 +1264,21 @@ async fn handle_authenticated_cmd(
                 for m in msgs {
                     let is_match = if needs_body {
                         let mut effective_msg = m.clone();
-                        if let Ok((unsealed_body, unsealed_html, unsealed_attachments)) =
-                            v.unseal_mail_content(m)
+                        if let Ok((
+                            unsealed_body,
+                            unsealed_html,
+                            unsealed_attachments,
+                            unsealed_raw,
+                        )) = v.unseal_mail_full(m)
                         {
                             effective_msg.body_plaintext = unsealed_body;
                             effective_msg.body_html = unsealed_html;
                             effective_msg.attachments = unsealed_attachments;
+                            effective_msg.raw_rfc822 = unsealed_raw;
                         }
                         let res =
                             eval_search_expr(&search_expr, &effective_msg, max_uid, max_seq, 0);
-                        zeroize::Zeroize::zeroize(&mut effective_msg.body_plaintext);
-                        if let Some(ref mut h) = effective_msg.body_html {
-                            zeroize::Zeroize::zeroize(h);
-                        }
+                        drop(effective_msg);
                         res
                     } else {
                         eval_search_expr(&search_expr, m, max_uid, max_seq, 0)

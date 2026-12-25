@@ -43,13 +43,14 @@ pub(super) fn build_fetch_response_parsed(
 
     let mut unsealed_msg: Option<StoredMessage> = None;
     if needs_body_content
-        && let Ok((unsealed_body, unsealed_html, unsealed_attachments)) =
-            vault.unseal_mail_content(msg)
+        && let Ok((unsealed_body, unsealed_html, unsealed_attachments, unsealed_raw)) =
+            vault.unseal_mail_full(msg)
     {
         let mut cloned = msg.clone();
         cloned.body_plaintext = unsealed_body;
         cloned.body_html = unsealed_html;
         cloned.attachments = unsealed_attachments;
+        cloned.raw_rfc822 = unsealed_raw;
         unsealed_msg = Some(cloned);
     }
     let effective_msg: &StoredMessage = unsealed_msg.as_ref().unwrap_or(msg);

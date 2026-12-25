@@ -112,7 +112,7 @@ async fn submission_sealing_and_outbound_queueing() {
         .unwrap();
     assert_eq!(msg.from, "alice@elektrine.com");
     assert_eq!(msg.to, "bob@elektrine.com");
-    assert_eq!(msg.body_plaintext, "Payload verified via hybrid sealing.");
+    assert!(msg.body_plaintext.is_empty());
 
     let (_, unsealed_body) = v.unseal_mail_payload(msg).unwrap();
     assert_eq!(unsealed_body, "Payload verified via hybrid sealing.");

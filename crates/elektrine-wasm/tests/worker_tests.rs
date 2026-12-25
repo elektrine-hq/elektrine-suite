@@ -52,12 +52,12 @@ impl rsa::rand_core::TryCryptoRng for TestRng {}
 #[test]
 fn test_version_and_init() {
     assert!(!version().is_empty());
-    init_enclave();
+    init_worker();
 }
 
 #[test]
 fn test_session_lifecycle_and_zeroization() {
-    let mut session = EnclaveSession::new();
+    let mut session = WorkerSession::new();
     assert!(session.is_locked());
     let st = session.status(1000);
     assert!(st.locked);
@@ -226,7 +226,7 @@ fn test_privacypass_blind_vouchers() {
     let pk_der = issuer_pk.to_public_key_der().unwrap().as_bytes().to_vec();
     let _pk_b64 = encode_base64(&pk_der);
 
-    let mut session = EnclaveSession::new();
+    let mut session = WorkerSession::new();
     let challenge = PrivacyPassChallenge::generate(20261112, VoucherPurpose::MaidVpnExit).unwrap();
     let (blind_req, state) = blind_privacy_pass_voucher(&issuer_pk, &challenge).unwrap();
 
@@ -297,7 +297,7 @@ fn test_franking_stamps() {
 fn test_worker_json_rpc_dispatcher_end_to_end() {
     let _lock = TEST_DISPATCH_LOCK.lock().unwrap();
 
-    let res_json = dispatch_enclave_rpc("not valid json");
+    let res_json = dispatch_worker_rpc("not valid json");
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], false);
     assert_eq!(res["code"], "InvalidJson");
@@ -313,14 +313,14 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
         "decode_burner",
     ] {
         let req = serde_json::json!({ "id": "1", "cmd": removed, "payload": {} });
-        let res_json = dispatch_enclave_rpc(&req.to_string());
+        let res_json = dispatch_worker_rpc(&req.to_string());
         let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
         assert_eq!(res["ok"], false, "Expected {removed} to be rejected");
         assert_eq!(res["code"], "UnknownCommand");
     }
 
-    let _ = dispatch_enclave_rpc(r#"{"id":"2","cmd":"lock","payload":{}}"#);
-    let res_json = dispatch_enclave_rpc(r#"{"id":"3","cmd":"status","payload":{}}"#);
+    let _ = dispatch_worker_rpc(r#"{"id":"2","cmd":"lock","payload":{}}"#);
+    let res_json = dispatch_worker_rpc(r#"{"id":"3","cmd":"status","payload":{}}"#);
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["locked"], true);
@@ -336,7 +336,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "epoch": 1
         }
     });
-    let res_json = dispatch_enclave_rpc(&unlock_req.to_string());
+    let res_json = dispatch_worker_rpc(&unlock_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["status"], "unlocked");
@@ -347,7 +347,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
         "cmd": "get_public_bundle",
         "payload": { "epoch": 1 }
     });
-    let res_json = dispatch_enclave_rpc(&pub_req.to_string());
+    let res_json = dispatch_worker_rpc(&pub_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     let recipient_bundle_b64 = res["data"]["public_bundle"].as_str().unwrap().to_string();
@@ -359,7 +359,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
         "payload": { "epoch": 257 }
     });
     let res_257: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&pub_req_257.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&pub_req_257.to_string())).unwrap();
     assert_eq!(res_257["ok"], false);
     assert_eq!(res_257["code"], "InvalidKeyEpoch");
 
@@ -369,7 +369,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
         "payload": { "epoch": 0 }
     });
     let res_0: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&pub_req_0.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&pub_req_0.to_string())).unwrap();
     assert_eq!(res_0["ok"], false);
     assert_eq!(res_0["code"], "InvalidKeyEpoch");
 
@@ -382,7 +382,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "aad": "email-aad"
         }
     });
-    let res_json = dispatch_enclave_rpc(&seal_hdr_req.to_string());
+    let res_json = dispatch_worker_rpc(&seal_hdr_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["len"], 2048);
@@ -396,7 +396,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "aad": "email-aad"
         }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_hdr_req.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_hdr_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(
@@ -414,7 +414,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             }
         });
         let s_res: serde_json::Value =
-            serde_json::from_str(&dispatch_enclave_rpc(&seal_req.to_string())).unwrap();
+            serde_json::from_str(&dispatch_worker_rpc(&seal_req.to_string())).unwrap();
         assert_eq!(s_res["ok"], true);
         let blob = s_res["data"]["blob"].as_str().unwrap();
 
@@ -424,7 +424,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "payload": { "blob": blob }
         });
         let u_res: serde_json::Value =
-            serde_json::from_str(&dispatch_enclave_rpc(&unseal_req.to_string())).unwrap();
+            serde_json::from_str(&dispatch_worker_rpc(&unseal_req.to_string())).unwrap();
         assert_eq!(u_res["ok"], true);
         assert_eq!(
             u_res["data"]["plaintext"], *word,
@@ -441,7 +441,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "plaintext": "Direct E2EE Chat Message"
         }
     });
-    let res_json = dispatch_enclave_rpc(&seal_chat_req.to_string());
+    let res_json = dispatch_worker_rpc(&seal_chat_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["len"], 4096);
@@ -454,7 +454,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "frame": chat_frame_b64
         }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_chat_req.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_chat_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["plaintext"], "Direct E2EE Chat Message");
@@ -475,7 +475,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "plaintext": encode_base64(&chunk_data)
         }
     });
-    let res_json = dispatch_enclave_rpc(&seal_cas_req.to_string());
+    let res_json = dispatch_worker_rpc(&seal_cas_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["len"], 1048576);
@@ -494,7 +494,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
         }
     });
     let bad_cas_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&bad_cas_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&bad_cas_req.to_string())).unwrap();
     assert_eq!(bad_cas_res["ok"], false);
     assert_eq!(bad_cas_res["code"], "InvalidKeyEpoch");
 
@@ -509,7 +509,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "chunk": cas_chunk_b64
         }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_cas_req.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_cas_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     let unsealed_chunk_bytes = decode_base64(res["data"]["plaintext"].as_str().unwrap()).unwrap();
@@ -524,7 +524,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "limit": 15
         }
     });
-    let res_json = dispatch_enclave_rpc(&fts_req.to_string());
+    let res_json = dispatch_worker_rpc(&fts_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert!(
@@ -554,7 +554,7 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "stamp": stamp_json
         }
     });
-    let res_json = dispatch_enclave_rpc(&verify_req.to_string());
+    let res_json = dispatch_worker_rpc(&verify_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["valid"], true);
@@ -569,14 +569,14 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
         }
     });
     let res_client: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&verify_client_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&verify_client_req.to_string())).unwrap();
     assert_eq!(res_client["ok"], true);
     assert_eq!(res_client["data"]["valid"], false);
     assert_eq!(res_client["data"]["commitment_valid"], true);
     assert_eq!(res_client["data"]["hmac_verified"], false);
 
     let lock_req = serde_json::json!({ "id": "17", "cmd": "lock", "payload": {} });
-    let res_json = dispatch_enclave_rpc(&lock_req.to_string());
+    let res_json = dispatch_worker_rpc(&lock_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
 
@@ -587,10 +587,10 @@ fn test_worker_json_rpc_dispatcher_end_to_end() {
             "blob": header_blob_b64
         }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_locked_req.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_locked_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], false);
-    assert_eq!(res["code"], "EnclaveLocked");
+    assert_eq!(res["code"], "WorkerLocked");
 }
 
 #[test]
@@ -614,7 +614,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
             "epoch": 1
         }
     });
-    let res_json = dispatch_enclave_rpc(&unlock_req.to_string());
+    let res_json = dispatch_worker_rpc(&unlock_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["status"], "unlocked");
@@ -624,7 +624,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
         "cmd": "get_public_bundle",
         "payload": { "epoch": 1 }
     });
-    let res_json = dispatch_enclave_rpc(&pub_req.to_string());
+    let res_json = dispatch_worker_rpc(&pub_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     let pub_bundle_b64 = res["data"]["public_bundle"].as_str().unwrap().to_string();
@@ -637,7 +637,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
             "plaintext": "confidential header before timeout"
         }
     });
-    let res_json = dispatch_enclave_rpc(&seal_hdr.to_string());
+    let res_json = dispatch_worker_rpc(&seal_hdr.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     let header_blob_b64 = res["data"]["blob"].as_str().unwrap().to_string();
@@ -650,7 +650,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
             "plaintext": "confidential chat before timeout"
         }
     });
-    let res_json = dispatch_enclave_rpc(&seal_chat.to_string());
+    let res_json = dispatch_worker_rpc(&seal_chat.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     let chat_frame_b64 = res["data"]["frame"].as_str().unwrap().to_string();
@@ -660,7 +660,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
         "cmd": "unseal_chat_hybrid",
         "payload": { "frame": chat_frame_b64 }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_chat_active.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_chat_active.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["plaintext"], "confidential chat before timeout");
@@ -675,28 +675,28 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
         "cmd": "unseal_header_hybrid",
         "payload": { "blob": header_blob_b64 }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_hdr_after_timeout.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_hdr_after_timeout.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], false);
-    assert_eq!(res["code"], "EnclaveLocked");
+    assert_eq!(res["code"], "WorkerLocked");
 
     let unseal_chat_after_timeout = serde_json::json!({
         "id": "auto_7",
         "cmd": "unseal_chat_hybrid",
         "payload": { "frame": chat_frame_b64 }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_chat_after_timeout.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_chat_after_timeout.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], false);
-    assert_eq!(res["code"], "EnclaveLocked");
+    assert_eq!(res["code"], "WorkerLocked");
 
     let status_req = serde_json::json!({ "id": "auto_8", "cmd": "status", "payload": {} });
-    let res_json = dispatch_enclave_rpc(&status_req.to_string());
+    let res_json = dispatch_worker_rpc(&status_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["locked"], true);
 
-    let res_json = dispatch_enclave_rpc(&unlock_req.to_string());
+    let res_json = dispatch_worker_rpc(&unlock_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
 
@@ -705,7 +705,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
         "cmd": "unseal_chat_hybrid",
         "payload": { "frame": "" }
     });
-    let res_json = dispatch_enclave_rpc(&empty_chat_req.to_string());
+    let res_json = dispatch_worker_rpc(&empty_chat_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], false);
     assert_eq!(res["code"], "MalformedEnvelope");
@@ -715,7 +715,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
         "cmd": "unseal_body_hybrid",
         "payload": { "blob": "" }
     });
-    let res_json = dispatch_enclave_rpc(&empty_body_req.to_string());
+    let res_json = dispatch_worker_rpc(&empty_body_req.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], false);
     assert_eq!(res["code"], "MalformedEnvelope");
@@ -728,7 +728,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
             "plaintext": ""
         }
     });
-    let res_json = dispatch_enclave_rpc(&seal_empty_chat.to_string());
+    let res_json = dispatch_worker_rpc(&seal_empty_chat.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["len"], 4096);
@@ -739,7 +739,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
         "cmd": "unseal_chat_hybrid",
         "payload": { "frame": empty_frame_b64 }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_empty_chat.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_empty_chat.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["plaintext"], "");
@@ -752,7 +752,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
             "plaintext": null
         }
     });
-    let res_json = dispatch_enclave_rpc(&seal_null_chat.to_string());
+    let res_json = dispatch_worker_rpc(&seal_null_chat.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["len"], 4096);
@@ -763,7 +763,7 @@ fn test_inactivity_auto_lock_and_chat_frame_resilience() {
         "cmd": "unseal_chat_hybrid",
         "payload": { "frame": null_frame_b64 }
     });
-    let res_json = dispatch_enclave_rpc(&unseal_null_chat.to_string());
+    let res_json = dispatch_worker_rpc(&unseal_null_chat.to_string());
     let res: serde_json::Value = serde_json::from_str(&res_json).unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["plaintext"], "");
@@ -812,9 +812,9 @@ fn test_parse_optional_aad_preserves_utf8_4char_strings_mail_and_soma() {
 }
 
 #[test]
-fn test_wasm_enclave_session_unseals_hybrid_mailbox_with_caller_raw_keys() {
+fn test_wasm_worker_session_unseals_hybrid_mailbox_with_caller_raw_keys() {
     use elektrine_core::{BODY_BLOB_LEN, seal_mailbox_hybrid_v4};
-    use elektrine_wasm::WasmEnclaveSession;
+    use elektrine_wasm::WasmWorkerSession;
 
     let ext_mvk = MasterVaultKey::generate().unwrap();
     let epoch = KeyEpoch::new(1).unwrap();
@@ -847,7 +847,7 @@ fn test_wasm_enclave_session_unseals_hybrid_mailbox_with_caller_raw_keys() {
     )
     .unwrap();
 
-    let mut session = WasmEnclaveSession::new();
+    let mut session = WasmWorkerSession::new();
     let plain_direct = session
         .unseal_mailbox_hybrid_with_keys(
             &sealed_raw.blob,
@@ -902,7 +902,7 @@ fn test_wasm_enclave_session_unseals_hybrid_mailbox_with_caller_raw_keys() {
 }
 
 #[test]
-fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
+fn test_new_worker_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
     use elektrine_core::{
         MonarchOracleNodeKey, VOPRF_ELEMENT_LEN, blind_sign_privacy_pass_voucher,
         generate_rsa_2048_spki_keypair,
@@ -923,7 +923,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&unlock_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&unlock_req.to_string())).unwrap();
     assert_eq!(res["ok"], true);
 
     let weak_argon_req = serde_json::json!({
@@ -938,7 +938,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let weak_argon_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&weak_argon_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&weak_argon_req.to_string())).unwrap();
     assert_eq!(weak_argon_res["ok"], false);
 
     let argon_req = serde_json::json!({
@@ -953,7 +953,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let argon_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&argon_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&argon_req.to_string())).unwrap();
     assert_eq!(argon_res["ok"], true);
     let key_b64 = argon_res["data"]["key"].as_str().unwrap();
     assert_eq!(decode_base64(key_b64).unwrap().len(), 32);
@@ -964,7 +964,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         "payload": { "epoch": 1 }
     });
     let bundle_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&bundle_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&bundle_req.to_string())).unwrap();
     let x25519_pk = bundle_res["data"]["x25519_pk"].as_str().unwrap();
     let mlkem768_ek = bundle_res["data"]["mlkem768_ek"].as_str().unwrap();
 
@@ -981,7 +981,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let seal_hybrid_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&seal_hybrid_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&seal_hybrid_req.to_string())).unwrap();
     assert_eq!(seal_hybrid_res["ok"], true);
     assert!(seal_hybrid_res["data"]["len"].as_u64().unwrap() > 65536);
     let large_blob_b64 = seal_hybrid_res["data"]["blob"].as_str().unwrap();
@@ -995,7 +995,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let unseal_hybrid_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&unseal_hybrid_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&unseal_hybrid_req.to_string())).unwrap();
     assert_eq!(unseal_hybrid_res["ok"], true);
     assert_eq!(
         unseal_hybrid_res["data"]["plaintext"].as_str().unwrap(),
@@ -1017,7 +1017,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let blind_rsa_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&blind_rsa_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&blind_rsa_req.to_string())).unwrap();
     assert_eq!(blind_rsa_res["ok"], true);
     let blinded_token_b64 = blind_rsa_res["data"]["blinded_token"].as_str().unwrap();
     let rsa_state_id = blind_rsa_res["data"]["blinding_state_id"].as_str().unwrap();
@@ -1040,7 +1040,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let unblind_rsa_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&unblind_rsa_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&unblind_rsa_req.to_string())).unwrap();
     assert_eq!(unblind_rsa_res["ok"], true);
     let unblinded_sig =
         decode_base64(unblind_rsa_res["data"]["signature"].as_str().unwrap()).unwrap();
@@ -1054,7 +1054,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let voprf_blind_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&voprf_blind_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&voprf_blind_req.to_string())).unwrap();
     assert_eq!(voprf_blind_res["ok"], true);
     let blinded_elem_b64 = voprf_blind_res["data"]["blinded_element"].as_str().unwrap();
     let voprf_state_id = voprf_blind_res["data"]["blinding_state_id"]
@@ -1075,7 +1075,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let voprf_unblind_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&voprf_unblind_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&voprf_unblind_req.to_string())).unwrap();
     assert_eq!(voprf_unblind_res["ok"], true);
     assert_eq!(
         decode_base64(voprf_unblind_res["data"]["output"].as_str().unwrap())
@@ -1093,7 +1093,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let enc_burner_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&enc_burner_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&enc_burner_req.to_string())).unwrap();
     assert_eq!(enc_burner_res["ok"], true);
     let alias_email = enc_burner_res["data"]["alias"].as_str().unwrap();
     assert!(alias_email.ends_with("@elektrine.com"));
@@ -1106,7 +1106,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let dec_burner_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&dec_burner_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&dec_burner_req.to_string())).unwrap();
     assert_eq!(dec_burner_res["ok"], true);
     assert_eq!(dec_burner_res["data"]["alias_index"], 5);
     assert_eq!(
@@ -1120,7 +1120,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         "payload": {}
     });
     let ap_key_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&ap_key_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&ap_key_req.to_string())).unwrap();
     assert_eq!(ap_key_res["ok"], true);
     let ap_pub_b64 = ap_key_res["data"]["public_key"].as_str().unwrap();
 
@@ -1132,7 +1132,7 @@ fn test_new_enclave_rpcs_argon2id_hybrid_seal_voprf_burner_ap_and_binary_cas() {
         }
     });
     let ap_sign_res: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&ap_sign_req.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&ap_sign_req.to_string())).unwrap();
     assert_eq!(ap_sign_res["ok"], true);
     assert_eq!(
         ap_sign_res["data"]["public_key"].as_str().unwrap(),
@@ -1265,7 +1265,7 @@ fn rpc_rejects_truncating_integer_overflows_with_invalid_payload() {
 
     for req in cases {
         let res: serde_json::Value =
-            serde_json::from_str(&dispatch_enclave_rpc(&req.to_string())).unwrap();
+            serde_json::from_str(&dispatch_worker_rpc(&req.to_string())).unwrap();
         assert_eq!(res["ok"], false, "expected error for {req}");
         assert_eq!(
             res["code"].as_str(),
@@ -1278,7 +1278,7 @@ fn rpc_rejects_truncating_integer_overflows_with_invalid_payload() {
 #[test]
 fn unlock_raw_validates_epoch_bounds_and_type() {
     let _lock = TEST_DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = dispatch_enclave_rpc(r#"{"id":"ep_lock_0","cmd":"lock","payload":{}}"#);
+    let _ = dispatch_worker_rpc(r#"{"id":"ep_lock_0","cmd":"lock","payload":{}}"#);
     let account_uuid = format_uuid(&[0x33u8; 16]);
     let mvk_b64 = encode_base64(&[0x44u8; 32]);
 
@@ -1291,7 +1291,7 @@ fn unlock_raw_validates_epoch_bounds_and_type() {
         }
     });
     let res_omitted: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&req_omitted.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&req_omitted.to_string())).unwrap();
     assert_eq!(
         res_omitted["ok"], true,
         "omitted epoch failed: {res_omitted}"
@@ -1308,7 +1308,7 @@ fn unlock_raw_validates_epoch_bounds_and_type() {
         }
     });
     let res_255: serde_json::Value =
-        serde_json::from_str(&dispatch_enclave_rpc(&req_255.to_string())).unwrap();
+        serde_json::from_str(&dispatch_worker_rpc(&req_255.to_string())).unwrap();
     assert_eq!(res_255["ok"], true, "epoch 255 failed: {res_255}");
     assert_eq!(res_255["data"]["active_epoch"], 255);
 
@@ -1323,7 +1323,7 @@ fn unlock_raw_validates_epoch_bounds_and_type() {
             }
         });
         let res: serde_json::Value =
-            serde_json::from_str(&dispatch_enclave_rpc(&req.to_string())).unwrap();
+            serde_json::from_str(&dispatch_worker_rpc(&req.to_string())).unwrap();
         assert_eq!(res["ok"], false, "epoch {bad_epoch} should fail: {res}");
         assert_eq!(
             res["code"].as_str(),
@@ -1347,7 +1347,7 @@ fn unlock_raw_validates_epoch_bounds_and_type() {
             }
         });
         let res: serde_json::Value =
-            serde_json::from_str(&dispatch_enclave_rpc(&req.to_string())).unwrap();
+            serde_json::from_str(&dispatch_worker_rpc(&req.to_string())).unwrap();
         assert_eq!(
             res["ok"], false,
             "non-integer epoch {non_int} should fail: {res}"
@@ -1359,7 +1359,7 @@ fn unlock_raw_validates_epoch_bounds_and_type() {
         );
     }
 
-    let _ = dispatch_enclave_rpc(r#"{"id":"ep_lock_1","cmd":"lock","payload":{}}"#);
+    let _ = dispatch_worker_rpc(r#"{"id":"ep_lock_1","cmd":"lock","payload":{}}"#);
 }
 
 #[test]
@@ -1484,10 +1484,10 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     use elektrine_core::{blind_sign_privacy_pass_voucher, generate_rsa_2048_spki_keypair};
 
     let _lock = TEST_DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = dispatch_enclave_rpc(r#"{"id":"a_lock0","cmd":"lock","payload":{}}"#);
+    let _ = dispatch_worker_rpc(r#"{"id":"a_lock0","cmd":"lock","payload":{}}"#);
 
     // MED-15: unlock_raw rejects all-zero account_uuid
-    let zero_unlock: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let zero_unlock: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "med15_zero",
             "cmd": "unlock_raw",
@@ -1505,7 +1505,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
 
     // Unlock with explicit account UUID
     let acct_uuid = "11111111-2222-4333-8444-555555555555";
-    let ok_unlock: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let ok_unlock: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "med15_ok",
             "cmd": "unlock_raw",
@@ -1527,7 +1527,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
         "00000000-0000-0000-0000-000000000000",
         "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
     ] {
-        let res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+        let res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
             &serde_json::json!({
                 "id": "med15_scope",
                 "cmd": "get_public_bundle",
@@ -1557,7 +1557,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert!(parse_bytes_fixed::<32>(&format!("base64:{}", "aa".repeat(32))).is_err());
 
     // Missing epoch on import_mailbox_hybrid_key must fail
-    let missing_ep_imp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let missing_ep_imp: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "med18_imp",
             "cmd": "import_mailbox_hybrid_key",
@@ -1573,12 +1573,12 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(missing_ep_imp["code"], "InvalidPayload");
 
     // Missing epoch on seal_mailbox_hybrid (raw keys) must fail
-    let pub_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let pub_res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({"id": "med18_pk", "cmd": "get_public_bundle", "payload": {"epoch": 1}})
             .to_string(),
     ))
     .unwrap();
-    let missing_ep_seal: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let missing_ep_seal: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "med18_seal",
             "cmd": "seal_mailbox_hybrid",
@@ -1596,7 +1596,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(missing_ep_seal["code"], "InvalidPayload");
 
     // LOW-9: invalid kind rejected in seal_mailbox_hybrid RPC
-    let bad_kind_rpc: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let bad_kind_rpc: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "low9_kind",
             "cmd": "seal_mailbox_hybrid",
@@ -1626,7 +1626,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
         .filter(|l| !l.starts_with("-----"))
         .collect();
 
-    let blind_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let blind_res: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "low9_blind",
             "cmd": "blind_rsa_token",
@@ -1650,7 +1650,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     .unwrap();
 
     // Wrong issuer_pk_der must be rejected
-    let wrong_issuer: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let wrong_issuer: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "low9_wrong_issuer",
             "cmd": "unblind_rsa_token",
@@ -1667,7 +1667,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(wrong_issuer["code"], "InvalidPayload");
 
     // Raw r_inv without blinding_state_id must be rejected
-    let raw_rinv: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let raw_rinv: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "low9_raw_rinv",
             "cmd": "unblind_rsa_token",
@@ -1684,8 +1684,8 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(raw_rinv["ok"], false);
     assert_eq!(raw_rinv["code"], "InvalidPayload");
 
-    // HIGH-15 + MED-17 via JSON-RPC: unlocked enclave seals OpenMLS state_b64 transparently
-    let om_init: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    // HIGH-15 + MED-17 via JSON-RPC: unlocked worker seals OpenMLS state_b64 transparently
+    let om_init: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "om_init",
             "cmd": "openmls_init_identity",
@@ -1698,9 +1698,9 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     let sealed_state = om_init["data"]["state_b64"].as_str().unwrap();
     assert!(
         elektrine_wasm::openmls_engine::is_sealed_snapshot_b64(sealed_state),
-        "unlocked enclave must AEAD-seal exported OpenMLS state_b64"
+        "unlocked worker must AEAD-seal exported OpenMLS state_b64"
     );
-    let om_create: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let om_create: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "om_create",
             "cmd": "openmls_create_group",
@@ -1712,7 +1712,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(om_create["ok"], true);
     assert_eq!(om_create["data"]["members"].as_array().unwrap().len(), 1);
 
-    let om_stage: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let om_stage: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "om_stage",
             "cmd": "openmls_stage_commit",
@@ -1728,7 +1728,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(om_stage["ok"], true);
     assert_eq!(om_stage["data"]["pending"], true);
 
-    let om_merge: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let om_merge: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "om_merge",
             "cmd": "openmls_merge_pending_commit",
@@ -1745,7 +1745,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     let unsealed_id = unsealed_eng
         .init_identity("dev-unsealed-rpc", Some("pq"), None)
         .unwrap();
-    let plain_imp_unlocked: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let plain_imp_unlocked: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "om_plain_unlocked_imp",
             "cmd": "openmls_import_state",
@@ -1757,7 +1757,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(plain_imp_unlocked["ok"], false);
     assert_eq!(plain_imp_unlocked["code"], "InvalidPayload");
 
-    let plain_init_unlocked: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let plain_init_unlocked: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "om_plain_unlocked_init",
             "cmd": "openmls_init_identity",
@@ -1769,9 +1769,9 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     assert_eq!(plain_init_unlocked["ok"], false);
     assert_eq!(plain_init_unlocked["code"], "InvalidPayload");
 
-    // Lock enclave -> importing sealed OpenMLS snapshot must fail with EnclaveLocked
-    let _ = dispatch_enclave_rpc(r#"{"id":"a_lock1","cmd":"lock","payload":{}}"#);
-    let locked_imp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    // Lock worker -> importing sealed OpenMLS snapshot must fail with WorkerLocked
+    let _ = dispatch_worker_rpc(r#"{"id":"a_lock1","cmd":"lock","payload":{}}"#);
+    let locked_imp: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "om_locked_imp",
             "cmd": "openmls_import_state",
@@ -1781,7 +1781,7 @@ fn audit_med15_med16_med18_low9_rpc_regressions() {
     ))
     .unwrap();
     assert_eq!(locked_imp["ok"], false);
-    assert_eq!(locked_imp["code"], "EnclaveLocked");
+    assert_eq!(locked_imp["code"], "WorkerLocked");
 }
 
 #[test]
@@ -1789,15 +1789,15 @@ fn test_attested_rln_v2_fp2_stark_rpc_and_tamper() {
     let _guard = TEST_DISPATCH_LOCK.lock().unwrap();
 
     use elektrine_core::attested_rln::{
-        RLN_PROTOCOL_VERSION, bytes_to_fe4, commit_identity, fe4_to_hex, merkle_root_and_path,
-        verify_rln,
+        FRI_ROUNDS, RLN_PROTOCOL_VERSION, bytes_to_fe4, commit_identity, fe4_to_hex,
+        merkle_root_and_path, verify_rln,
     };
 
-    let secret = bytes_to_fe4(b"enclave-rln-v2\0", b"alice");
+    let secret = bytes_to_fe4(b"worker-rln-v2\0", b"alice");
     let commit = commit_identity(&secret);
     let (root, siblings, path_bits) = merkle_root_and_path(&[commit], 0).unwrap();
 
-    let prove_resp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let prove_resp: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "rln_v2_prove",
             "cmd": "attested_rln_prove",
@@ -1806,7 +1806,7 @@ fn test_attested_rln_v2_fp2_stark_rpc_and_tamper() {
                 "merkle_root_hex": fe4_to_hex(&root),
                 "merkle_siblings_hex": siblings.iter().map(fe4_to_hex).collect::<Vec<_>>(),
                 "merkle_path_bits": path_bits,
-                "domain": "enclave.example",
+                "domain": "worker.example",
                 "epoch": "2026-12-08T00",
                 "slot": 0,
                 "message": "POST /v2"
@@ -1818,8 +1818,12 @@ fn test_attested_rln_v2_fp2_stark_rpc_and_tamper() {
     assert_eq!(prove_resp["ok"], true);
     let proof_json = &prove_resp["data"];
     assert_eq!(proof_json["version"], RLN_PROTOCOL_VERSION);
-    assert_eq!(proof_json["fri_roots"].as_array().unwrap().len(), 9);
-    assert_eq!(proof_json["fri_openings"].as_array().unwrap().len(), 9);
+    assert_eq!(FRI_ROUNDS, 10);
+    assert_eq!(proof_json["fri_roots"].as_array().unwrap().len(), FRI_ROUNDS);
+    assert_eq!(
+        proof_json["fri_openings"].as_array().unwrap().len(),
+        FRI_ROUNDS
+    );
     assert_eq!(proof_json["fri_final"].as_array().unwrap().len(), 2);
 
     // Direct Rust core verification of RPC proof
@@ -1827,18 +1831,18 @@ fn test_attested_rln_v2_fp2_stark_rpc_and_tamper() {
         serde_json::from_value(proof_json.clone()).unwrap();
     verify_rln(&parsed).expect("valid v2 proof");
 
-    // Compact JSON must fit well inside elektrine-edge's 192 KiB token cap
+    // Compact JSON must fit well inside elektrine-edge's 384 KiB token cap
     let serialized = serde_json::to_string(&parsed).unwrap();
     assert!(
-        serialized.len() < 110 * 1024,
-        "expected compact v2 RLN proof JSON < 110 KiB, got {} bytes",
+        serialized.len() < 240 * 1024,
+        "expected compact v2 RLN proof JSON < 240 KiB, got {} bytes",
         serialized.len()
     );
 
     // Tamper imaginary F_{p^2} OOD limb -> RPC verify must reject
     let mut bad_ood = proof_json.clone();
     bad_ood["ood_trace_cur"][0][1] = serde_json::json!("1");
-    let bad_resp: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
+    let bad_resp: serde_json::Value = serde_json::from_str(&dispatch_worker_rpc(
         &serde_json::json!({
             "id": "rln_v2_bad_ood",
             "cmd": "attested_rln_verify",
@@ -1860,66 +1864,4 @@ fn test_attested_rln_v2_fp2_stark_rpc_and_tamper() {
     if let Ok(out_path) = std::env::var("RLN_DUMP_RUST_PROOF_JSON") {
         std::fs::write(&out_path, &serialized).expect("write Rust v2 proof");
     }
-}
-
-#[test]
-fn test_kt_stark_v2_poseidon2_fp2_rpc_and_tamper() {
-    let _guard = TEST_DISPATCH_LOCK.lock().unwrap();
-
-    let empty_root_b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-    let new_root = [0x42u8; 32];
-    let prove_res: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
-        &serde_json::json!({
-            "id": "kt_v2_prove",
-            "cmd": "prove_kt_stark_transition",
-            "payload": {
-                "origin": "elektrine.com/kt/v1",
-                "old_size": 0,
-                "old_root": empty_root_b64,
-                "new_size": 11,
-                "new_root": encode_base64(&new_root),
-                "consistency_path": []
-            }
-        })
-        .to_string(),
-    ))
-    .unwrap();
-    assert_eq!(prove_res["ok"], true);
-    let proof = &prove_res["data"];
-    assert_eq!(proof["version"], elektrine_wasm::kt_stark::PROTOCOL_VERSION);
-    assert_eq!(proof["extension_degree"], 2);
-    assert_eq!(proof["fri_rounds"], 7);
-    assert_eq!(proof["num_queries"], 40);
-    assert_eq!(proof["fri_pow_bits"], 12);
-    assert_eq!(proof["sponge_digest"].as_array().unwrap().len(), 4);
-
-    let verify_ok: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
-        &serde_json::json!({
-            "id": "kt_v2_verify",
-            "cmd": "verify_kt_stark_transition",
-            "payload": { "proof": proof }
-        })
-        .to_string(),
-    ))
-    .unwrap();
-    assert_eq!(verify_ok["ok"], true);
-    assert_eq!(verify_ok["data"]["valid"], true);
-    assert_eq!(verify_ok["data"]["queries_checked"], 40);
-    assert_eq!(verify_ok["data"]["fri_rounds_checked"], 7);
-
-    // Tampered Poseidon2 sponge digest must be rejected
-    let mut bad_sponge = proof.clone();
-    bad_sponge["sponge_digest"][0] = serde_json::json!("0");
-    let verify_bad: serde_json::Value = serde_json::from_str(&dispatch_enclave_rpc(
-        &serde_json::json!({
-            "id": "kt_v2_bad_sponge",
-            "cmd": "verify_kt_stark_transition",
-            "payload": { "proof": bad_sponge }
-        })
-        .to_string(),
-    ))
-    .unwrap();
-    assert_eq!(verify_bad["ok"], true);
-    assert_eq!(verify_bad["data"]["valid"], false);
-    assert_eq!(verify_bad["data"]["reason"], "sponge_digest_mismatch");
 }

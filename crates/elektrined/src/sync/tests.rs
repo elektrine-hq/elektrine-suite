@@ -374,10 +374,13 @@ async fn r3_w1_08_engram_same_day_quantized_edit_updates_vault() {
     assert!(sync_engram_via_api(&ctx_plain, &empty).await);
     {
         let v = vault.read().await;
+        assert!(v.webdav_items["/engram/Inbox/Note.md"].data.is_empty());
+        assert!(v.webdav_items["/engram/Inbox/EncNote.md"].data.is_empty());
         let plain_md =
-            String::from_utf8(v.webdav_items["/engram/Inbox/Note.md"].data.clone()).unwrap();
+            String::from_utf8(v.unseal_webdav_payload("/engram/Inbox/Note.md").unwrap()).unwrap();
         let enc_md =
-            String::from_utf8(v.webdav_items["/engram/Inbox/EncNote.md"].data.clone()).unwrap();
+            String::from_utf8(v.unseal_webdav_payload("/engram/Inbox/EncNote.md").unwrap())
+                .unwrap();
         assert!(plain_md.contains("draft v1"));
         assert!(enc_md.contains("secret v1"));
     }
@@ -387,10 +390,13 @@ async fn r3_w1_08_engram_same_day_quantized_edit_updates_vault() {
     assert!(sync_engram_via_api(&ctx_plain, &empty).await);
     {
         let v = vault.read().await;
+        assert!(v.webdav_items["/engram/Inbox/Note.md"].data.is_empty());
+        assert!(v.webdav_items["/engram/Inbox/EncNote.md"].data.is_empty());
         let plain_md =
-            String::from_utf8(v.webdav_items["/engram/Inbox/Note.md"].data.clone()).unwrap();
+            String::from_utf8(v.unseal_webdav_payload("/engram/Inbox/Note.md").unwrap()).unwrap();
         let enc_md =
-            String::from_utf8(v.webdav_items["/engram/Inbox/EncNote.md"].data.clone()).unwrap();
+            String::from_utf8(v.unseal_webdav_payload("/engram/Inbox/EncNote.md").unwrap())
+                .unwrap();
         assert!(
             plain_md.contains("draft v2"),
             "expected same-day plaintext Engram edit to update vault, got: {plain_md}"
@@ -523,7 +529,9 @@ async fn r3_w1_08_draft_email_same_day_quantized_edit_updates_vault() {
             .get_mail("Drafts", "draft-1")
             .expect("initial draft synced");
         assert_eq!(mail.subject, "Draft Subj v1");
-        assert!(mail.body_plaintext.contains("draft body v1"));
+        assert!(mail.body_plaintext.is_empty());
+        let (body_v1, _, _) = v.unseal_mail_content(&mail).unwrap();
+        assert!(body_v1.contains("draft body v1"));
     }
 
     step.store(1, Ordering::SeqCst);
@@ -537,10 +545,11 @@ async fn r3_w1_08_draft_email_same_day_quantized_edit_updates_vault() {
             mail.subject, "Draft Subj v2",
             "expected draft subject update under quantized timestamp"
         );
+        assert!(mail.body_plaintext.is_empty());
+        let (body_v2, _, _) = v.unseal_mail_content(&mail).unwrap();
         assert!(
-            mail.body_plaintext.contains("draft body v2"),
-            "expected draft body update under quantized timestamp, got: {}",
-            mail.body_plaintext
+            body_v2.contains("draft body v2"),
+            "expected draft body update under quantized timestamp, got: {body_v2}"
         );
     }
 

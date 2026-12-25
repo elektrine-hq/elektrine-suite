@@ -459,6 +459,7 @@ pub struct VaultStore {
     pub webdav_items: BTreeMap<String, WebDavItem>,
     pub webdav_collections: BTreeSet<String>,
     webdav_overflow: HashMap<String, crate::crypto::envelope::EnvelopeV3>,
+    webdav_item_sizes: HashMap<String, usize>,
     webdav_sync_rev: u64,
     webdav_item_revs: HashMap<String, u64>,
     webdav_tombstones: Vec<(u64, String)>,
@@ -513,6 +514,7 @@ impl VaultStore {
             webdav_items: BTreeMap::new(),
             webdav_collections: BTreeSet::new(),
             webdav_overflow: HashMap::new(),
+            webdav_item_sizes: HashMap::new(),
             webdav_sync_rev: 0,
             webdav_item_revs: HashMap::new(),
             webdav_tombstones: Vec::new(),
@@ -559,6 +561,7 @@ impl VaultStore {
             webdav_items: BTreeMap::new(),
             webdav_collections: BTreeSet::new(),
             webdav_overflow: HashMap::new(),
+            webdav_item_sizes: HashMap::new(),
             webdav_sync_rev: 0,
             webdav_item_revs: HashMap::new(),
             webdav_tombstones: Vec::new(),
@@ -677,6 +680,7 @@ impl VaultStore {
 
     pub fn remove_webdav_item(&mut self, path: &str) -> Option<WebDavItem> {
         self.webdav_overflow.remove(path);
+        self.webdav_item_sizes.remove(path);
         if let Some(mut item) = self.webdav_items.remove(path) {
             zeroize_with_fence(&mut item.data);
             self.webdav_item_revs.remove(path);
@@ -901,12 +905,10 @@ impl VaultStore {
 
         if was_unlocked {
             let (resealed_mail, resealed_mail_overflow, resealed_webdav, resealed_overflow) =
-                Self::trial_reseal_unlocked_items(
+                self.trial_reseal_unlocked_items(
                     &pk,
                     Some(&subkeys.email_key),
                     Some(&subkeys.drive_key),
-                    &self.folders,
-                    &self.webdav_items,
                 )?;
 
             self.mvk = Some(mvk);
@@ -921,6 +923,22 @@ impl VaultStore {
                     for (msg, (header_blob, body_blob)) in messages.iter_mut().zip(blobs) {
                         msg.header_blob = header_blob;
                         msg.body_blob = body_blob;
+                        msg.body_plaintext.zeroize();
+                        msg.body_plaintext.clear();
+                        if let Some(ref mut html) = msg.body_html {
+                            html.zeroize();
+                        }
+                        msg.body_html = None;
+                        for att in &mut msg.attachments {
+                            att.filename.zeroize();
+                            att.content_type.zeroize();
+                            zeroize_with_fence(&mut att.data);
+                        }
+                        msg.attachments.clear();
+                        if let Some(ref mut raw) = msg.raw_rfc822 {
+                            zeroize_with_fence(raw);
+                        }
+                        msg.raw_rfc822 = None;
                     }
                 }
             }
@@ -928,6 +946,9 @@ impl VaultStore {
             for (path, blob_opt) in resealed_webdav {
                 if let Some(item) = self.webdav_items.get_mut(&path) {
                     item.body_blob = blob_opt;
+                    zeroize_with_fence(&mut item.data);
+                    item.data.clear();
+                    item.data.shrink_to_fit();
                 }
             }
             self.webdav_overflow = resealed_overflow;
@@ -948,10 +969,18 @@ impl VaultStore {
             self.custody_mode = mode;
             self.unlocked = true;
 
-            for (folder_name, patches) in decrypted_mail {
+            for (folder_name, mut patches) in decrypted_mail.into_iter() {
                 if let Some(messages) = self.folders.get_mut(&folder_name) {
-                    for (msg, (meta_opt, body_plaintext, body_html, attachments, raw_rfc822)) in
-                        messages.iter_mut().zip(patches)
+                    for (
+                        msg,
+                        (
+                            meta_opt,
+                            mut body_plaintext,
+                            mut body_html,
+                            mut attachments,
+                            mut raw_rfc822,
+                        ),
+                    ) in messages.iter_mut().zip(patches.drain(..))
                     {
                         if let Some(meta) = meta_opt {
                             msg.from = decode_rfc2047_header(&meta.from);
@@ -968,16 +997,35 @@ impl VaultStore {
                             msg.subject = decode_rfc2047_header(&meta.subject);
                             msg.date = meta.date;
                         }
-                        msg.body_plaintext = body_plaintext;
-                        msg.body_html = body_html;
-                        msg.attachments = attachments;
-                        msg.raw_rfc822 = raw_rfc822;
+                        // Never retain redundant full plaintext body/attachments in memory
+                        // alongside the sealed PQ blobs; decrypt on demand and zeroize.
+                        body_plaintext.zeroize();
+                        if let Some(ref mut h) = body_html {
+                            h.zeroize();
+                        }
+                        for att in &mut attachments {
+                            att.filename.zeroize();
+                            att.content_type.zeroize();
+                            zeroize_with_fence(&mut att.data);
+                        }
+                        if let Some(ref mut raw) = raw_rfc822 {
+                            zeroize_with_fence(raw);
+                        }
+                        msg.body_plaintext.zeroize();
+                        msg.body_plaintext.clear();
+                        msg.body_html = None;
+                        msg.attachments.clear();
+                        msg.raw_rfc822 = None;
                     }
                 }
             }
-            for (path, plain_data) in decrypted_webdav {
+            for (path, mut plain_data) in decrypted_webdav.into_iter() {
+                self.webdav_item_sizes.insert(path.clone(), plain_data.len());
+                zeroize_with_fence(&mut plain_data);
                 if let Some(item) = self.webdav_items.get_mut(&path) {
-                    item.data = plain_data;
+                    zeroize_with_fence(&mut item.data);
+                    item.data.clear();
+                    item.data.shrink_to_fit();
                 }
             }
         }
@@ -986,11 +1034,10 @@ impl VaultStore {
 
     #[allow(clippy::type_complexity)]
     fn trial_reseal_unlocked_items(
+        &self,
         pk: &HybridPublicKeyBundle,
         email_key: Option<&[u8; 32]>,
         drive_key: Option<&[u8; 32]>,
-        folders: &BTreeMap<String, Vec<StoredMessage>>,
-        webdav_items: &BTreeMap<String, WebDavItem>,
     ) -> Result<
         (
             BTreeMap<String, Vec<(HeaderBlob, BodyBlob)>>,
@@ -1002,18 +1049,28 @@ impl VaultStore {
     > {
         let mut resealed_mail = BTreeMap::new();
         let mut resealed_mail_overflow = HashMap::new();
-        for (folder_name, messages) in folders {
+        for (folder_name, messages) in &self.folders {
             let mut folder_blobs = Vec::with_capacity(messages.len());
             for msg in messages {
+                let (mut body_plaintext, mut body_html, mut attachments, mut raw_rfc822) =
+                    match self.unseal_mail_full(msg) {
+                        Ok(parts) => parts,
+                        Err(_) => (
+                            msg.body_plaintext.clone(),
+                            msg.body_html.clone(),
+                            msg.attachments.clone(),
+                            msg.raw_rfc822.clone(),
+                        ),
+                    };
                 let extra = ExtraMailHeaders {
                     cc: strip_placeholder_recipients(msg.cc.clone()),
                     bcc: strip_placeholder_recipients(msg.bcc.clone()),
                     message_id: msg.message_id.clone(),
                     in_reply_to: msg.in_reply_to.clone(),
                     references: msg.references.clone(),
-                    raw_rfc822: msg.raw_rfc822.clone(),
+                    raw_rfc822: raw_rfc822.clone(),
                 };
-                let (header_blob, body_blob, overflow_opt) = Self::seal_mail_blobs(
+                let sealed_res = Self::seal_mail_blobs(
                     pk,
                     email_key,
                     &msg.id,
@@ -1021,11 +1078,24 @@ impl VaultStore {
                     &msg.to,
                     &msg.subject,
                     &msg.date,
-                    &msg.body_plaintext,
-                    msg.body_html.as_deref(),
-                    &msg.attachments,
+                    &body_plaintext,
+                    body_html.as_deref(),
+                    &attachments,
                     &extra,
-                )?;
+                );
+                body_plaintext.zeroize();
+                if let Some(ref mut h) = body_html {
+                    h.zeroize();
+                }
+                for att in &mut attachments {
+                    att.filename.zeroize();
+                    att.content_type.zeroize();
+                    zeroize_with_fence(&mut att.data);
+                }
+                if let Some(ref mut raw) = raw_rfc822 {
+                    zeroize_with_fence(raw);
+                }
+                let (header_blob, body_blob, overflow_opt) = sealed_res?;
                 if let Some(env) = overflow_opt {
                     resealed_mail_overflow.insert(msg.id.clone(), env);
                 }
@@ -1036,12 +1106,18 @@ impl VaultStore {
 
         let mut resealed_webdav = BTreeMap::new();
         let mut resealed_overflow = HashMap::new();
-        for item in webdav_items.values() {
-            if item.data.len() <= 64_000 {
+        for item in self.webdav_items.values() {
+            let mut plain = match self.unseal_webdav_payload(&item.path) {
+                Ok(v) => v,
+                Err(_) => item.data.clone(),
+            };
+            let res = if plain.len() <= 64_000 {
                 let aad = format!("elektrined-webdav|{}", item.path);
-                let blob = seal_body_blob_hybrid(pk, &item.data, aad.as_bytes())
-                    .map_err(|e| format!("Failed to reseal WebDAV item: {e}"))?;
-                resealed_webdav.insert(item.path.clone(), Some(blob));
+                seal_body_blob_hybrid(pk, &plain, aad.as_bytes())
+                    .map(|blob| {
+                        resealed_webdav.insert(item.path.clone(), Some(blob));
+                    })
+                    .map_err(|e| format!("Failed to reseal WebDAV item: {e}"))
             } else {
                 resealed_webdav.insert(item.path.clone(), None);
                 if let Some(dk) = drive_key {
@@ -1049,12 +1125,17 @@ impl VaultStore {
                         "purpose": "webdav",
                         "path": &item.path,
                     });
-                    let env =
-                        crate::crypto::envelope::envelope_v3_encrypt(dk, &item.data, &aad, None)
-                            .map_err(|e| format!("Failed to reseal WebDAV overflow: {e}"))?;
-                    resealed_overflow.insert(item.path.clone(), env);
+                    crate::crypto::envelope::envelope_v3_encrypt(dk, &plain, &aad, None)
+                        .map(|env| {
+                            resealed_overflow.insert(item.path.clone(), env);
+                        })
+                        .map_err(|e| format!("Failed to reseal WebDAV overflow: {e}"))
+                } else {
+                    Ok(())
                 }
-            }
+            };
+            zeroize_with_fence(&mut plain);
+            res?;
         }
         Ok((
             resealed_mail,

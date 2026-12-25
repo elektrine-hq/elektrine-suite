@@ -1645,8 +1645,28 @@ pub(super) async fn sync_daemon_locked(
                             || m.from == "Encrypted sender"
                             || m.to == "Encrypted recipients"
                     });
-                    let is_inline_pgp_placeholder = check_ref
-                        .is_some_and(|m| m.body_plaintext.contains("-----BEGIN PGP MESSAGE-----"));
+                    let (is_inline_pgp_placeholder, missing_expected_attachments) = match check_ref
+                    {
+                        Some(m) => match v.unseal_mail_content(m) {
+                            Ok((mut plain, mut html, mut atts)) => {
+                                let pgp = plain.contains("-----BEGIN PGP MESSAGE-----");
+                                let missing_atts =
+                                    summary.has_attachments == Some(true) && atts.is_empty();
+                                zeroize::Zeroize::zeroize(&mut plain);
+                                if let Some(ref mut h) = html {
+                                    zeroize::Zeroize::zeroize(h);
+                                }
+                                for att in &mut atts {
+                                    zeroize::Zeroize::zeroize(&mut att.filename);
+                                    zeroize::Zeroize::zeroize(&mut att.content_type);
+                                    zeroize::Zeroize::zeroize(&mut att.data);
+                                }
+                                (pgp, missing_atts)
+                            }
+                            Err(_) => (false, false),
+                        },
+                        None => (false, false),
+                    };
                     let is_content_placeholder = is_encrypted_envelope_placeholder
                         || is_inline_pgp_placeholder
                         || check_ref.is_some_and(|m| {
@@ -1654,10 +1674,7 @@ pub(super) async fn sync_daemon_locked(
                                 || (m.from.contains("=?") && m.from.contains("?="))
                                 || (m.to.contains("=?") && m.to.contains("?="))
                         });
-                    let is_placeholder = is_content_placeholder
-                        || check_ref.is_some_and(|m| {
-                            summary.has_attachments == Some(true) && m.attachments.is_empty()
-                        });
+                    let is_placeholder = is_content_placeholder || missing_expected_attachments;
                     let has_keys = v.has_private_mailbox_keys() || subkeys.is_some();
                     (
                         is_placeholder,
@@ -2249,37 +2266,51 @@ pub(super) async fn sync_daemon_locked(
                     } else if allow_local_inline_pgp_refresh {
                         let mut v = vault.write().await;
                         if let Some(existing) = v.get_mail(local_folder, &summary.id)
-                            && let Some((_pgp_subj, pgp_body, pgp_html, pgp_atts)) =
-                                v.try_decrypt_inline_openpgp(&existing.body_plaintext)
+                            && let Ok((mut existing_plain, mut existing_html, mut existing_atts, existing_raw)) =
+                                v.unseal_mail_full(&existing)
                         {
-                            let preserved_from = existing.from.clone();
-                            let preserved_to = existing.to.clone();
-                            let preserved_subject = existing.subject.clone();
-                            let preserved_date = existing.date.clone();
-                            let preserved_extra = ExtraMailHeaders {
-                                cc: existing.cc.clone(),
-                                bcc: existing.bcc.clone(),
-                                message_id: existing.message_id.clone(),
-                                in_reply_to: existing.in_reply_to.clone(),
-                                references: existing.references.clone(),
-                                raw_rfc822: existing.raw_rfc822.clone(),
-                            };
-                            if v.update_or_rekey_mail_with_headers(
-                                local_folder,
-                                &summary.id,
-                                &summary.id,
-                                preserved_from,
-                                preserved_to,
-                                preserved_subject,
-                                preserved_date,
-                                pgp_body,
-                                pgp_html,
-                                pgp_atts,
-                                preserved_extra,
-                            )
-                            .is_err()
-                            {
-                                write_failed = true;
+                            let dec_opt = v.try_decrypt_inline_openpgp(&existing_plain);
+                            zeroize::Zeroize::zeroize(&mut existing_plain);
+                            if let Some(ref mut h) = existing_html {
+                                zeroize::Zeroize::zeroize(h);
+                            }
+                            for att in &mut existing_atts {
+                                zeroize::Zeroize::zeroize(&mut att.filename);
+                                zeroize::Zeroize::zeroize(&mut att.content_type);
+                                zeroize::Zeroize::zeroize(&mut att.data);
+                            }
+                            if let Some((_pgp_subj, pgp_body, pgp_html, pgp_atts)) = dec_opt {
+                                let preserved_from = existing.from.clone();
+                                let preserved_to = existing.to.clone();
+                                let preserved_subject = existing.subject.clone();
+                                let preserved_date = existing.date.clone();
+                                let preserved_extra = ExtraMailHeaders {
+                                    cc: existing.cc.clone(),
+                                    bcc: existing.bcc.clone(),
+                                    message_id: existing.message_id.clone(),
+                                    in_reply_to: existing.in_reply_to.clone(),
+                                    references: existing.references.clone(),
+                                    raw_rfc822: existing_raw,
+                                };
+                                if v.update_or_rekey_mail_with_headers(
+                                    local_folder,
+                                    &summary.id,
+                                    &summary.id,
+                                    preserved_from,
+                                    preserved_to,
+                                    preserved_subject,
+                                    preserved_date,
+                                    pgp_body,
+                                    pgp_html,
+                                    pgp_atts,
+                                    preserved_extra,
+                                )
+                                .is_err()
+                                {
+                                    write_failed = true;
+                                }
+                            } else if let Some(mut raw) = existing_raw {
+                                zeroize::Zeroize::zeroize(&mut raw);
                             }
                         }
                     }
