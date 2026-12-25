@@ -113,6 +113,10 @@ impl P256Scalar {
     pub const ZERO: Self = Self(U256::ZERO);
     pub const ONE: Self = Self(U256::ONE);
 
+    pub fn from_u64(v: u64) -> Self {
+        Self(U256::from_u64(v))
+    }
+
     pub fn from_be_bytes_mod_n(bytes: &[u8; 32]) -> Self {
         let mut v = U256::from_be_slice(bytes);
         while v >= P256_N {
@@ -548,6 +552,31 @@ impl P256ThresholdKeyShare {
         })
     }
 
+    /// Constructs a 2-of-2 additive share directly from a Lagrange-weighted scalar
+    /// and a known 65-byte uncompressed P-256 group public key (for 2-of-N Shamir quorums).
+    pub fn from_additive_share_and_group_pubkey(
+        party: PartyId,
+        secret_share: P256Scalar,
+        group_pubkey: [u8; 65],
+    ) -> Result<Self, CoreError> {
+        if secret_share.is_zero() {
+            return Err(CoreError::FrostError("P-256 additive share cannot be zero"));
+        }
+        let group_pt = P256Point::from_uncompressed_bytes(&group_pubkey)?;
+        let own_pt = P256Point::mul_generator(secret_share);
+        let peer_pt = group_pt.add(P256Point::mul_generator(secret_share.neg()));
+        if peer_pt.is_identity() {
+            return Err(CoreError::FrostError("degenerate P-256 peer public key"));
+        }
+        Ok(Self {
+            party,
+            secret_share,
+            own_pubkey: own_pt.to_uncompressed_bytes()?,
+            peer_pubkey: peer_pt.to_uncompressed_bytes()?,
+            group_pubkey,
+        })
+    }
+
     /// Generates an independent random secret share and its public point + Schnorr PoK
     /// for zero-dealer 2-of-2 P-256 key generation.
     pub fn generate_dkg_contribution() -> Result<(Zeroizing<[u8; 32]>, [u8; 65], [u8; 65], [u8; 32]), CoreError> {
@@ -685,6 +714,130 @@ pub fn finalize_p256_threshold_signature(
     Ok(encode_p256_ecdsa_der(r_be, &s_be))
 }
 
+// ----------------------------------------------------------------------------
+// 2-of-N Shamir P-256 Key Shares (converts any 2-node quorum to 2-of-2 additive)
+// ----------------------------------------------------------------------------
+
+/// Shamir `2-of-N` P-256 private key share stored strictly in RAM on a Monarch node.
+/// Any pair `{i, j}` multiplies its Shamir share by the Lagrange coefficient
+/// `lambda_i = j / (j - i) mod n` to obtain a fresh 2-of-2 additive pair
+/// `d_A + d_B = d mod n` for interactive OT-MtA ECDSA signing.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct P256ShamirKeyShare {
+    #[zeroize(skip)]
+    pub node_id: u16,
+    #[zeroize(skip)]
+    pub threshold: u16,
+    #[zeroize(skip)]
+    pub max_signers: u16,
+    secret_share: P256Scalar,
+    #[zeroize(skip)]
+    group_pubkey: [u8; 65],
+}
+
+impl P256ShamirKeyShare {
+    pub fn from_bytes(
+        node_id: u16,
+        threshold: u16,
+        max_signers: u16,
+        share_be: &[u8; 32],
+        group_pubkey: &[u8; 65],
+    ) -> Result<Self, CoreError> {
+        if threshold != 2 || max_signers < 2 || max_signers > 16 || node_id < 1 || node_id > max_signers {
+            return Err(CoreError::FrostError("invalid P-256 Shamir parameters (requires t=2, 2<=n<=16)"));
+        }
+        let secret_share = P256Scalar::from_be_bytes_nonzero(share_be)?;
+        let _ = P256Point::from_uncompressed_bytes(group_pubkey)?;
+        Ok(Self {
+            node_id,
+            threshold,
+            max_signers,
+            secret_share,
+            group_pubkey: *group_pubkey,
+        })
+    }
+
+    pub fn signing_share_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.secret_share.to_be_bytes())
+    }
+
+    pub fn verifying_share_bytes(&self) -> Result<[u8; 65], CoreError> {
+        P256Point::mul_generator(self.secret_share).to_uncompressed_bytes()
+    }
+
+    pub fn group_pubkey(&self) -> &[u8; 65] {
+        &self.group_pubkey
+    }
+
+    /// Computes Lagrange coefficient `lambda_self = peer / (peer - self) mod n`
+    /// for a 2-of-N signing quorum `{self.node_id, peer_node_id}`.
+    pub fn lagrange_coeff_for_pair(self_id: u16, peer_id: u16) -> Result<P256Scalar, CoreError> {
+        if self_id == 0 || peer_id == 0 || self_id == peer_id {
+            return Err(CoreError::FrostError("invalid P-256 signer pair IDs"));
+        }
+        let x_i = P256Scalar::from_u64(u64::from(self_id));
+        let x_j = P256Scalar::from_u64(u64::from(peer_id));
+        let denom = x_j.sub(x_i);
+        if denom.is_zero() {
+            return Err(CoreError::FrostError("zero Lagrange denominator"));
+        }
+        Ok(x_j.mul(denom.invert()))
+    }
+
+    /// Converts this 2-of-N Shamir share into a 2-of-2 additive share for signing
+    /// with `peer_node_id`.
+    pub fn to_additive_2of2(
+        &self,
+        party: PartyId,
+        peer_node_id: u16,
+    ) -> Result<P256ThresholdKeyShare, CoreError> {
+        if peer_node_id < 1 || peer_node_id > self.max_signers || peer_node_id == self.node_id {
+            return Err(CoreError::FrostError("invalid P-256 peer_node_id for quorum"));
+        }
+        let lambda = Self::lagrange_coeff_for_pair(self.node_id, peer_node_id)?;
+        let weighted = self.secret_share.mul(lambda);
+        P256ThresholdKeyShare::from_additive_share_and_group_pubkey(
+            party,
+            weighted,
+            self.group_pubkey,
+        )
+    }
+}
+
+/// Generates a fresh 2-of-N Shamir P-256 key ceremony (`f(x) = d + a_1 * x mod n`),
+/// immediately zeroizing the polynomial coefficients before returning the shares.
+pub fn p256_shamir_keygen_dealer(
+    threshold: u16,
+    max_signers: u16,
+) -> Result<Vec<P256ShamirKeyShare>, CoreError> {
+    if threshold != 2 || max_signers < 2 || max_signers > 16 {
+        return Err(CoreError::FrostError("P-256 Shamir keygen requires threshold=2 and 2<=n<=16"));
+    }
+    let mut d = P256Scalar::random_nonzero()?;
+    let mut a1 = P256Scalar::random_nonzero()?;
+    let group_pubkey = P256Point::mul_generator(d).to_uncompressed_bytes()?;
+    let mut shares = Vec::with_capacity(usize::from(max_signers));
+    for id in 1..=max_signers {
+        let x = P256Scalar::from_u64(u64::from(id));
+        let s_i = d.add(a1.mul(x));
+        if s_i.is_zero() {
+            d.zeroize();
+            a1.zeroize();
+            return Err(CoreError::FrostError("degenerate zero Shamir P-256 share"));
+        }
+        shares.push(P256ShamirKeyShare {
+            node_id: id,
+            threshold,
+            max_signers,
+            secret_share: s_i,
+            group_pubkey,
+        });
+    }
+    d.zeroize();
+    a1.zeroize();
+    Ok(shares)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +891,44 @@ mod tests {
             finalize_p256_threshold_signature(key_a.group_pubkey(), &msg_hash, &r_a, s1, s2)
                 .unwrap();
         assert_eq!(der_sig[0], 0x30);
+    }
+
+    #[test]
+    fn shamir_2of3_p256_every_pair_produces_valid_der_signature() {
+        let shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        assert_eq!(shares.len(), 3);
+        let group_pk = *shares[0].group_pubkey();
+        let msg_hash: [u8; 32] = Sha256::digest(b"TLS 1.3, server CertificateVerify 2-of-3").into();
+
+        for &(idx_a, idx_b) in &[(0usize, 1usize), (0, 2), (1, 2)] {
+            let sa = &shares[idx_a];
+            let sb = &shares[idx_b];
+            let key_a = sa.to_additive_2of2(PartyId::A, sb.node_id).unwrap();
+            let key_b = sb.to_additive_2of2(PartyId::B, sa.node_id).unwrap();
+            assert_eq!(key_a.group_pubkey(), &group_pk);
+            assert_eq!(key_b.group_pubkey(), &group_pk);
+
+            let nonce_a = P256ThresholdNonce::generate().unwrap();
+            let nonce_b = P256ThresholdNonce::generate().unwrap();
+            let r1 = nonce_a.pub_point;
+            let r2 = nonce_b.pub_point;
+
+            let (r_a, x_in) = nonce_a.prepare_mta_inputs(&key_a, &r2, &msg_hash).unwrap();
+            let (r_b, y_in) = nonce_b.prepare_mta_inputs(&key_b, &r1, &msg_hash).unwrap();
+            assert_eq!(r_a, r_b);
+
+            let (mut iknp_s, mut iknp_r) = setup_iknp();
+            let choices = mta_p256_pack_choice_bits(&y_in);
+            let (mat, r_batch) = iknp_r.extend(&choices, 512).unwrap();
+            let s_batch = iknp_s.process_matrix(&mat).unwrap();
+            let (alpha, cts) = ot_mta_p256_sender(&x_in, &s_batch).unwrap();
+            let beta = ot_mta_p256_receiver(&y_in, &cts, &r_batch).unwrap();
+
+            let s1 = alpha[0].add(alpha[1]);
+            let s2 = beta[0].add(beta[1]);
+            let der_sig =
+                finalize_p256_threshold_signature(&group_pk, &msg_hash, &r_a, s1, s2).unwrap();
+            assert_eq!(der_sig[0], 0x30);
+        }
     }
 }
