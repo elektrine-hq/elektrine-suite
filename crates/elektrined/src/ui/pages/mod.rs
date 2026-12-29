@@ -317,7 +317,7 @@ fn render_sign_in_cards(
              </label>\n\
              <button class=\"btn btn-lg\" type=\"submit\">Sign in with Browser</button>\n\
              <details>\n\
-               <summary>Server URL (<code>{esc_server}</code>)</summary>\n\
+               <summary><span>Server URL &middot; <code>{esc_server}</code></span></summary>\n\
                <div class=\"field\">\n\
                  <label for=\"browser_server_url\">Server URL</label>\n\
                  <input id=\"browser_server_url\" name=\"server_url\" type=\"url\" value=\"{esc_server}\" required>\n\
