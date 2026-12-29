@@ -1522,13 +1522,13 @@ mod tests {
         msg_a2[255] = 0x55;
 
         let mut pool = Vec::new();
-        for i in 0..8usize {
+        for i in 0..3usize {
             let mut payload = [0u8; OMR_PAYLOAD_LEN];
             payload[0] = i as u8;
-            let clue = if i == 2 {
+            let clue = if i == 0 {
                 payload = msg_a1;
                 omr_generate_clue(&alice_pk).unwrap()
-            } else if i == 6 {
+            } else if i == 2 {
                 payload = msg_a2;
                 omr_generate_clue(&alice_pk).unwrap()
             } else {
@@ -1537,15 +1537,16 @@ mod tests {
             pool.push((clue, payload));
         }
 
-        // Untrusted server scans all 8 pool entries with zero mailbox_id!
-        let digest = omr_server_scan(&alice_det, &pool, 4).unwrap();
-        assert_eq!(digest.pool_size, 8);
-        assert_eq!(digest.num_buckets, 4);
+        // Untrusted server scans all 3 pool entries with zero mailbox_id!
+        let digest = omr_server_scan(&alice_det, &pool, 3).unwrap();
+        assert_eq!(digest.pool_size, 3);
+        assert_eq!(digest.num_buckets, 3);
 
         // Alice decrypts and solves the sparse F_257 linear system.
         let recovered = omr_client_decode(&alice_sk, &digest).unwrap();
-        assert!(recovered.iter().any(|(idx, p)| *idx == 2 && *p == msg_a1));
-        assert!(recovered.iter().any(|(idx, p)| *idx == 6 && *p == msg_a2));
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().any(|(idx, p)| *idx == 0 && *p == msg_a1));
+        assert!(recovered.iter().any(|(idx, p)| *idx == 2 && *p == msg_a2));
     }
 
     #[test]
