@@ -297,6 +297,15 @@ impl VaultStore {
     }
 
     pub fn unseal_inbound_hybrid_v4(&self, blob: &[u8], kind: &str) -> Result<Vec<u8>, String> {
+        self.unseal_inbound_hybrid_v4_with_ctx(blob, kind, None)
+    }
+
+    pub fn unseal_inbound_hybrid_v4_with_ctx(
+        &self,
+        blob: &[u8],
+        kind: &str,
+        expected_ctx_tag: Option<&[u8; 32]>,
+    ) -> Result<Vec<u8>, String> {
         if !self.unlocked {
             return Err("Vault is locked".to_string());
         }
@@ -305,24 +314,33 @@ impl VaultStore {
         }
         let epoch = KeyEpoch::new(blob[0]).map_err(|e| format!("Invalid envelope epoch: {e}"))?;
         if let Some(imported_sk) = self.private_hybrid_keys.get(&epoch.as_u8())
-            && let Ok(plain) = unseal_mailbox_hybrid_v4(imported_sk, blob, kind)
+            && let Ok(plain) =
+                unseal_mailbox_hybrid_v4_with_ctx(imported_sk, blob, kind, expected_ctx_tag)
         {
             return Ok(plain.to_vec());
         }
         for (x_sk, mlkem_dk) in &self.private_hybrid_raw_keys {
-            if let Ok(plain) = unseal_mailbox_hybrid_v4_with_raw_keys(x_sk, mlkem_dk, blob, kind) {
+            if let Ok(plain) = unseal_mailbox_hybrid_v4_with_raw_keys_and_ctx(
+                x_sk,
+                mlkem_dk,
+                blob,
+                kind,
+                expected_ctx_tag,
+            ) {
                 return Ok(plain.to_vec());
             }
         }
         if let Some(active_sk) = &self.active_sk
             && active_sk.key_epoch() == epoch
-            && let Ok(plain) = unseal_mailbox_hybrid_v4(active_sk, blob, kind)
+            && let Ok(plain) =
+                unseal_mailbox_hybrid_v4_with_ctx(active_sk, blob, kind, expected_ctx_tag)
         {
             return Ok(plain.to_vec());
         }
         if let Some(mvk) = &self.mvk
             && let Ok((_pk, derived_sk)) = mvk.derive_epoch_kem_keypair(epoch)
-            && let Ok(plain) = unseal_mailbox_hybrid_v4(&derived_sk, blob, kind)
+            && let Ok(plain) =
+                unseal_mailbox_hybrid_v4_with_ctx(&derived_sk, blob, kind, expected_ctx_tag)
         {
             return Ok(plain.to_vec());
         }
@@ -366,8 +384,24 @@ impl VaultStore {
             {
                 return Err("Hybrid envelope kind mismatch".to_string());
             }
+            let expected_ctx_tag = match obj.get("ctx_tag").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => {
+                    let raw = BASE64_STANDARD
+                        .decode(s.trim())
+                        .map_err(|_| "Invalid hybrid envelope ctx_tag base64".to_string())?;
+                    let arr: [u8; 32] = raw
+                        .try_into()
+                        .map_err(|_| "Invalid hybrid envelope ctx_tag length".to_string())?;
+                    Some(arr)
+                }
+                _ => None,
+            };
             let blob_bytes = extract_hybrid_v4_blob(obj)?;
-            let plain = self.unseal_inbound_hybrid_v4(&blob_bytes, expected_kind)?;
+            let plain = self.unseal_inbound_hybrid_v4_with_ctx(
+                &blob_bytes,
+                expected_kind,
+                expected_ctx_tag.as_ref(),
+            )?;
             return validate_and_strip_elektrine_context(plain, expected_kind, None);
         }
 

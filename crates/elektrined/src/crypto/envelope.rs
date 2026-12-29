@@ -12,6 +12,8 @@ pub struct EnvelopeV3 {
     pub algorithm: String,
     pub iv: String,
     pub ciphertext: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_tag: Option<String>,
 }
 
 pub fn padme_padded_length(len: usize) -> usize {
@@ -87,6 +89,21 @@ pub fn envelope_v3_decrypt(
     let mut nonce_arr = [0u8; 12];
     nonce_arr.copy_from_slice(&iv_bytes);
 
+    if let Some(ref ctx_b64) = envelope.ctx_tag {
+        if ct_bytes.len() < 16 {
+            return Err("aead_ciphertext_too_short");
+        }
+        let ctx_raw = BASE64_STANDARD
+            .decode(ctx_b64.trim())
+            .map_err(|_| "invalid_ctx_tag_base64")?;
+        let expected_ctx: [u8; 32] = ctx_raw.try_into().map_err(|_| "invalid_ctx_tag_length")?;
+        let raw_tag: [u8; 16] = ct_bytes[ct_bytes.len() - 16..]
+            .try_into()
+            .map_err(|_| "invalid_raw_tag_length")?;
+        elektrine_core::verify_ctx_cmt4_tag(key, &nonce_arr, &aad_bytes, &raw_tag, &expected_ctx)
+            .map_err(|_| "ctx_tag_mismatch")?;
+    }
+
     let mut padded = cipher
         .decrypt(
             &Nonce::from(nonce_arr),
@@ -134,11 +151,17 @@ pub fn envelope_v3_encrypt(
     );
     padded.zeroize();
     let ciphertext = ct_res.map_err(|_| "aead_encryption_failed")?;
+    let raw_tag: [u8; 16] = ciphertext
+        .get(ciphertext.len().saturating_sub(16)..)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("aead_encryption_failed")?;
+    let ctx_tag = elektrine_core::compute_ctx_cmt4_tag(key, &iv, &aad_bytes, &raw_tag);
 
     Ok(EnvelopeV3 {
         version: 3,
         algorithm: "AES-GCM".to_string(),
         iv: BASE64_STANDARD.encode(iv),
         ciphertext: BASE64_STANDARD.encode(ciphertext),
+        ctx_tag: Some(BASE64_STANDARD.encode(ctx_tag)),
     })
 }

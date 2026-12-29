@@ -873,42 +873,178 @@ pub async fn build_outbound_email_payload_with_pins(
         );
         map.insert("body".to_string(), serde_json::Value::String(String::new()));
     } else {
-        map.insert(
-            "message_id".to_string(),
-            serde_json::Value::String(effective_message_id),
-        );
-        if let Some(ref irt) = parsed_raw.in_reply_to {
+        // Attempt direct client-side OutboundSeal v2 to mta-outbound's SEV-SNP-attested
+        // X-Wing keys when sending exclusively to external recipients so elektrine_app
+        // never observes plaintext subject, body, attachments, or recipients.
+        let sealed_direct = if recipient_envelopes.is_empty() {
+            if let Ok(seal_keys) = api_client
+                .fetch_outbound_seal_keys(token, Some(&sender_domain))
+                .await
+            {
+                if !seal_keys.is_empty() {
+                    let mut mta_map = serde_json::Map::new();
+                    mta_map.insert("from".to_string(), serde_json::Value::String(from.to_string()));
+                    mta_map.insert(
+                        "to".to_string(),
+                        serde_json::Value::Array(
+                            env_to
+                                .iter()
+                                .map(|r| serde_json::Value::String(r.clone()))
+                                .collect(),
+                        ),
+                    );
+                    if !env_cc.is_empty() {
+                        mta_map.insert(
+                            "cc".to_string(),
+                            serde_json::Value::Array(
+                                env_cc
+                                    .iter()
+                                    .map(|r| serde_json::Value::String(r.clone()))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    if !env_bcc.is_empty() {
+                        mta_map.insert(
+                            "bcc".to_string(),
+                            serde_json::Value::Array(
+                                env_bcc
+                                    .iter()
+                                    .map(|r| serde_json::Value::String(r.clone()))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    mta_map.insert(
+                        "message_id".to_string(),
+                        serde_json::Value::String(effective_message_id.clone()),
+                    );
+                    if let Some(ref irt) = parsed_raw.in_reply_to {
+                        mta_map.insert(
+                            "in_reply_to".to_string(),
+                            serde_json::Value::String(irt.clone()),
+                        );
+                    }
+                    if let Some(ref refs) = parsed_raw.references {
+                        mta_map.insert(
+                            "references".to_string(),
+                            serde_json::Value::String(refs.clone()),
+                        );
+                    }
+                    mta_map.insert(
+                        "subject".to_string(),
+                        serde_json::Value::String(subject.to_string()),
+                    );
+                    mta_map.insert(
+                        "text_body".to_string(),
+                        serde_json::Value::String(effective_text.clone()),
+                    );
+                    if let Some(ref html) = effective_html {
+                        mta_map.insert(
+                            "html_body".to_string(),
+                            serde_json::Value::String(html.clone()),
+                        );
+                    }
+                    if let Some(raw) = raw_rfc822 {
+                        let scrubbed = strip_bcc_headers_from_raw_rfc822(raw);
+                        mta_map.insert(
+                            "raw_base64".to_string(),
+                            serde_json::Value::String(BASE64_STANDARD.encode(&scrubbed)),
+                        );
+                    }
+                    let targets: Vec<(&str, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])> = seal_keys
+                        .iter()
+                        .map(|(kid, pk)| (kid.as_str(), *pk))
+                        .collect();
+                    let mta_json = serde_json::to_vec(&serde_json::Value::Object(mta_map))
+                        .unwrap_or_default();
+                    elektrine_core::seal_outbound_xwing_payload_for_recipients(&targets, &mta_json)
+                        .ok()
+                        .map(|env| {
+                            let rcpts: Vec<serde_json::Value> = env
+                                .recipients
+                                .into_iter()
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "key_id": r.key_id,
+                                        "ct_xwing": BASE64_STANDARD.encode(r.ct_xwing),
+                                        "nonce": BASE64_STANDARD.encode(r.nonce),
+                                        "ciphertext": BASE64_STANDARD.encode(r.ciphertext),
+                                        "tag": BASE64_STANDARD.encode(r.tag),
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "version": 2,
+                                "algorithm": "X-Wing-XChaCha20-Poly1305",
+                                "recipients": rcpts,
+                                "payload_nonce": BASE64_STANDARD.encode(env.payload_nonce),
+                                "ciphertext": BASE64_STANDARD.encode(env.ciphertext),
+                                "tag": BASE64_STANDARD.encode(env.tag),
+                            })
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(sealed_outbound) = sealed_direct {
+            map.remove("to");
+            map.remove("cc");
+            map.remove("bcc");
+            map.insert("client_sealed_outbound".to_string(), sealed_outbound);
             map.insert(
-                "in_reply_to".to_string(),
-                serde_json::Value::String(irt.clone()),
+                "message_id".to_string(),
+                serde_json::Value::String(generate_opaque_message_id(&sender_domain)),
             );
-        }
-        if let Some(ref refs) = parsed_raw.references {
             map.insert(
-                "references".to_string(),
-                serde_json::Value::String(refs.clone()),
+                "subject".to_string(),
+                serde_json::Value::String("Encrypted message".to_string()),
             );
-        }
-        map.insert(
-            "subject".to_string(),
-            serde_json::Value::String(subject.to_string()),
-        );
-        map.insert(
-            "body".to_string(),
-            serde_json::Value::String(effective_text),
-        );
-        if let Some(html) = effective_html {
-            map.insert("html_body".to_string(), serde_json::Value::String(html));
-        }
-        if parsed_raw.pgp_encrypted {
-            map.insert("pgp_encrypted".to_string(), serde_json::Value::Bool(true));
-        }
-        if let Some(raw) = raw_rfc822 {
-            let scrubbed = strip_bcc_headers_from_raw_rfc822(raw);
+            map.insert("body".to_string(), serde_json::Value::String(String::new()));
+        } else {
             map.insert(
-                "raw_rfc822".to_string(),
-                serde_json::Value::String(BASE64_STANDARD.encode(&scrubbed)),
+                "message_id".to_string(),
+                serde_json::Value::String(effective_message_id),
             );
+            if let Some(ref irt) = parsed_raw.in_reply_to {
+                map.insert(
+                    "in_reply_to".to_string(),
+                    serde_json::Value::String(irt.clone()),
+                );
+            }
+            if let Some(ref refs) = parsed_raw.references {
+                map.insert(
+                    "references".to_string(),
+                    serde_json::Value::String(refs.clone()),
+                );
+            }
+            map.insert(
+                "subject".to_string(),
+                serde_json::Value::String(subject.to_string()),
+            );
+            map.insert(
+                "body".to_string(),
+                serde_json::Value::String(effective_text),
+            );
+            if let Some(html) = effective_html {
+                map.insert("html_body".to_string(), serde_json::Value::String(html));
+            }
+            if parsed_raw.pgp_encrypted {
+                map.insert("pgp_encrypted".to_string(), serde_json::Value::Bool(true));
+            }
+            if let Some(raw) = raw_rfc822 {
+                let scrubbed = strip_bcc_headers_from_raw_rfc822(raw);
+                map.insert(
+                    "raw_rfc822".to_string(),
+                    serde_json::Value::String(BASE64_STANDARD.encode(&scrubbed)),
+                );
+            }
         }
     }
 

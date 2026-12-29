@@ -514,6 +514,47 @@ impl ElektrineApiClient {
         })
     }
 
+    pub async fn fetch_outbound_seal_keys(
+        &self,
+        token: &str,
+        domain: Option<&str>,
+    ) -> Result<Vec<(String, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])>, String> {
+        let url = format!("{}/api/emails/outbound-seal-keys", self.base_url);
+        let mut req = self.http.get(&url).bearer_auth(token);
+        if let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.query(&[("domain", dom)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("outbound_seal_keys_network_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("outbound_seal_keys_http_{}", resp.status()));
+        }
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_outbound_seal_keys_json: {e}"))?;
+        let mut out = Vec::new();
+        if let Some(keys) = val.get("keys").and_then(|v| v.as_array()) {
+            for entry in keys {
+                let Some(key_id) = entry.get("key_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(xwing_b64) = entry.get("xwing_public_key").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if let Ok(raw) = BASE64_STANDARD.decode(xwing_b64.trim().as_bytes())
+                    && raw.len() == elektrine_core::XWING_PUBLIC_KEY_LEN
+                {
+                    let mut pk = [0u8; elektrine_core::XWING_PUBLIC_KEY_LEN];
+                    pk.copy_from_slice(&raw);
+                    out.push((key_id.trim().to_string(), pk));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn send_remote_email(
         &self,
         token: &str,
@@ -867,5 +908,112 @@ impl ElektrineApiClient {
         read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
             .await
             .map_err(|e| format!("invalid_jmap_json: {e}"))
+    }
+
+    pub async fn register_omr_key(
+        &self,
+        clue_public_key_b64: &str,
+        detection_key_b64: &str,
+        key_handle: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/monarch/omr/keys", self.base_url);
+        let mut body = serde_json::json!({
+            "clue_public_key_b64": clue_public_key_b64,
+            "detection_key_b64": detection_key_b64,
+        });
+        if let Some(h) = key_handle {
+            body["key_handle"] = serde_json::Value::String(h.to_string());
+        }
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("omr_register_network_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("omr_register_http_{}", resp.status()));
+        }
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_omr_register_json: {e}"))
+    }
+
+    pub async fn scan_omr_ghost_pool(
+        &self,
+        key_handle: &str,
+        epoch: u64,
+        max_pertinent: usize,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/monarch/omr/scan", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({
+                "key_handle": key_handle,
+                "epoch": epoch,
+                "max_pertinent": max_pertinent,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("omr_scan_network_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("omr_scan_http_{}", resp.status()));
+        }
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_omr_scan_json: {e}"))
+    }
+
+    pub async fn fetch_omr_cas_blob(&self, cas_id_hex: &str) -> Result<Vec<u8>, String> {
+        let url = format!(
+            "{}/api/monarch/omr/blobs/{}",
+            self.base_url,
+            encode_path_segment(cas_id_hex)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("omr_cas_blob_network_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("omr_cas_blob_http_{}", resp.status()));
+        }
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_omr_cas_blob_json: {e}"))?;
+        let ct_b64 = val
+            .get("ciphertext_b64")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing_omr_cas_ciphertext".to_string())?;
+        BASE64_STANDARD
+            .decode(ct_b64.trim())
+            .map_err(|_| "invalid_omr_cas_ciphertext_b64".to_string())
+    }
+
+    pub async fn set_mailbox_omr_clue_key(
+        &self,
+        token: &str,
+        clue_pk: Option<&[u8]>,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/emails/omr-clue-key", self.base_url);
+        let b64_opt = clue_pk.map(|b| BASE64_STANDARD.encode(b));
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "omr_clue_public_key_b64": b64_opt,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("omr_clue_key_network_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("omr_clue_key_http_{}", resp.status()));
+        }
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_omr_clue_key_json: {e}"))
     }
 }

@@ -263,7 +263,11 @@ pub async fn authenticate_remote_srp_bundle(
         }
         st.reset_sync_tracking();
         st.mailbox_keys_checked = false;
-        st.last_sync_status = "Authenticated via SRP-6a".to_string();
+        st.last_sync_status = if auth.opaque_kek.is_some() {
+            "Authenticated via PQ-OPAQUE".to_string()
+        } else {
+            "Authenticated via SRP-6a".to_string()
+        };
         st.last_sync_error = None;
     }
 

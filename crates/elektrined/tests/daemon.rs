@@ -6981,6 +6981,7 @@ async fn eld01_eld09_eld10_zk_dav_strict_non_downgradable_root_upload_predelete_
         algorithm: "AES-GCM".to_string(),
         iv: String::new(),
         ciphertext: String::new(),
+        ctx_tag: None,
     };
     sync_daemon_once(&vault_kms, &cfg_arc, &state_kms)
         .await

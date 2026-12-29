@@ -89,6 +89,10 @@ impl ElektrineApiClient {
     pub async fn fetch_opaque_server_xwing_pk_checked(
         &self,
     ) -> Result<Option<[u8; XWING_PUBLIC_KEY_LEN]>, String> {
+        Ok(self.fetch_opaque_params_checked().await?.server_xwing_pk)
+    }
+
+    async fn fetch_opaque_params_checked(&self) -> Result<OpaqueServerParams, String> {
         let url = format!("{}/api/auth/opaque/params", self.base_url);
         let pinned_pk = self.load_pinned_pq_opaque_pk()?;
 
@@ -101,7 +105,7 @@ impl ElektrineApiClient {
                         "pq_opaque_downgrade_blocked: network error fetching {url} after PQ key was previously observed: {e}"
                     ));
                 }
-                return Ok(None);
+                return Ok(OpaqueServerParams::default());
             }
         };
 
@@ -117,7 +121,7 @@ impl ElektrineApiClient {
                         .to_string(),
                 );
             }
-            return Ok(None);
+            return Ok(OpaqueServerParams::default());
         }
 
         if !status.is_success() {
@@ -131,7 +135,7 @@ impl ElektrineApiClient {
                     status.as_u16()
                 ));
             }
-            return Ok(None);
+            return Ok(OpaqueServerParams::default());
         }
 
         let val = match read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
@@ -145,9 +149,19 @@ impl ElektrineApiClient {
                         "pq_opaque_downgrade_blocked: invalid PQ-OPAQUE params JSON after PQ key was previously observed: {e}"
                     ));
                 }
-                return Ok(None);
+                return Ok(OpaqueServerParams::default());
             }
         };
+
+        let monarch_email_domain = val
+            .get("monarch_email_domain")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let blind_login = val
+            .get("blind_login")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let Some(pk_b64) = val
             .get("server_xwing_pk")
@@ -164,7 +178,11 @@ impl ElektrineApiClient {
                         .to_string(),
                 );
             }
-            return Ok(None);
+            return Ok(OpaqueServerParams {
+                server_xwing_pk: None,
+                monarch_email_domain,
+                blind_login,
+            });
         };
 
         let raw = match BASE64_STANDARD.decode(pk_b64) {
@@ -177,7 +195,11 @@ impl ElektrineApiClient {
                             .to_string(),
                     );
                 }
-                return Ok(None);
+                return Ok(OpaqueServerParams {
+                    server_xwing_pk: None,
+                    monarch_email_domain,
+                    blind_login,
+                });
             }
         };
 
@@ -193,7 +215,11 @@ impl ElektrineApiClient {
                             .to_string(),
                     );
                 }
-                return Ok(None);
+                return Ok(OpaqueServerParams {
+                    server_xwing_pk: None,
+                    monarch_email_domain,
+                    blind_login,
+                });
             }
         };
 
@@ -208,13 +234,180 @@ impl ElektrineApiClient {
                     self.base_url
                 ));
             }
-            return Ok(Some(pk));
+            return Ok(OpaqueServerParams {
+                server_xwing_pk: Some(pk),
+                monarch_email_domain,
+                blind_login,
+            });
         }
 
         self.store_pinned_pq_opaque_pk(&pk).map_err(|e| {
             format!("pq_opaque_pin_persist_failed: failed to persist observed PQ-OPAQUE key: {e}")
         })?;
-        Ok(Some(pk))
+        Ok(OpaqueServerParams {
+            server_xwing_pk: Some(pk),
+            monarch_email_domain,
+            blind_login,
+        })
+    }
+
+    async fn monarch_blind_lookup(
+        &self,
+        local_username: &str,
+    ) -> Result<(String, Option<String>), String> {
+        let (blinded_pt, blind_le) = r255_client_blind_input("username", local_username.as_bytes())
+            .map_err(|e| format!("monarch_blind_failed: {e}"))?;
+        let url = format!("{}/api/auth/monarch/blind", self.base_url);
+        let body = serde_json::json!({
+            "blinded_point": BASE64_STANDARD.encode(blinded_pt)
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body =
+                read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+                    .await
+                    .ok();
+            return Err(format_srp_http_error(
+                "monarch_blind",
+                status,
+                err_body.as_ref(),
+            ));
+        }
+
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_monarch_blind_json: {e}"))?;
+
+        let eval_b64 = val
+            .get("evaluated_point")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing_evaluated_point".to_string())?;
+        let eval_bytes: [u8; R255_ELEMENT_LEN] = BASE64_STANDARD
+            .decode(eval_b64)
+            .map_err(|_| "invalid_evaluated_point_base64".to_string())?
+            .try_into()
+            .map_err(|_| "invalid_evaluated_point_length".to_string())?;
+        let unblinded = r255_client_unblind_point(&eval_bytes, &blind_le)
+            .map_err(|e| format!("monarch_unblind_failed: {e}"))?;
+        let token_b64 = BASE64_STANDARD.encode(unblinded);
+
+        let prev_token_b64 = match val
+            .get("previous_evaluated_point")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(prev_b64) => {
+                let prev_bytes: [u8; R255_ELEMENT_LEN] = BASE64_STANDARD
+                    .decode(prev_b64)
+                    .map_err(|_| "invalid_previous_evaluated_point_base64".to_string())?
+                    .try_into()
+                    .map_err(|_| "invalid_previous_evaluated_point_length".to_string())?;
+                let prev_unblinded = r255_client_unblind_point(&prev_bytes, &blind_le)
+                    .map_err(|e| format!("monarch_unblind_prev_failed: {e}"))?;
+                Some(BASE64_STANDARD.encode(prev_unblinded))
+            }
+            None => None,
+        };
+
+        Ok((token_b64, prev_token_b64))
+    }
+
+    async fn opaque_blind_challenge_raw(
+        &self,
+        identity_token_b64: &str,
+        prev_identity_token_b64: Option<&str>,
+        ke1_b64: &str,
+        pq_ct_b64: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/auth/opaque/challenge", self.base_url);
+        let mut body = serde_json::json!({
+            "identity_token": identity_token_b64,
+            "ke1": ke1_b64
+        });
+        if let Some(prev) = prev_identity_token_b64 {
+            body["previous_identity_token"] = serde_json::Value::String(prev.to_string());
+        }
+        if let Some(pq_ct) = pq_ct_b64 {
+            body["pq_ct"] = serde_json::Value::String(pq_ct.to_string());
+        }
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body =
+                read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+                    .await
+                    .ok();
+            return Err(format_srp_http_error(
+                "opaque_challenge",
+                status,
+                err_body.as_ref(),
+            ));
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_challenge_json: {e}"))
+    }
+
+    async fn opaque_verify_blind(
+        &self,
+        identity_token_b64: &str,
+        challenge_id: &str,
+        ke3_b64: &str,
+        two_factor_code: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/auth/opaque/verify", self.base_url);
+        let mut body = serde_json::json!({
+            "identity_token": identity_token_b64,
+            "challenge_id": challenge_id,
+            "ke3": ke3_b64
+        });
+        if let Some(code) = two_factor_code.map(str::trim).filter(|s| !s.is_empty()) {
+            body["two_factor_code"] = serde_json::Value::String(code.to_string());
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body =
+                read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+                    .await
+                    .ok();
+            return Err(format_srp_http_error(
+                "opaque_verify",
+                status,
+                err_body.as_ref(),
+            ));
+        }
+
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_verify_json: {e}"))
     }
 
     pub async fn srp_challenge(&self, username: &str) -> Result<SrpChallengeResponse, String> {
@@ -696,18 +889,42 @@ impl ElektrineApiClient {
         password: &str,
         opts: SrpAuthOptions<'_>,
     ) -> Result<RemoteSrpAuth, String> {
-        let server_xwing_pk = self.fetch_opaque_server_xwing_pk_checked().await?;
-        let opaque_start = opaque_login_start(password.as_bytes(), server_xwing_pk.as_ref())
-            .map_err(|e| format!("opaque_start_failed: {e}"))?;
+        let opaque_params = self.fetch_opaque_params_checked().await?;
+        let opaque_start =
+            opaque_login_start(password.as_bytes(), opaque_params.server_xwing_pk.as_ref())
+                .map_err(|e| format!("opaque_start_failed: {e}"))?;
         let ke1_b64 = BASE64_STANDARD.encode(opaque_start.ke1);
         let pq_ct_b64 = opaque_start
             .pq_ct
             .as_ref()
             .map(|ct| BASE64_STANDARD.encode(ct));
 
-        let raw_challenge = self
-            .srp_or_opaque_challenge_raw(username, Some(&ke1_b64), pq_ct_b64.as_deref())
-            .await?;
+        let monarch_local = if opaque_params.blind_login {
+            opaque_params
+                .monarch_email_domain
+                .as_deref()
+                .and_then(|d| extract_monarch_local_username(username, d))
+        } else {
+            None
+        };
+
+        let (blind_identity_token, raw_challenge) = if let Some(local) = monarch_local {
+            let (id_tok, prev_id_tok) = self.monarch_blind_lookup(&local).await?;
+            let raw = self
+                .opaque_blind_challenge_raw(
+                    &id_tok,
+                    prev_id_tok.as_deref(),
+                    &ke1_b64,
+                    pq_ct_b64.as_deref(),
+                )
+                .await?;
+            (Some(id_tok), raw)
+        } else {
+            let raw = self
+                .srp_or_opaque_challenge_raw(username, Some(&ke1_b64), pq_ct_b64.as_deref())
+                .await?;
+            (None, raw)
+        };
 
         if raw_challenge
             .get("mode")
@@ -733,9 +950,13 @@ impl ElektrineApiClient {
             let ke3_b64 = BASE64_STANDARD.encode(finished.ke3);
             let opaque_kek = Zeroizing::new(finished.kek);
 
-            let verify_json = self
-                .opaque_verify_with_user(username, challenge_id, &ke3_b64, opts.two_factor_code)
-                .await?;
+            let verify_json = if let Some(ref id_tok) = blind_identity_token {
+                self.opaque_verify_blind(id_tok, challenge_id, &ke3_b64, opts.two_factor_code)
+                    .await?
+            } else {
+                self.opaque_verify_with_user(username, challenge_id, &ke3_b64, opts.two_factor_code)
+                    .await?
+            };
 
             let token = Zeroizing::new(
                 verify_json["token"]
@@ -864,9 +1085,14 @@ impl ElektrineApiClient {
 
         let a_hex = encode_hex_lower(&i2osp(&session.a_pub, N_LEN));
         let m1_hex = encode_hex_lower(&m1_bytes);
+        let verify_username = if blind_identity_token.is_some() {
+            ""
+        } else {
+            username
+        };
         let verify_json = self
             .srp_verify_with_user(
-                username,
+                verify_username,
                 &challenge.challenge_id,
                 &a_hex,
                 &m1_hex,
@@ -1340,4 +1566,31 @@ pub(super) fn verify_kt_proof_response(
         position,
         leaf_timestamp_ms,
     })
+}
+
+#[derive(Debug, Clone, Default)]
+struct OpaqueServerParams {
+    server_xwing_pk: Option<[u8; XWING_PUBLIC_KEY_LEN]>,
+    monarch_email_domain: Option<String>,
+    blind_login: bool,
+}
+
+fn extract_monarch_local_username(raw_identifier: &str, monarch_domain: &str) -> Option<String> {
+    let trimmed = raw_identifier.trim();
+    let domain_expected = monarch_domain.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || domain_expected.is_empty() {
+        return None;
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    if domain.contains('@') || !domain.eq_ignore_ascii_case(&domain_expected) {
+        return None;
+    }
+    let canonical_local = local.trim().to_ascii_lowercase();
+    if canonical_local.is_empty()
+        || canonical_local.len() > 64
+        || canonical_local.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(canonical_local)
 }

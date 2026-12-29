@@ -10,7 +10,8 @@ use core::sync::atomic::{Ordering, compiler_fence};
 use elektrine_core::{
     BodyBlob, CoreError, HeaderBlob, HybridPublicKeyBundle, HybridSecretKeyBundle, KeyEpoch,
     MasterVaultKey, seal_body_blob_hybrid, seal_header_blob_hybrid, unseal_body_blob_hybrid,
-    unseal_header_blob_hybrid, unseal_mailbox_hybrid_v4, unseal_mailbox_hybrid_v4_with_raw_keys,
+    unseal_header_blob_hybrid, unseal_mailbox_hybrid_v4_with_ctx,
+    unseal_mailbox_hybrid_v4_with_raw_keys_and_ctx,
     unseal_mailbox_rsa_v2, zeroize_with_fence,
 };
 use rsa::PrivateKey as RsaPrivateKey;

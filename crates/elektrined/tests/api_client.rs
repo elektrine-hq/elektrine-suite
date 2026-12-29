@@ -1285,3 +1285,203 @@ async fn fetch_remote_emails_retries_without_inline_payloads_on_oversized_respon
     let detail = client.get_remote_email("tok", "msg-large-1").await.unwrap();
     assert_eq!(detail["email"]["id"], "msg-large-1");
 }
+
+#[tokio::test]
+async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
+    use elektrine_core::{
+        MLKEM768_EK_LEN, R255_ELEMENT_LEN, RistrettoOracleNodeKey, XWING_PUBLIC_KEY_LEN,
+        r255_hash_to_point,
+    };
+
+    let oracle = Arc::new(RistrettoOracleNodeKey::from_secret_seed(
+        b"elektrined-blind-login-test-seed",
+        1,
+    ));
+    let expected_point = r255_hash_to_point("username", b"secretmonarch")
+        .compress()
+        .to_bytes();
+    let expected_token_b64 = BASE64_STANDARD.encode(oracle.evaluate(&expected_point).unwrap());
+    // Valid ML-KEM-768 EK (all 12-bit coeffs < 3329) + Curve25519 basepoint X25519 pubkey.
+    let mut xwing_pk = [0u8; XWING_PUBLIC_KEY_LEN];
+    xwing_pk[..MLKEM768_EK_LEN].fill(0x01);
+    xwing_pk[MLKEM768_EK_LEN] = 0x09;
+    let xwing_pk_b64 = BASE64_STANDARD.encode(xwing_pk);
+
+    let password = "MonarchBlindPassword2026!";
+    let mut salt = [0u8; 16];
+    elektrined::crypto::b64::fill_csprng(&mut salt);
+    let n = get_rfc_n();
+    let account_key = derive_account_key(password, &salt).unwrap();
+    let srp_secret = derive_srp_secret(&account_key);
+    let x = srp_x("monarch", &srp_secret, &salt);
+    let verifier = srp_verifier(&x, &n);
+    let mut b_bytes = [0u8; 32];
+    elektrined::crypto::b64::fill_csprng(&mut b_bytes);
+    let b_secret = BigUint::from_bytes_be(&b_bytes);
+
+    let captured_bodies = Arc::new(RwLock::new(Vec::<String>::new()));
+    let captured_for_blind = Arc::clone(&captured_bodies);
+    let captured_for_challenge = Arc::clone(&captured_bodies);
+    let captured_for_verify = Arc::clone(&captured_bodies);
+    let oracle_for_blind = Arc::clone(&oracle);
+    let expected_tok_for_challenge = expected_token_b64.clone();
+    let verifier_for_challenge = verifier.clone();
+    let b_secret_for_challenge = b_secret.clone();
+    let verifier_for_verify = verifier.clone();
+    let b_secret_for_verify = b_secret.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/auth/opaque/params",
+            get(move || {
+                let pk_b64 = xwing_pk_b64.clone();
+                async move {
+                    Json(json!({
+                        "version": 2,
+                        "pq_ake": "xwing",
+                        "require_pq": true,
+                        "server_xwing_pk": pk_b64,
+                        "monarch_email_domain": "murderkube.com",
+                        "blind_login": true
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/auth/monarch/blind",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_for_blind);
+                let oracle = Arc::clone(&oracle_for_blind);
+                async move {
+                    captured.write().await.push(payload.to_string());
+                    let b_b64 = payload["blinded_point"].as_str().unwrap();
+                    let b_bytes: [u8; R255_ELEMENT_LEN] = BASE64_STANDARD
+                        .decode(b_b64)
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    let eval = oracle.evaluate(&b_bytes).unwrap();
+                    Json(json!({
+                        "evaluated_point": BASE64_STANDARD.encode(eval)
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/auth/opaque/challenge",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_for_challenge);
+                let expected_tok = expected_tok_for_challenge.clone();
+                let verifier = verifier_for_challenge.clone();
+                let b_secret = b_secret_for_challenge.clone();
+                async move {
+                    captured.write().await.push(payload.to_string());
+                    assert!(
+                        payload.get("username").is_none(),
+                        "blind challenge must not include plaintext username"
+                    );
+                    assert_eq!(
+                        payload["identity_token"].as_str(),
+                        Some(expected_tok.as_str()),
+                        "unblinded identity_token must match oracle evaluation of canonical username"
+                    );
+                    assert!(payload["ke1"].as_str().is_some_and(|s| !s.is_empty()));
+                    assert!(payload["pq_ct"].as_str().is_some_and(|s| !s.is_empty()));
+
+                    let n_ref = get_rfc_n();
+                    let k = srp_k(&n_ref);
+                    let gb = BigUint::from(G).modpow(&b_secret, &n_ref);
+                    let b_pub = (&k * &verifier + gb) % &n_ref;
+                    let b_hex: String = b_pub
+                        .to_bytes_be()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    Json(json!({
+                        "mode": "srp",
+                        "challenge_id": "blind-chall-1",
+                        "salt": BASE64_STANDARD.encode(salt),
+                        "B": b_hex,
+                        "identity": "monarch",
+                        "version": 3
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/auth/srp/verify",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_for_verify);
+                let verifier = verifier_for_verify.clone();
+                let b_secret = b_secret_for_verify.clone();
+                async move {
+                    captured.write().await.push(payload.to_string());
+                    assert_eq!(
+                        payload["username"].as_str(),
+                        Some(""),
+                        "blind SRP fallback verify must omit plaintext username"
+                    );
+                    let a_hex = payload["A"].as_str().unwrap_or("");
+                    let a_bytes: Vec<u8> = (0..a_hex.len())
+                        .step_by(2)
+                        .filter_map(|i| u8::from_str_radix(&a_hex[i..i + 2], 16).ok())
+                        .collect();
+                    let a_pub = BigUint::from_bytes_be(&a_bytes);
+                    let n_ref = get_rfc_n();
+                    let k = srp_k(&n_ref);
+                    let gb = BigUint::from(G).modpow(&b_secret, &n_ref);
+                    let b_pub = (&k * &verifier + gb) % &n_ref;
+                    let u = srp_u(&a_pub, &b_pub);
+                    let vu = verifier.modpow(&u, &n_ref);
+                    let s_val = ((&a_pub * vu) % &n_ref).modpow(&b_secret, &n_ref);
+                    let k_digest = Sha256::digest(i2osp(&s_val, 512));
+                    let mut k_sess = [0u8; 32];
+                    k_sess.copy_from_slice(&k_digest);
+                    let expected_m1 =
+                        srp_m1("monarch", &salt, &a_pub, &b_pub, &k_sess, &n_ref);
+                    let m2_bytes = srp_m2(&a_pub, &expected_m1, &k_sess);
+                    let m2_hex: String = m2_bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    Json(json!({
+                        "token": "blind-monarch-session-token",
+                        "token_type": "api",
+                        "M2": m2_hex,
+                        "user": {
+                            "id": 5000000001u64,
+                            "username": "monarch",
+                            "monarch_mode": true,
+                            "primary_domain": "murderkube.com"
+                        }
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = ElektrineApiClient::new(&base_url);
+    let auth = client
+        .authenticate_srp(
+            "SecretMonarch@MurderKube.com",
+            password,
+            None,
+            "elektrine.com/kt/v1",
+        )
+        .await
+        .expect("blind Monarch login should succeed");
+
+    assert_eq!(auth.token, "blind-monarch-session-token");
+    assert_eq!(auth.user_id, Some(5_000_000_001));
+
+    let bodies = captured_bodies.read().await;
+    assert_eq!(bodies.len(), 3, "expected blind + challenge + verify calls");
+    for body in bodies.iter() {
+        assert!(
+            !body.to_ascii_lowercase().contains("secretmonarch"),
+            "plaintext Monarch username leaked over HTTP: {body}"
+        );
+    }
+}

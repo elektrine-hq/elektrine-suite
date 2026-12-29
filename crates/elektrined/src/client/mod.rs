@@ -13,7 +13,10 @@ use crate::crypto::kt::{
 use crate::crypto::pairing::SealedBrowserPayload;
 use crate::crypto::srp::{N_LEN, SrpClientSession, get_legacy_n, get_rfc_n, i2osp, srp_m2};
 use crate::crypto::vault::{WrappedDek, unwrap_mdk};
-use elektrine_core::{XWING_PUBLIC_KEY_LEN, opaque_login_finish, opaque_login_start};
+use elektrine_core::{
+    R255_ELEMENT_LEN, XWING_PUBLIC_KEY_LEN, opaque_login_finish, opaque_login_start,
+    r255_client_blind_input, r255_client_unblind_point,
+};
 use num_bigint::BigUint;
 use reqwest::Client;
 use rustls::client::WebPkiServerVerifier;
