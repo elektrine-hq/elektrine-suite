@@ -903,6 +903,38 @@ impl ElektrineApiClient {
             .map_err(|e| format!("invalid_omr_register_json: {e}"))
     }
 
+    pub async fn fetch_omr_ghost_pool_epochs(
+        &self,
+        since: Option<u64>,
+    ) -> Result<(u64, Vec<u64>), String> {
+        let url = match since {
+            Some(s) => format!("{}/api/monarch/omr/epochs?since={s}", self.base_url),
+            None => format!("{}/api/monarch/omr/epochs", self.base_url),
+        };
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("omr_epochs_network_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("omr_epochs_http_{}", resp.status()));
+        }
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_omr_epochs_json: {e}"))?;
+        let current_epoch = val
+            .get("current_epoch")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let epochs = val
+            .get("epochs")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+            .unwrap_or_default();
+        Ok((current_epoch, epochs))
+    }
+
     pub async fn scan_omr_ghost_pool(
         &self,
         key_handle: &str,

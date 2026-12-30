@@ -154,6 +154,9 @@ pub struct DaemonSyncState {
     pub omr_ghost_pool_enabled: bool,
     pub omr_key_registered: bool,
     pub last_omr_scan_at: Option<Instant>,
+    pub last_omr_scanned_epoch: Option<u64>,
+    pub omr_key_handle: Option<String>,
+    pub vault_path: std::path::PathBuf,
 }
 
 impl Drop for DaemonSyncState {
@@ -215,6 +218,7 @@ impl DaemonSyncState {
                 }
             };
         let initial_sync_error = initial_pins_error.or(kt_load_err);
+        let persisted_omr = crate::keychain::load_daemon_omr_state(&cfg.vault_path);
         Self {
             csrf_token: generate_csrf_token(),
             auth_token: None,
@@ -286,6 +290,9 @@ impl DaemonSyncState {
             omr_ghost_pool_enabled: false,
             omr_key_registered: false,
             last_omr_scan_at: None,
+            last_omr_scanned_epoch: persisted_omr.as_ref().and_then(|s| s.last_scanned_epoch),
+            omr_key_handle: persisted_omr.and_then(|s| s.key_handle),
+            vault_path: cfg.vault_path.clone(),
         }
     }
 

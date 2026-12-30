@@ -7,6 +7,7 @@ use elektrine_core::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const OMR_SCAN_MIN_INTERVAL: Duration = Duration::from_secs(60);
+const OMR_DEFAULT_LOOKBACK_HOURS: u64 = 30 * 24;
 
 fn current_omr_epoch() -> u64 {
     SystemTime::now()
@@ -90,12 +91,19 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
         return 0;
     };
 
-    let (enabled, already_registered, recently_scanned) = {
+    let (enabled, already_registered, recently_scanned, saved_epoch, saved_handle, vault_path) = {
         let st = state.read().await;
         let recent = st
             .last_omr_scan_at
             .is_some_and(|t| t.elapsed() < OMR_SCAN_MIN_INTERVAL);
-        (st.omr_ghost_pool_enabled, st.omr_key_registered, recent)
+        (
+            st.omr_ghost_pool_enabled,
+            st.omr_key_registered,
+            recent,
+            st.last_omr_scanned_epoch,
+            st.omr_key_handle.clone(),
+            st.vault_path.clone(),
+        )
     };
     if !enabled || (!force && recently_scanned) {
         return 0;
@@ -119,7 +127,22 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
     }
 
     let now_epoch = current_omr_epoch();
-    let epochs = [now_epoch, now_epoch.saturating_sub(1)];
+    let effective_saved = if saved_handle.as_deref() == Some(key_handle.as_str()) {
+        saved_epoch
+    } else {
+        None
+    };
+    let since_epoch = effective_saved
+        .map(|e| e.saturating_sub(1))
+        .unwrap_or_else(|| now_epoch.saturating_sub(OMR_DEFAULT_LOOKBACK_HOURS));
+
+    let (server_current_epoch, epochs) = match api_client
+        .fetch_omr_ghost_pool_epochs(Some(since_epoch))
+        .await
+    {
+        Ok((cur, list)) => (if cur > 0 { cur } else { now_epoch }, list),
+        Err(_) => (now_epoch, vec![now_epoch.saturating_sub(1), now_epoch]),
+    };
     let mut imported = 0usize;
 
     for epoch in epochs {
@@ -163,16 +186,37 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
                 .or_else(|| inner_json.get("envelope"))
                 .unwrap_or(&inner_json);
 
-            let decrypted_json = if let Some(plain_bytes) = try_decrypt_remote_mail_envelope(
+            let preferred_kind = envelope_val
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("message");
+
+            let plain_opt = match try_decrypt_remote_mail_envelope(
                 vault,
                 Some(sk),
                 user_id,
                 &local_id,
                 envelope_val,
-                "body",
+                preferred_kind,
             )
             .await
             {
+                Some(bytes) => Some(bytes),
+                None if preferred_kind != "body" => {
+                    try_decrypt_remote_mail_envelope(
+                        vault,
+                        Some(sk),
+                        user_id,
+                        &local_id,
+                        envelope_val,
+                        "body",
+                    )
+                    .await
+                }
+                None => None,
+            };
+
+            let decrypted_json = if let Some(plain_bytes) = plain_opt {
                 serde_json::from_slice::<serde_json::Value>(&plain_bytes).unwrap_or(inner_json)
             } else {
                 inner_json
@@ -233,6 +277,22 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
         }
     }
 
-    state.write().await.last_omr_scan_at = Some(Instant::now());
+    let next_epoch = effective_saved
+        .unwrap_or(0)
+        .max(server_current_epoch)
+        .max(now_epoch);
+    {
+        let mut st = state.write().await;
+        st.last_omr_scan_at = Some(Instant::now());
+        st.last_omr_scanned_epoch = Some(next_epoch);
+        st.omr_key_handle = Some(key_handle.clone());
+    }
+    let _ = crate::keychain::save_daemon_omr_state(
+        &vault_path,
+        &crate::keychain::PersistedOmrState {
+            key_handle: Some(key_handle),
+            last_scanned_epoch: Some(next_epoch),
+        },
+    );
     imported
 }

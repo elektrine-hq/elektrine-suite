@@ -317,6 +317,30 @@ fn kt_state_file_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join("kt_state.json")
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedOmrState {
+    #[serde(default)]
+    pub key_handle: Option<String>,
+    #[serde(default)]
+    pub last_scanned_epoch: Option<u64>,
+}
+
+fn omr_state_file_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("omr_state.json")
+}
+
+pub fn save_daemon_omr_state(vault_dir: &Path, state: &PersistedOmrState) -> Result<(), String> {
+    ensure_secure_dir(vault_dir)?;
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("Failed to serialize OMR Ghost Pool state: {e}"))?;
+    write_owner_only_file(&omr_state_file_path(vault_dir), &bytes)
+}
+
+pub fn load_daemon_omr_state(vault_dir: &Path) -> Option<PersistedOmrState> {
+    let raw = read_owner_file(&omr_state_file_path(vault_dir)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
 pub fn save_daemon_kt_state(vault_dir: &Path, state: &PersistedKtState) -> Result<(), String> {
     ensure_secure_dir(vault_dir)?;
     let bytes = serde_json::to_vec_pretty(state)
