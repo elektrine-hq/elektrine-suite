@@ -1,8 +1,9 @@
 use super::loop_sync::try_decrypt_remote_mail_envelope;
 use super::*;
 use elektrine_core::{
-    BfvCiphertext, OmrCasPointer, OmrScanDigest, derive_omr_seed_and_handle,
-    omr_client_decode, omr_keygen_from_seed, open_ghost_inbound_cas_envelope,
+    BfvCiphertext, OmrCasPointer, OmrScanDigest, derive_omr_key_handle,
+    derive_omr_seed_and_handle, omr_client_decode, omr_keygen_from_seed,
+    open_ghost_inbound_cas_envelope,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -109,14 +110,18 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
         return 0;
     }
 
-    let (seed, key_handle) = derive_omr_seed_and_handle(&sk.email_key);
-    let Ok((omr_sk, clue_pk, det_key)) = omr_keygen_from_seed(&seed) else {
+    let (mut seed, _legacy_handle) = derive_omr_seed_and_handle(&sk.email_key);
+    let keygen_res = omr_keygen_from_seed(&seed);
+    elektrine_core::zeroize_with_fence(&mut seed);
+    let Ok((omr_sk, clue_pk, det_key)) = keygen_res else {
         return 0;
     };
+    let det_bytes = det_key.to_bytes();
+    let key_handle = derive_omr_key_handle(&det_bytes);
 
     if !already_registered {
         let clue_b64 = BASE64_STANDARD.encode(clue_pk.to_bytes());
-        let det_b64 = BASE64_STANDARD.encode(det_key.to_bytes());
+        let det_b64 = BASE64_STANDARD.encode(&det_bytes);
         if api_client
             .register_omr_key(&clue_b64, &det_b64, Some(&key_handle))
             .await
@@ -182,7 +187,8 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
             };
 
             let envelope_val = inner_json
-                .get("client_envelope")
+                .get("client_encrypted_payload")
+                .or_else(|| inner_json.get("client_envelope"))
                 .or_else(|| inner_json.get("envelope"))
                 .unwrap_or(&inner_json);
 
@@ -216,10 +222,13 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
                 None => None,
             };
 
-            let decrypted_json = if let Some(plain_bytes) = plain_opt {
-                serde_json::from_slice::<serde_json::Value>(&plain_bytes).unwrap_or(inner_json)
-            } else {
-                inner_json
+            // C-4: Never import unencrypted plaintext JSON from Ghost Pool CAS blobs.
+            let Some(plain_bytes) = plain_opt else {
+                continue;
+            };
+            let Ok(decrypted_json) = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+            else {
+                continue;
             };
 
             let from_addr = decrypted_json

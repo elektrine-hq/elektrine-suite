@@ -5,8 +5,10 @@ use aes_gcm::{
 };
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const KEYCHAIN_SERVICE: &str = "com.elektrine.elektrined";
@@ -259,29 +261,254 @@ fn dpop_key_file_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join("dpop_ed25519.key")
 }
 
+fn dpop_dpapi_file_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("dpop_ed25519.dpapi")
+}
+
+fn dpop_keychain_account(vault_dir: &Path) -> String {
+    format!("{}-dpop-ed25519", keychain_account_for_vault(vault_dir))
+}
+
+fn decode_dpop_seed(raw: &[u8]) -> Result<[u8; 32], String> {
+    let trimmed = std::str::from_utf8(raw)
+        .map_err(|_| "Corrupted DPoP key material (non-UTF8)".to_string())?
+        .trim();
+    let decoded = Zeroizing::new(
+        BASE64_STANDARD
+            .decode(trimmed)
+            .map_err(|e| format!("Corrupted DPoP key base64: {e}"))?,
+    );
+    let seed: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| "Corrupted DPoP key length (expected 32 bytes)".to_string())?;
+    Ok(seed)
+}
+
+fn load_dpop_seed_from_os_keychain(vault_dir: &Path) -> Option<[u8; 32]> {
+    let _account = dpop_keychain_account(vault_dir);
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut raw) = macos_load_generic_password(&_account) {
+            let res = decode_dpop_seed(&raw).ok();
+            raw.zeroize();
+            return res;
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(mut raw) = linux_secret_tool_lookup(&_account) {
+            let res = decode_dpop_seed(&raw).ok();
+            raw.zeroize();
+            return res;
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let dpapi_path = dpop_dpapi_file_path(vault_dir);
+        if let Ok(b64_bytes) = read_owner_file(&dpapi_path)
+            && let Ok(b64) = String::from_utf8(b64_bytes)
+            && let Ok(mut raw) = windows_dpapi_unprotect(b64.trim())
+        {
+            let res: Option<[u8; 32]> = raw.as_slice().try_into().ok();
+            raw.zeroize();
+            return res;
+        }
+        None
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn store_dpop_seed_in_os_keychain(vault_dir: &Path, seed: &[u8; 32]) -> Result<(), String> {
+    let _account = dpop_keychain_account(vault_dir);
+    let mut encoded = Zeroizing::new(BASE64_STANDARD.encode(seed));
+
+    #[cfg(target_os = "macos")]
+    {
+        let res = macos_store_generic_password(&_account, &encoded);
+        encoded.zeroize();
+        res
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let res = linux_secret_tool_store(&_account, &encoded);
+        encoded.zeroize();
+        res
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        encoded.zeroize();
+        ensure_secure_dir(vault_dir)?;
+        let wrapped = windows_dpapi_protect(seed)?;
+        write_owner_only_file(&dpop_dpapi_file_path(vault_dir), wrapped.as_bytes())
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        encoded.zeroize();
+        Err("OS keychain is unavailable on this platform".to_string())
+    }
+}
+
+fn delete_os_dpop_keychain_entry(vault_dir: &Path) {
+    if std::env::var("ELEKTRINE_KEYCHAIN_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("file") || v.eq_ignore_ascii_case("disabled"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let _account = dpop_keychain_account(vault_dir);
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-a",
+                &_account,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(bin) = resolve_secret_tool_bin() {
+            let _ = std::process::Command::new(bin)
+                .args(["clear", "service", KEYCHAIN_SERVICE, "account", &_account])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn dpop_key_mem_cache() -> &'static Mutex<HashMap<PathBuf, crate::crypto::dpop::DpopKey>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, crate::crypto::dpop::DpopKey>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn load_or_create_dpop_key(vault_dir: &Path) -> Result<crate::crypto::dpop::DpopKey, String> {
+    if let Ok(cache) = dpop_key_mem_cache().lock()
+        && let Some(cached) = cache.get(vault_dir)
+    {
+        return Ok(cached.clone());
+    }
+    let backend = std::env::var("ELEKTRINE_KEYCHAIN_BACKEND").ok();
+    let key = load_or_create_dpop_key_with_policy(
+        vault_dir,
+        backend.as_deref(),
+        insecure_file_keystore_opted_in(),
+    )?;
+    if let Ok(mut cache) = dpop_key_mem_cache().lock() {
+        cache.insert(vault_dir.to_path_buf(), key.clone());
+    }
+    Ok(key)
+}
+
+fn load_or_create_dpop_key_with_policy(
+    vault_dir: &Path,
+    backend_override: Option<&str>,
+    allow_insecure_file: bool,
+) -> Result<crate::crypto::dpop::DpopKey, String> {
     let path = dpop_key_file_path(vault_dir);
-    match read_owner_file(&path) {
-        Ok(raw) => {
-            let trimmed = String::from_utf8(raw)
-                .map_err(|_| "Corrupted DPoP key file (non-UTF8)".to_string())?;
-            let decoded = Zeroizing::new(
-                BASE64_STANDARD
-                    .decode(trimmed.trim())
-                    .map_err(|e| format!("Corrupted DPoP key base64: {e}"))?,
+    let force_file_or_disabled = backend_override
+        .map(|v| v.eq_ignore_ascii_case("file") || v.eq_ignore_ascii_case("disabled"))
+        .unwrap_or(false);
+
+    if !force_file_or_disabled {
+        if let Some(mut seed) = load_dpop_seed_from_os_keychain(vault_dir) {
+            let key = crate::crypto::dpop::DpopKey::from_seed(seed);
+            seed.zeroize();
+            // Scrub any legacy plaintext file once OS keychain holds the key.
+            scrub_and_remove_file(&path);
+            return Ok(key);
+        }
+
+        // Migrate an existing legacy plaintext DPoP key into OS keychain when possible.
+        if let Ok(mut raw) = read_owner_file(&path) {
+            let seed_res = decode_dpop_seed(&raw);
+            raw.zeroize();
+            let mut seed = seed_res?;
+            if store_dpop_seed_in_os_keychain(vault_dir, &seed).is_ok() {
+                let key = crate::crypto::dpop::DpopKey::from_seed(seed);
+                seed.zeroize();
+                scrub_and_remove_file(&path);
+                return Ok(key);
+            }
+            if allow_insecure_file {
+                let key = crate::crypto::dpop::DpopKey::from_seed(seed);
+                seed.zeroize();
+                return Ok(key);
+            }
+            seed.zeroize();
+            return Err(
+                "OS keychain is unavailable; refusing to use plaintext dpop_ed25519.key without ELEKTRINED_INSECURE_FILE_KEYSTORE=1"
+                    .to_string(),
             );
-            let seed: [u8; 32] = decoded
-                .as_slice()
-                .try_into()
-                .map_err(|_| "Corrupted DPoP key length (expected 32 bytes)".to_string())?;
-            Ok(crate::crypto::dpop::DpopKey::from_seed(seed))
+        }
+
+        let key = crate::crypto::dpop::DpopKey::generate();
+        let mut seed = key.seed_bytes();
+        if store_dpop_seed_in_os_keychain(vault_dir, &seed).is_ok() {
+            seed.zeroize();
+            return Ok(key);
+        }
+        seed.zeroize();
+
+        if !allow_insecure_file {
+            return Err(
+                "OS keychain is unavailable; refusing to store plaintext dpop_ed25519.key on disk (install libsecret/Keychain or set ELEKTRINED_INSECURE_FILE_KEYSTORE=1)"
+                    .to_string(),
+            );
+        }
+
+        ensure_secure_dir(vault_dir)?;
+        let mut encoded = Zeroizing::new(BASE64_STANDARD.encode(key.seed_bytes()));
+        let res = write_owner_only_file(&path, encoded.as_bytes());
+        encoded.zeroize();
+        res?;
+        return Ok(key);
+    }
+
+    if !allow_insecure_file {
+        return Err(
+            "Refusing plaintext dpop_ed25519.key storage without ELEKTRINED_INSECURE_FILE_KEYSTORE=1"
+                .to_string(),
+        );
+    }
+
+    match read_owner_file(&path) {
+        Ok(mut raw) => {
+            let seed_res = decode_dpop_seed(&raw);
+            raw.zeroize();
+            let mut seed = seed_res?;
+            let key = crate::crypto::dpop::DpopKey::from_seed(seed);
+            seed.zeroize();
+            Ok(key)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             ensure_secure_dir(vault_dir)?;
             let key = crate::crypto::dpop::DpopKey::generate();
             let mut encoded = Zeroizing::new(BASE64_STANDARD.encode(key.seed_bytes()));
-            write_owner_only_file(&path, encoded.as_bytes())?;
+            let res = write_owner_only_file(&path, encoded.as_bytes());
             encoded.zeroize();
+            res?;
             Ok(key)
         }
         Err(e) => Err(format!("Failed to read DPoP key file: {e}")),
@@ -604,7 +831,17 @@ pub fn clear_daemon_session(vault_dir: &Path) -> Result<(), String> {
     let key_path = fallback_key_file_path(vault_dir);
     scrub_and_remove_file(&key_path);
 
+    let dpop_path = dpop_key_file_path(vault_dir);
+    scrub_and_remove_file(&dpop_path);
+
+    let dpop_dpapi_path = dpop_dpapi_file_path(vault_dir);
+    scrub_and_remove_file(&dpop_dpapi_path);
+
+    if let Ok(mut cache) = dpop_key_mem_cache().lock() {
+        cache.remove(vault_dir);
+    }
     delete_os_keychain_entry(vault_dir);
+    delete_os_dpop_keychain_entry(vault_dir);
     Ok(())
 }
 
@@ -1476,5 +1713,36 @@ mod unix_dir_perm_tests {
         assert_eq!(tightened_mode, 0o700);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dpop_key_refuses_plaintext_without_opt_in_and_clears_on_session_wipe() {
+        let dir = std::env::temp_dir().join(format!(
+            "elektrined-dpop-keystore-{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        // File backend without ELEKTRINED_INSECURE_FILE_KEYSTORE=1 must fail closed.
+        let refused = load_or_create_dpop_key_with_policy(&dir, Some("file"), false);
+        assert!(refused.is_err());
+        assert!(!dpop_key_file_path(&dir).exists());
+
+        // With explicit opt-in, key persists with 0600 permissions and reloads identically.
+        let key1 = load_or_create_dpop_key_with_policy(&dir, Some("file"), true).unwrap();
+        let key2 = load_or_create_dpop_key_with_policy(&dir, Some("file"), true).unwrap();
+        assert_eq!(key1.jwk_thumbprint(), key2.jwk_thumbprint());
+
+        let mode = fs::symlink_metadata(dpop_key_file_path(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // clear_daemon_session scrubs and removes dpop_ed25519.key.
+        clear_daemon_session(&dir).unwrap();
+        assert!(!dpop_key_file_path(&dir).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

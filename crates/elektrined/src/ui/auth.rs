@@ -139,6 +139,7 @@ pub(super) async fn handle_login_post(
 
     match auth_res {
         Ok(()) => {
+            consume_bridge_ui_setup_token(config).await;
             let _ = sync_daemon_once(vault, config, state).await;
             write_redirect(socket, "/").await
         }
@@ -337,6 +338,7 @@ pub(super) async fn handle_unlock_post(
 
         match res {
             Ok(()) => {
+                consume_bridge_ui_setup_token(config).await;
                 let _ = sync_daemon_once(vault, config, state).await;
                 return write_redirect(socket, "/").await;
             }
@@ -371,6 +373,7 @@ pub(super) async fn handle_unlock_post(
 
     match unlock_res {
         Ok(()) => {
+            consume_bridge_ui_setup_token(config).await;
             if let Some(srv) = validated_server_override {
                 config.write().await.server_url = srv;
             }
@@ -1015,4 +1018,48 @@ pub(super) fn has_valid_ui_credentials(
     }
 
     false
+}
+
+/// Invalidates and zeroizes the single-use WireGuard bridge setup token once
+/// initial onboarding (remote SRP login or vault unlock) succeeds.
+pub(super) async fn consume_bridge_ui_setup_token(config: &SharedConfig) {
+    let mut cfg_guard = config.write().await;
+    if let Some(mut tok) = cfg_guard.bridge_ui_setup_token.take() {
+        tok.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod bridge_setup_token_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn consume_bridge_ui_setup_token_invalidates_and_zeroizes_after_onboarding() {
+        let mut cfg = crate::config::Config::default();
+        cfg.bridge_ui_setup_token = Some(Zeroizing::new("0123456789abcdef0123456789abcdef".into()));
+        let shared = std::sync::Arc::new(tokio::sync::RwLock::new(cfg));
+
+        let temp_vault = std::env::temp_dir().join(format!(
+            "elektrined-auth-setup-tok-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let before = shared.read().await.bridge_ui_setup_token.clone();
+        assert!(matches_ui_secret(
+            "0123456789abcdef0123456789abcdef",
+            "unused",
+            &temp_vault,
+            before.as_deref().map(String::as_str),
+        ));
+
+        consume_bridge_ui_setup_token(&shared).await;
+
+        let after = shared.read().await.bridge_ui_setup_token.clone();
+        assert!(after.is_none());
+        assert!(!matches_ui_secret(
+            "0123456789abcdef0123456789abcdef",
+            "unused",
+            &temp_vault,
+            after.as_deref().map(String::as_str),
+        ));
+    }
 }

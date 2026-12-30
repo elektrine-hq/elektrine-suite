@@ -2,16 +2,21 @@ use crate::client::ElektrineApiClient;
 use crate::config::Config;
 use crate::crypto::b64::*;
 use crate::keychain::load_daemon_session;
+use data_encoding::HEXLOWER;
 use elektrine_core::{
     RosenpassInitHello, RosenpassRespHello, XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN,
     XWingSecretKey, rosenpass_finalize, rosenpass_initiate,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
+
+const ROSENPASS_PROTOCOL_ID: &str = "elektrine-rosenpass-xwing-v1";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RosenpassServerInfo {
@@ -19,6 +24,12 @@ pub struct RosenpassServerInfo {
     pub server_id: u64,
     pub server_wg_public_key: String,
     pub server_xwing_public_key: String,
+    #[serde(default)]
+    pub server_xwing_public_key_sha256: Option<String>,
+    #[serde(default)]
+    pub server_xwing_public_key_signature: Option<String>,
+    #[serde(default)]
+    pub attestation_ed25519_pubkey: Option<String>,
     #[serde(default = "default_rekey_interval")]
     pub rekey_interval_secs: u64,
 }
@@ -133,15 +144,118 @@ fn apply_wg_psk(interface: &str, server_wg_pk_b64: &str, psk_bytes: &[u8; 32]) -
 }
 
 fn write_psk_file(path: &PathBuf, psk_bytes: &[u8; 32]) -> Result<(), String> {
-    let psk_line = Zeroizing::new(format!("{}\n", BASE64_STANDARD.encode(psk_bytes)));
-    std::fs::write(path, psk_line.as_bytes())
-        .map_err(|e| format!("failed to write PSK file {}: {e}", path.display()))?;
-    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        return Err(format!(
+            "refusing to write PSK file to symlink {}",
+            path.display()
+        ));
     }
-    Ok(())
+    let mut psk_line = Zeroizing::new(format!("{}\n", BASE64_STANDARD.encode(psk_bytes)));
+    let res = crate::keychain::write_owner_only_file(path, psk_line.as_bytes())
+        .map_err(|e| format!("failed to write PSK file {}: {e}", path.display()));
+    psk_line.zeroize();
+    res
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
+}
+
+/// Verifies `RosenpassServerInfo.server_xwing_public_key` against protocol
+/// metadata, optional response SHA-256 fingerprint, optional expected/pinned
+/// key or fingerprint, and optional Ed25519 attestation signature.
+pub fn verify_server_xwing_key(
+    info: &RosenpassServerInfo,
+    expected_server_id: u64,
+    server_xwing_pk: &[u8; XWING_PUBLIC_KEY_LEN],
+    expected_xwing_pin: Option<&str>,
+    expected_attestation_pubkey_b64: Option<&str>,
+) -> Result<String, String> {
+    if info.protocol.trim() != ROSENPASS_PROTOCOL_ID {
+        return Err(format!(
+            "rosenpass_unsupported_protocol: {}",
+            info.protocol.trim()
+        ));
+    }
+    if info.server_id != expected_server_id {
+        return Err(format!(
+            "rosenpass_server_id_mismatch: expected {expected_server_id}, got {}",
+            info.server_id
+        ));
+    }
+
+    let actual_sha256 = HEXLOWER.encode(&Sha256::digest(server_xwing_pk));
+
+    if let Some(ref declared_sha256) = info.server_xwing_public_key_sha256 {
+        let norm = declared_sha256.trim().to_ascii_lowercase();
+        if !ct_eq_str(&norm, &actual_sha256) {
+            return Err("server_xwing_public_key_sha256_mismatch".to_string());
+        }
+    }
+
+    if let Some(pin) = expected_xwing_pin.map(str::trim).filter(|s| !s.is_empty()) {
+        let pin_lower = pin.to_ascii_lowercase();
+        let matches_sha256 = pin.len() == 64
+            && pin.bytes().all(|b| b.is_ascii_hexdigit())
+            && ct_eq_str(&pin_lower, &actual_sha256);
+        let matches_b64 = ct_eq_str(pin, info.server_xwing_public_key.trim());
+        if !matches_sha256 && !matches_b64 {
+            return Err("server_xwing_public_key_pin_mismatch".to_string());
+        }
+    }
+
+    let required_att_pk = expected_attestation_pubkey_b64
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let att_pk_to_verify = match (required_att_pk, info.attestation_ed25519_pubkey.as_deref()) {
+        (Some(expected_pk), Some(resp_pk)) => {
+            if !ct_eq_str(expected_pk, resp_pk.trim()) {
+                return Err("rosenpass_attestation_pubkey_mismatch".to_string());
+            }
+            Some(expected_pk)
+        }
+        (Some(expected_pk), None) => Some(expected_pk),
+        (None, Some(resp_pk)) if !resp_pk.trim().is_empty() => Some(resp_pk.trim()),
+        _ => None,
+    };
+
+    if let Some(att_pk_b64) = att_pk_to_verify {
+        let Some(sig_b64) = info
+            .server_xwing_public_key_signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            if required_att_pk.is_some() {
+                return Err("rosenpass_missing_attestation_signature".to_string());
+            }
+            return Ok(actual_sha256);
+        };
+        let pk_bytes = decode_fixed::<32>(att_pk_b64, "attestation_ed25519_pubkey")?;
+        let sig_bytes = decode_fixed::<64>(sig_b64, "server_xwing_public_key_signature")?;
+        let signing_msg = format!(
+            "elektrine:rosenpass:xwing:v1:key-bind|{}|{}|{}",
+            info.server_id,
+            info.server_wg_public_key.trim(),
+            actual_sha256
+        );
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk_bytes)
+            .verify(signing_msg.as_bytes(), &sig_bytes)
+            .map_err(|_| "rosenpass_attestation_signature_invalid".to_string())?;
+    } else if info
+        .server_xwing_public_key_signature
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err("rosenpass_signature_without_attestation_pubkey".to_string());
+    }
+
+    Ok(actual_sha256)
 }
 
 fn resolve_api_token(cfg: &Config) -> Result<String, String> {
@@ -189,6 +303,15 @@ pub async fn run_rosenpass_handshake_once(
     let server_xwing_pk =
         decode_fixed::<XWING_PUBLIC_KEY_LEN>(&info.server_xwing_public_key, "server_xwing_public_key")?;
     let server_wg_pk = decode_fixed::<32>(&info.server_wg_public_key, "server_wg_public_key")?;
+    let env_xwing_pin = std::env::var("ELEKTRINED_ROSENPASS_EXPECTED_XWING_PK").ok();
+    let env_att_pk = std::env::var("ELEKTRINED_ROSENPASS_ATTESTATION_PUBKEY").ok();
+    let _verified_sha256 = verify_server_xwing_key(
+        &info,
+        opts.server_id,
+        &server_xwing_pk,
+        env_xwing_pin.as_deref(),
+        env_att_pk.as_deref(),
+    )?;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -326,5 +449,78 @@ mod tests {
         let parsed_resp = resp_hello_from_json(&resp_json).unwrap();
         let client_psk = rosenpass_finalize(init_state, &client_sk, &parsed_resp).unwrap();
         assert_eq!(*client_psk, *resp.wg_psk);
+    }
+
+    #[test]
+    fn verify_server_xwing_key_enforces_pin_sha256_and_ed25519_attestation() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let server_sk = XWingSecretKey::generate().unwrap();
+        let pk_bytes = server_sk.public_key_bytes();
+        let sha = HEXLOWER.encode(&Sha256::digest(pk_bytes));
+        let server_wg_b64 = BASE64_STANDARD.encode([0x11u8; 32]);
+
+        let att_kp = Ed25519KeyPair::from_seed_unchecked(&[0x33u8; 32]).unwrap();
+        let att_pk_b64 = BASE64_STANDARD.encode(att_kp.public_key().as_ref());
+        let msg = format!("elektrine:rosenpass:xwing:v1:key-bind|42|{server_wg_b64}|{sha}");
+        let sig_b64 = BASE64_STANDARD.encode(att_kp.sign(msg.as_bytes()).as_ref());
+
+        let info = RosenpassServerInfo {
+            protocol: ROSENPASS_PROTOCOL_ID.to_string(),
+            server_id: 42,
+            server_wg_public_key: server_wg_b64,
+            server_xwing_public_key: BASE64_STANDARD.encode(pk_bytes),
+            server_xwing_public_key_sha256: Some(sha.clone()),
+            server_xwing_public_key_signature: Some(sig_b64),
+            attestation_ed25519_pubkey: Some(att_pk_b64.clone()),
+            rekey_interval_secs: 120,
+        };
+
+        assert_eq!(
+            verify_server_xwing_key(&info, 42, pk_bytes, Some(&sha), Some(&att_pk_b64)).unwrap(),
+            sha
+        );
+        assert!(
+            verify_server_xwing_key(&info, 42, pk_bytes, Some(&"00".repeat(32)), None).is_err()
+        );
+
+        let mut bad_sha = info.clone();
+        bad_sha.server_xwing_public_key_sha256 = Some("ff".repeat(32));
+        assert!(verify_server_xwing_key(&bad_sha, 42, pk_bytes, None, None).is_err());
+
+        let mut bad_sig = info.clone();
+        bad_sig.server_xwing_public_key_signature = Some(BASE64_STANDARD.encode([0x99u8; 64]));
+        assert!(verify_server_xwing_key(&bad_sig, 42, pk_bytes, None, Some(&att_pk_b64)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_psk_file_uses_owner_only_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "elektrined-rosenpass-psk-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let psk_path = dir.join("peer.psk");
+        let psk = [0x5Au8; 32];
+
+        write_psk_file(&psk_path, &psk).unwrap();
+        let mode = std::fs::symlink_metadata(&psk_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"untouched").unwrap();
+        let link = dir.join("link.psk");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_psk_file(&link, &psk).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

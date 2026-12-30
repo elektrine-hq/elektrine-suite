@@ -373,6 +373,7 @@ pub struct ElektrineApiClient {
     trust_state_dir: Option<std::path::PathBuf>,
     refreshed_token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     dpop_key: std::sync::Arc<std::sync::Mutex<crate::crypto::dpop::DpopKey>>,
+    dpop_key_loaded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dpop_nonce: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 }
 
@@ -675,29 +676,41 @@ impl ElektrineApiClient {
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| crate::crypto::dpop::DpopKey::generate()),
             )),
+            dpop_key_loaded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dpop_nonce: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
     pub fn with_trust_state_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
-        let dir = dir.into();
-        if let Ok(key) = crate::keychain::load_or_create_dpop_key(&dir)
+        self.trust_state_dir = Some(dir.into());
+        self
+    }
+
+    fn ensure_dpop_key_loaded(&self) {
+        use std::sync::atomic::Ordering;
+        if self.dpop_key_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(ref dir) = self.trust_state_dir
+            && let Ok(key) = crate::keychain::load_or_create_dpop_key(dir)
             && let Ok(mut guard) = self.dpop_key.lock()
         {
             *guard = key;
         }
-        self.trust_state_dir = Some(dir);
-        self
+        self.dpop_key_loaded.store(true, Ordering::Release);
     }
 
     pub fn with_dpop_key(self, key: crate::crypto::dpop::DpopKey) -> Self {
         if let Ok(mut guard) = self.dpop_key.lock() {
             *guard = key;
         }
+        self.dpop_key_loaded
+            .store(true, std::sync::atomic::Ordering::Release);
         self
     }
 
     pub fn dpop_jkt(&self) -> String {
+        self.ensure_dpop_key_loaded();
         self.dpop_key
             .lock()
             .map(|g| g.jwk_thumbprint().to_string())
@@ -736,6 +749,7 @@ impl ElektrineApiClient {
         method: &str,
         url: &str,
     ) -> reqwest::RequestBuilder {
+        self.ensure_dpop_key_loaded();
         let nonce = self.current_dpop_nonce();
         let proof = self
             .dpop_key
@@ -756,16 +770,17 @@ impl ElektrineApiClient {
         url: &str,
         token: &str,
     ) -> reqwest::RequestBuilder {
-        if crate::crypto::dpop::token_is_dpop_bound(token)
-            && let Ok(k) = self.dpop_key.lock()
-        {
-            let nonce = self.current_dpop_nonce();
-            let proof = k.sign_proof(method, url, Some(token), nonce.as_deref());
-            req.header("Authorization", format!("DPoP {}", token.trim()))
-                .header("DPoP", proof)
-        } else {
-            req.bearer_auth(token)
+        if crate::crypto::dpop::token_is_dpop_bound(token) {
+            self.ensure_dpop_key_loaded();
+            if let Ok(k) = self.dpop_key.lock() {
+                let nonce = self.current_dpop_nonce();
+                let proof = k.sign_proof(method, url, Some(token), nonce.as_deref());
+                return req
+                    .header("Authorization", format!("DPoP {}", token.trim()))
+                    .header("DPoP", proof);
+            }
         }
+        req.bearer_auth(token)
     }
 
     pub(super) fn authed_get(&self, url: &str, token: &str) -> reqwest::RequestBuilder {

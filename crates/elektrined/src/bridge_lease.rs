@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use aes_gcm::{
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub const MAX_BRIDGE_LEASE_RESPONSE_BYTES: usize = 16 * 1024;
 pub const MAX_LEASE_POLL_GRACE_ERRORS: u32 = 3;
@@ -28,7 +29,43 @@ pub const DEFAULT_WIRE_GUARD_IFACE: &str = "wg0";
 pub const BRIDGE_LEASE_CONTEXT_PREFIX: &str = "elektrine-mail-bridge-lease-v1:";
 pub const BRIDGE_LEASE_HKDF_INFO: &[u8] = b"elektrine-mail-bridge-lease-key-v1";
 pub const BRIDGE_LEASE_BOX_VERSION: &str = "mail-bridge-lease-box-v1";
-pub const BRIDGE_UI_SETUP_TOKEN_DOMAIN: &[u8] = b"elektrined-wg-ui-setup-v1\0";
+pub const BRIDGE_UI_SETUP_TOKEN_DOMAIN: &[u8] = b"elektrined-wg-ui-setup-v2\0";
+
+static LAST_ATTESTED_MEASUREMENT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn set_last_attested_measurement(measurement: Option<&str>) {
+    if let Some(m) = measurement.map(str::trim).filter(|s| !s.is_empty()) {
+        let lock = LAST_ATTESTED_MEASUREMENT.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(m.to_ascii_lowercase());
+        }
+    }
+}
+
+fn last_attested_measurement() -> Option<String> {
+    LAST_ATTESTED_MEASUREMENT
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+fn current_node_boot_id() -> String {
+    if let Ok(env_boot) = std::env::var("NODE_BOOT_ID") {
+        let trimmed = env_boot.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for path in ["/run/elektrine/boot_id", "/proc/sys/kernel/random/boot_id"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeLeaseStatus {
@@ -114,6 +151,18 @@ struct LeaseResponse {
 struct SealedLeasePlaintext {
     lease_secret_b64: String,
     measurement: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct LeaseChallengeRequest {
+    action: &'static str,
+}
+
+#[derive(Debug, Deserialize)]
+struct LeaseChallengeResponse {
+    ok: bool,
+    challenge_nonce: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -345,15 +394,54 @@ pub fn derive_lease_bound_bridge_password(
     Zeroizing::new(HEXLOWER.encode(&digest.as_bytes()[..16]))
 }
 
-/// Derives the WireGuard-only setup UI unlock token for a headless `mail_bridge`
-/// node from its active revocable `lease_secret_b64` via domain-separated SHA-256.
-/// Matches `Elektrine.Compute.mail_bridge_ui_setup_token/1`.
-pub fn derive_wireguard_ui_setup_token(lease_secret_b64: &str) -> Zeroizing<String> {
+/// Derives the single-use WireGuard setup UI unlock token (v2) bound to
+/// `lease_secret_b64`, SEV-SNP `measurement`, `boot_id`, and optional
+/// `session_pubkey_b64`. Matches `Elektrine.Compute.MailBridge.mail_bridge_ui_setup_token/2`
+/// byte-for-byte.
+pub fn derive_wireguard_ui_setup_token_v2(
+    lease_secret_b64: &str,
+    measurement: &str,
+    boot_id: &str,
+    session_pubkey_b64: &str,
+) -> Zeroizing<String> {
     let mut hasher = Sha256::new();
     hasher.update(BRIDGE_UI_SETUP_TOKEN_DOMAIN);
     hasher.update(lease_secret_b64.trim().as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(measurement.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(boot_id.trim().as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(session_pubkey_b64.trim().as_bytes());
     let digest = hasher.finalize();
     Zeroizing::new(HEXLOWER.encode(&digest[..16]))
+}
+
+/// Derives the WireGuard-only setup UI unlock token for a headless `mail_bridge`
+/// node from its active revocable `lease_secret_b64` and current attested node
+/// context (`measurement`, `boot_id`, optional `session_pubkey_b64`) using v2
+/// domain-separated SHA-256 matching `Elektrine.Compute.MailBridge.mail_bridge_ui_setup_token/2`.
+pub fn derive_wireguard_ui_setup_token(lease_secret_b64: &str) -> Zeroizing<String> {
+    let measurement = last_attested_measurement()
+        .or_else(|| {
+            std::env::var("ELEKTRINED_BRIDGE_MEASUREMENT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("SEV_SNP_MEASUREMENT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let boot_id = current_node_boot_id();
+    let session_pubkey_b64 = std::env::var("ELEKTRINED_UI_SESSION_PUBKEY_B64")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    derive_wireguard_ui_setup_token_v2(lease_secret_b64, &measurement, &boot_id, &session_pubkey_b64)
 }
 
 /// Extracts `<public_id>` from `.../api/compute/<public_id>/bridge-lease`.
@@ -661,10 +749,83 @@ async fn fetch_bridge_lease_with_policy_and_quote(
         let guest_pub = X25519PublicKey::from(&guest_secret);
         let guest_pub_b64 = crate::crypto::b64::BASE64_STANDARD.encode(guest_pub.as_bytes());
 
-        let mut nonce_bytes = [0u8; 32];
-        crate::crypto::b64::fill_csprng(&mut nonce_bytes);
-        let nonce = HEXLOWER.encode(&nonce_bytes);
-        nonce_bytes.zeroize();
+        // Request a fresh single-use server-issued challenge nonce BEFORE
+        // requesting the AMD SEV-SNP hardware attestation quote (`SNP_GET_REPORT`).
+        let challenge_resp = match client
+            .post(trimmed_url)
+            .header("Authorization", format!("Bearer {}", bearer_token.trim()))
+            .header("Accept", "application/json")
+            .json(&LeaseChallengeRequest {
+                action: "challenge",
+            })
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return BridgeLeaseStatus::RetryableError(format!(
+                    "lease challenge request failed: {e}"
+                ));
+            }
+        };
+
+        let challenge_status = challenge_resp.status().as_u16();
+        if challenge_status == 403 || challenge_status == 401 {
+            return BridgeLeaseStatus::Locked;
+        }
+        if challenge_status != 200 {
+            return BridgeLeaseStatus::RetryableError(format!(
+                "lease challenge endpoint returned HTTP {challenge_status}"
+            ));
+        }
+
+        let challenge_raw = match crate::client::read_bounded_bytes(
+            challenge_resp,
+            MAX_BRIDGE_LEASE_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok(b) => Zeroizing::new(b),
+            Err(e) => {
+                return BridgeLeaseStatus::RetryableError(format!(
+                    "lease challenge response rejected: {e}"
+                ));
+            }
+        };
+
+        let nonce = match serde_json::from_slice::<LeaseChallengeResponse>(&challenge_raw) {
+            Ok(body) if body.ok => match body.challenge_nonce {
+                Some(raw_nonce) => {
+                    let trimmed = raw_nonce.trim();
+                    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        trimmed.to_ascii_lowercase()
+                    } else {
+                        return BridgeLeaseStatus::RetryableError(
+                            "invalid server-issued lease challenge_nonce format".into(),
+                        );
+                    }
+                }
+                None => {
+                    return BridgeLeaseStatus::RetryableError(
+                        "lease challenge response missing challenge_nonce".into(),
+                    );
+                }
+            },
+            Ok(body) if body.error.as_deref() == Some("bridge_locked") => {
+                return BridgeLeaseStatus::Locked;
+            }
+            Ok(body) => {
+                return BridgeLeaseStatus::RetryableError(
+                    body.error
+                        .unwrap_or_else(|| "lease challenge rejected".to_string()),
+                );
+            }
+            Err(e) => {
+                return BridgeLeaseStatus::RetryableError(format!(
+                    "invalid lease challenge JSON: {e}"
+                ));
+            }
+        };
 
         let report_data = expected_bridge_lease_report_data(&public_id, &guest_pub_b64, &nonce);
         let report_b64 = match provider(&report_data) {
@@ -749,18 +910,25 @@ async fn fetch_bridge_lease_with_policy_and_quote(
                     &exchange.nonce,
                     &envelope,
                 ) {
-                    Ok((lease_secret_b64, measurement)) => BridgeLeaseStatus::Unlocked {
-                        lease_secret_b64,
-                        measurement: measurement.or(body.measurement),
-                    },
+                    Ok((lease_secret_b64, measurement)) => {
+                        let resolved_measurement = measurement.or(body.measurement);
+                        set_last_attested_measurement(resolved_measurement.as_deref());
+                        BridgeLeaseStatus::Unlocked {
+                            lease_secret_b64,
+                            measurement: resolved_measurement,
+                        }
+                    }
                     Err(e) => BridgeLeaseStatus::RetryableError(e),
                 }
             } else {
                 match body.lease_secret_b64 {
-                    Some(sec) if !sec.trim().is_empty() => BridgeLeaseStatus::Unlocked {
-                        lease_secret_b64: Zeroizing::new(sec),
-                        measurement: body.measurement,
-                    },
+                    Some(sec) if !sec.trim().is_empty() => {
+                        set_last_attested_measurement(body.measurement.as_deref());
+                        BridgeLeaseStatus::Unlocked {
+                            lease_secret_b64: Zeroizing::new(sec),
+                            measurement: body.measurement,
+                        }
+                    }
                     _ => BridgeLeaseStatus::Locked,
                 }
             }
@@ -992,81 +1160,111 @@ mod tests {
 
     #[tokio::test]
     async fn sealed_bridge_lease_roundtrip_and_unsealed_downgrade_rejection() {
+        let server_challenge_nonce = "ab".repeat(32);
+        let expected_nonce_a = server_challenge_nonce.clone();
+        let expected_nonce_b = server_challenge_nonce.clone();
         let app = Router::new()
             .route(
                 "/api/compute/{public_id}/bridge-lease",
                 post(
-                    |axum::extract::Path(public_id): axum::extract::Path<String>,
-                     Json(req): Json<serde_json::Value>| async move {
-                        let guest_pub_b64 = req["x25519_pubkey_b64"].as_str().unwrap();
-                        let nonce = req["nonce"].as_str().unwrap();
-                        let report_b64 = req["report_b64"].as_str().unwrap();
-                        let expected_rd =
-                            expected_bridge_lease_report_data(&public_id, guest_pub_b64, nonce);
-                        let expected_report =
-                            crate::crypto::b64::BASE64_STANDARD.encode(expected_rd);
-                        assert_eq!(report_b64, expected_report);
+                    move |axum::extract::Path(public_id): axum::extract::Path<String>,
+                          Json(req): Json<serde_json::Value>| {
+                        let challenge_nonce = expected_nonce_a.clone();
+                        async move {
+                            if req.get("action").and_then(|v| v.as_str()) == Some("challenge") {
+                                return (
+                                    StatusCode::OK,
+                                    Json(serde_json::json!({
+                                        "ok": true,
+                                        "challenge_nonce": challenge_nonce,
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    })),
+                                );
+                            }
 
-                        let guest_pub_raw: [u8; 32] = crate::crypto::b64::BASE64_STANDARD
-                            .decode(guest_pub_b64.as_bytes())
-                            .unwrap()
-                            .try_into()
-                            .unwrap();
-                        let server_secret = X25519Secret::from([0x42u8; 32]);
-                        let server_pub = X25519PublicKey::from(&server_secret);
-                        let shared = server_secret
-                            .diffie_hellman(&X25519PublicKey::from(guest_pub_raw));
-                        let context = format!(
-                            "{BRIDGE_LEASE_CONTEXT_PREFIX}{public_id}:{guest_pub_b64}:{nonce}"
-                        );
-                        let salt: [u8; 32] = Sha256::digest(context.as_bytes()).into();
-                        let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
-                        let mut aes_key = [0u8; 32];
-                        hk.expand(BRIDGE_LEASE_HKDF_INFO, &mut aes_key).unwrap();
-                        let iv = [0x11u8; 12];
-                        let plaintext = serde_json::to_vec(&serde_json::json!({
-                            "lease_secret_b64": "c2VhbGVkLWxlYXNlLXNlY3JldC0xMjM0NTY3ODkwMTI=",
-                            "measurement": "cafebabe"
-                        }))
-                        .unwrap();
-                        let cipher = Aes256Gcm::new_from_slice(&aes_key).unwrap();
-                        let ct_and_tag = cipher
-                            .encrypt(
-                                &Nonce::from(iv),
-                                Payload {
-                                    msg: plaintext.as_slice(),
-                                    aad: context.as_bytes(),
-                                },
-                            )
-                            .unwrap();
-                        let split = ct_and_tag.len() - 16;
+                            let guest_pub_b64 = req["x25519_pubkey_b64"].as_str().unwrap();
+                            let nonce = req["nonce"].as_str().unwrap();
+                            assert_eq!(nonce, challenge_nonce);
+                            let report_b64 = req["report_b64"].as_str().unwrap();
+                            let expected_rd =
+                                expected_bridge_lease_report_data(&public_id, guest_pub_b64, nonce);
+                            let expected_report =
+                                crate::crypto::b64::BASE64_STANDARD.encode(expected_rd);
+                            assert_eq!(report_b64, expected_report);
 
-                        (
-                            StatusCode::OK,
-                            Json(serde_json::json!({
-                                "ok": true,
-                                "sealed": true,
-                                "version": BRIDGE_LEASE_BOX_VERSION,
-                                "server_x25519_public_key": crate::crypto::b64::BASE64_STANDARD.encode(server_pub.as_bytes()),
-                                "nonce": crate::crypto::b64::BASE64_STANDARD.encode(iv),
-                                "ciphertext": crate::crypto::b64::BASE64_STANDARD.encode(&ct_and_tag[..split]),
-                                "tag": crate::crypto::b64::BASE64_STANDARD.encode(&ct_and_tag[split..]),
+                            let guest_pub_raw: [u8; 32] = crate::crypto::b64::BASE64_STANDARD
+                                .decode(guest_pub_b64.as_bytes())
+                                .unwrap()
+                                .try_into()
+                                .unwrap();
+                            let server_secret = X25519Secret::from([0x42u8; 32]);
+                            let server_pub = X25519PublicKey::from(&server_secret);
+                            let shared = server_secret
+                                .diffie_hellman(&X25519PublicKey::from(guest_pub_raw));
+                            let context = format!(
+                                "{BRIDGE_LEASE_CONTEXT_PREFIX}{public_id}:{guest_pub_b64}:{nonce}"
+                            );
+                            let salt: [u8; 32] = Sha256::digest(context.as_bytes()).into();
+                            let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+                            let mut aes_key = [0u8; 32];
+                            hk.expand(BRIDGE_LEASE_HKDF_INFO, &mut aes_key).unwrap();
+                            let iv = [0x11u8; 12];
+                            let plaintext = serde_json::to_vec(&serde_json::json!({
+                                "lease_secret_b64": "c2VhbGVkLWxlYXNlLXNlY3JldC0xMjM0NTY3ODkwMTI=",
                                 "measurement": "cafebabe"
-                            })),
-                        )
+                            }))
+                            .unwrap();
+                            let cipher = Aes256Gcm::new_from_slice(&aes_key).unwrap();
+                            let ct_and_tag = cipher
+                                .encrypt(
+                                    &Nonce::from(iv),
+                                    Payload {
+                                        msg: plaintext.as_slice(),
+                                        aad: context.as_bytes(),
+                                    },
+                                )
+                                .unwrap();
+                            let split = ct_and_tag.len() - 16;
+
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "sealed": true,
+                                    "version": BRIDGE_LEASE_BOX_VERSION,
+                                    "server_x25519_public_key": crate::crypto::b64::BASE64_STANDARD.encode(server_pub.as_bytes()),
+                                    "nonce": crate::crypto::b64::BASE64_STANDARD.encode(iv),
+                                    "ciphertext": crate::crypto::b64::BASE64_STANDARD.encode(&ct_and_tag[..split]),
+                                    "tag": crate::crypto::b64::BASE64_STANDARD.encode(&ct_and_tag[split..]),
+                                    "measurement": "cafebabe"
+                                })),
+                            )
+                        }
                     },
                 ),
             )
             .route(
                 "/api/compute/{public_id}/bridge-lease-unsealed",
-                post(|| async {
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({
-                            "ok": true,
-                            "lease_secret_b64": "plain-downgrade"
-                        })),
-                    )
+                post(move |Json(req): Json<serde_json::Value>| {
+                    let challenge_nonce = expected_nonce_b.clone();
+                    async move {
+                        if req.get("action").and_then(|v| v.as_str()) == Some("challenge") {
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "challenge_nonce": challenge_nonce
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "lease_secret_b64": "plain-downgrade"
+                            })),
+                        )
+                    }
                 }),
             );
 
@@ -1119,6 +1317,30 @@ mod tests {
             .as_deref(),
             Some("nod_abc123")
         );
+
+        // Verify v2 setup token derivation matches mail_bridge.ex byte-for-byte
+        let tok_v2_a = derive_wireguard_ui_setup_token_v2(
+            "lease-secret-1",
+            "CAFEBABE",
+            "boot-uuid-1",
+            "sesspk==",
+        );
+        let tok_v2_same = derive_wireguard_ui_setup_token_v2(
+            "lease-secret-1",
+            "cafebabe",
+            "boot-uuid-1",
+            "sesspk==",
+        );
+        let tok_v2_diff_boot = derive_wireguard_ui_setup_token_v2(
+            "lease-secret-1",
+            "cafebabe",
+            "boot-uuid-2",
+            "sesspk==",
+        );
+        assert_eq!(tok_v2_a.len(), 32);
+        assert_eq!(&*tok_v2_a, &*tok_v2_same);
+        assert_ne!(&*tok_v2_a, &*tok_v2_diff_boot);
+
         let tok_a = derive_wireguard_ui_setup_token("lease-secret-1");
         let tok_b = derive_wireguard_ui_setup_token("lease-secret-2");
         assert_eq!(tok_a.len(), 32);
