@@ -7,7 +7,7 @@ use blake3::Hasher;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const KEYCHAIN_SERVICE: &str = "com.elektrine.elektrined";
 const SESSION_ENVELOPE_AAD_V1: &[u8] = b"elektrined-saved-session-v1";
@@ -253,6 +253,39 @@ pub struct PersistedKtState {
 
 fn pq_opaque_pins_file_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join("pq_opaque_pins.json")
+}
+
+fn dpop_key_file_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("dpop_ed25519.key")
+}
+
+pub fn load_or_create_dpop_key(vault_dir: &Path) -> Result<crate::crypto::dpop::DpopKey, String> {
+    let path = dpop_key_file_path(vault_dir);
+    match read_owner_file(&path) {
+        Ok(raw) => {
+            let trimmed = String::from_utf8(raw)
+                .map_err(|_| "Corrupted DPoP key file (non-UTF8)".to_string())?;
+            let decoded = Zeroizing::new(
+                BASE64_STANDARD
+                    .decode(trimmed.trim())
+                    .map_err(|e| format!("Corrupted DPoP key base64: {e}"))?,
+            );
+            let seed: [u8; 32] = decoded
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Corrupted DPoP key length (expected 32 bytes)".to_string())?;
+            Ok(crate::crypto::dpop::DpopKey::from_seed(seed))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure_secure_dir(vault_dir)?;
+            let key = crate::crypto::dpop::DpopKey::generate();
+            let mut encoded = Zeroizing::new(BASE64_STANDARD.encode(key.seed_bytes()));
+            write_owner_only_file(&path, encoded.as_bytes())?;
+            encoded.zeroize();
+            Ok(key)
+        }
+        Err(e) => Err(format!("Failed to read DPoP key file: {e}")),
+    }
 }
 
 pub fn save_daemon_pq_opaque_pins(

@@ -4,9 +4,7 @@ impl ElektrineApiClient {
     pub async fn get_remote_mailbox(&self, token: &str) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/mailbox", self.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format_transport_error("mailbox_get_network_error", &e, self.tor_proxy))?;
@@ -30,9 +28,7 @@ impl ElektrineApiClient {
     pub async fn get_remote_me(&self, token: &str) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/auth/me", self.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format_transport_error("auth_me_network_error", &e, self.tor_proxy))?;
@@ -83,9 +79,7 @@ impl ElektrineApiClient {
     ) -> Result<RemoteEmailListResponse, String> {
         let url = format!("{}/api/emails", self.base_url);
         let mut req = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .query(&[("folder", folder)]);
 
         if include_payload {
@@ -131,9 +125,7 @@ impl ElektrineApiClient {
             encode_path_segment(email_id)
         );
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("mail_get_network_error: {e}"))?;
@@ -165,9 +157,7 @@ impl ElektrineApiClient {
             encode_path_segment(email_id)
         );
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("mail_attachments_network_error: {e}"))?;
@@ -205,9 +195,7 @@ impl ElektrineApiClient {
             encode_path_segment(attachment_id)
         );
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("mail_attachment_download_network_error: {e}"))?;
@@ -227,9 +215,7 @@ impl ElektrineApiClient {
     ) -> Result<RemoteEmailFoldersResponse, String> {
         let url = format!("{}/api/email-folders", self.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("email_folders_network_error: {e}"))?;
@@ -257,9 +243,7 @@ impl ElektrineApiClient {
     ) -> Result<RemoteCustomFolder, String> {
         let url = format!("{}/api/email-folders", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(&serde_json::json!({ "name": name }))
             .send()
             .await
@@ -287,9 +271,7 @@ impl ElektrineApiClient {
     ) -> Result<RemoteCustomFolder, String> {
         let url = format!("{}/api/email-folders/{folder_id}", self.base_url);
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .json(&serde_json::json!({ "name": name }))
             .send()
             .await
@@ -316,9 +298,7 @@ impl ElektrineApiClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/email-folders/{folder_id}", self.base_url);
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("email_folder_delete_network_error: {e}"))?;
@@ -339,9 +319,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/emails/drafts", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(&serde_json::json!({ "email": email_payload }))
             .send()
             .await
@@ -363,9 +341,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/emails/import", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(&serde_json::json!({ "email": email_payload }))
             .send()
             .await
@@ -392,9 +368,7 @@ impl ElektrineApiClient {
             encode_path_segment(email_id)
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .json(patch)
             .send()
             .await
@@ -416,9 +390,7 @@ impl ElektrineApiClient {
             encode_path_segment(email_id)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("mail_delete_network_error: {e}"))?;
@@ -435,7 +407,7 @@ impl ElektrineApiClient {
         folder: &str,
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/soma", self.base_url);
-        let mut req = self.http.get(&url).bearer_auth(token);
+        let mut req = self.authed_get(&url, token);
         if !folder.is_empty() {
             req = req.query(&[("folder", folder)]);
         }
@@ -471,9 +443,7 @@ impl ElektrineApiClient {
             encode_path_segment(public_id)
         );
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("zk_soma_get_network_error: {e}"))?;
@@ -520,7 +490,7 @@ impl ElektrineApiClient {
         domain: Option<&str>,
     ) -> Result<Vec<(String, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])>, String> {
         let url = format!("{}/api/emails/outbound-seal-keys", self.base_url);
-        let mut req = self.http.get(&url).bearer_auth(token);
+        let mut req = self.authed_get(&url, token);
         if let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.query(&[("domain", dom)]);
         }
@@ -562,9 +532,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/emails/send", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -614,7 +582,7 @@ impl ElektrineApiClient {
             ("size", size_str.as_str()),
         ]);
         if let Some(tok) = token {
-            req = req.bearer_auth(tok);
+            req = self.apply_token_auth(req, "GET", &url, tok);
         }
         let resp = req
             .send()
@@ -640,9 +608,7 @@ impl ElektrineApiClient {
         }
         let url = format!("{}/api/emails/recipient-keys", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(&serde_json::json!({ "addresses": addresses }))
             .send()
             .await
@@ -893,9 +859,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/jmap/", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(jmap_request)
             .send()
             .await
@@ -1000,9 +964,7 @@ impl ElektrineApiClient {
         let url = format!("{}/api/emails/omr-clue-key", self.base_url);
         let b64_opt = clue_pk.map(|b| BASE64_STANDARD.encode(b));
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .json(&serde_json::json!({
                 "omr_clue_public_key_b64": b64_opt,
             }))

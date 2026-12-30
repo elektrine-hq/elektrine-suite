@@ -57,6 +57,38 @@ fn default_pq_opaque_pins_dir() -> &'static Mutex<Option<std::path::PathBuf>> {
     DIR.get_or_init(|| Mutex::new(None))
 }
 
+fn default_dpop_key() -> &'static Mutex<crate::crypto::dpop::DpopKey> {
+    static KEY: OnceLock<Mutex<crate::crypto::dpop::DpopKey>> = OnceLock::new();
+    KEY.get_or_init(|| Mutex::new(crate::crypto::dpop::DpopKey::generate()))
+}
+
+pub fn init_dpop_key_from_dir(vault_dir: &std::path::Path) -> Result<(), String> {
+    let key = crate::keychain::load_or_create_dpop_key(vault_dir)?;
+    if let Ok(mut guard) = default_dpop_key().lock() {
+        *guard = key;
+    }
+    Ok(())
+}
+
+/// Applies RFC 9449 DPoP headers (using the process-wide persisted device key)
+/// when `token` is a DPoP-bound API token, or falls back to `Bearer` for legacy tokens.
+pub fn apply_default_token_auth(
+    req: reqwest::RequestBuilder,
+    method: &str,
+    url: &str,
+    token: &str,
+) -> reqwest::RequestBuilder {
+    if crate::crypto::dpop::token_is_dpop_bound(token)
+        && let Ok(key) = default_dpop_key().lock()
+    {
+        let proof = key.sign_proof(method, url, Some(token), None);
+        req.header("Authorization", format!("DPoP {}", token.trim()))
+            .header("DPoP", proof)
+    } else {
+        req.bearer_auth(token)
+    }
+}
+
 pub fn init_pq_opaque_pins_from_dir(vault_dir: &std::path::Path) -> Result<(), String> {
     let persisted = crate::keychain::load_daemon_pq_opaque_pins(vault_dir)?;
     let mut decoded_map: HashMap<String, [u8; XWING_PUBLIC_KEY_LEN]> = HashMap::new();
@@ -340,6 +372,8 @@ pub struct ElektrineApiClient {
     verified_kt_checkpoint: Option<(u64, String)>,
     trust_state_dir: Option<std::path::PathBuf>,
     refreshed_token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    dpop_key: std::sync::Arc<std::sync::Mutex<crate::crypto::dpop::DpopKey>>,
+    dpop_nonce: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 }
 
 fn format_transport_error(
@@ -635,12 +669,119 @@ impl ElektrineApiClient {
             verified_kt_checkpoint: None,
             trust_state_dir: None,
             refreshed_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            dpop_key: std::sync::Arc::new(std::sync::Mutex::new(
+                default_dpop_key()
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| crate::crypto::dpop::DpopKey::generate()),
+            )),
+            dpop_nonce: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
     pub fn with_trust_state_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
-        self.trust_state_dir = Some(dir.into());
+        let dir = dir.into();
+        if let Ok(key) = crate::keychain::load_or_create_dpop_key(&dir)
+            && let Ok(mut guard) = self.dpop_key.lock()
+        {
+            *guard = key;
+        }
+        self.trust_state_dir = Some(dir);
         self
+    }
+
+    pub fn with_dpop_key(self, key: crate::crypto::dpop::DpopKey) -> Self {
+        if let Ok(mut guard) = self.dpop_key.lock() {
+            *guard = key;
+        }
+        self
+    }
+
+    pub fn dpop_jkt(&self) -> String {
+        self.dpop_key
+            .lock()
+            .map(|g| g.jwk_thumbprint().to_string())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn capture_dpop_nonce(&self, headers: &reqwest::header::HeaderMap) {
+        if let Some(val) = headers
+            .get("dpop-nonce")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(mut guard) = self.dpop_nonce.lock()
+        {
+            *guard = Some((val.to_string(), std::time::Instant::now()));
+        }
+    }
+
+    pub(super) fn current_dpop_nonce(&self) -> Option<String> {
+        let mut guard = self.dpop_nonce.lock().ok()?;
+        match guard.as_ref() {
+            Some((nonce, captured_at)) if captured_at.elapsed() < Duration::from_secs(240) => {
+                Some(nonce.clone())
+            }
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(super) fn apply_dpop_issuance(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: &str,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
+        let nonce = self.current_dpop_nonce();
+        let proof = self
+            .dpop_key
+            .lock()
+            .ok()
+            .map(|k| k.sign_proof(method, url, None, nonce.as_deref()));
+        if let Some(p) = proof {
+            req.header("DPoP", p)
+        } else {
+            req
+        }
+    }
+
+    pub(super) fn apply_token_auth(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: &str,
+        url: &str,
+        token: &str,
+    ) -> reqwest::RequestBuilder {
+        if crate::crypto::dpop::token_is_dpop_bound(token)
+            && let Ok(k) = self.dpop_key.lock()
+        {
+            let nonce = self.current_dpop_nonce();
+            let proof = k.sign_proof(method, url, Some(token), nonce.as_deref());
+            req.header("Authorization", format!("DPoP {}", token.trim()))
+                .header("DPoP", proof)
+        } else {
+            req.bearer_auth(token)
+        }
+    }
+
+    pub(super) fn authed_get(&self, url: &str, token: &str) -> reqwest::RequestBuilder {
+        self.apply_token_auth(self.http.get(url), "GET", url, token)
+    }
+
+    pub(super) fn authed_post(&self, url: &str, token: &str) -> reqwest::RequestBuilder {
+        self.apply_token_auth(self.http.post(url), "POST", url, token)
+    }
+
+    pub(super) fn authed_put(&self, url: &str, token: &str) -> reqwest::RequestBuilder {
+        self.apply_token_auth(self.http.put(url), "PUT", url, token)
+    }
+
+    pub(super) fn authed_delete(&self, url: &str, token: &str) -> reqwest::RequestBuilder {
+        self.apply_token_auth(self.http.delete(url), "DELETE", url, token)
     }
 
     pub fn trust_state_dir(&self) -> Option<&std::path::Path> {
@@ -648,6 +789,7 @@ impl ElektrineApiClient {
     }
 
     fn capture_refreshed_token(&self, headers: &reqwest::header::HeaderMap) {
+        self.capture_dpop_nonce(headers);
         if let Some(val) = headers
             .get("x-refreshed-token")
             .and_then(|v| v.to_str().ok())

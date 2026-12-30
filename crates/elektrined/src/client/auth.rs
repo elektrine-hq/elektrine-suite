@@ -262,12 +262,13 @@ impl ElektrineApiClient {
             "blinded_point": BASE64_STANDARD.encode(blinded_pt)
         });
         let resp = self
-            .http
-            .post(&url)
+            .apply_dpop_issuance(self.http.post(&url), "POST", &url)
             .json(&body)
             .send()
             .await
             .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         let status = resp.status();
         if !status.is_success() {
@@ -342,12 +343,13 @@ impl ElektrineApiClient {
             body["pq_ct"] = serde_json::Value::String(pq_ct.to_string());
         }
         let resp = self
-            .http
-            .post(&url)
+            .apply_dpop_issuance(self.http.post(&url), "POST", &url)
             .json(&body)
             .send()
             .await
             .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         let status = resp.status();
         if !status.is_success() {
@@ -385,12 +387,13 @@ impl ElektrineApiClient {
         }
 
         let resp = self
-            .http
-            .post(&url)
+            .apply_dpop_issuance(self.http.post(&url), "POST", &url)
             .json(&body)
             .send()
             .await
             .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         let status = resp.status();
         if !status.is_success() {
@@ -433,12 +436,13 @@ impl ElektrineApiClient {
             body["pq_ct"] = serde_json::Value::String(pq_ct.to_string());
         }
         let resp = self
-            .http
-            .post(&url)
+            .apply_dpop_issuance(self.http.post(&url), "POST", &url)
             .json(&body)
             .send()
             .await
             .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         let status = resp.status();
         if !status.is_success() {
@@ -476,12 +480,13 @@ impl ElektrineApiClient {
         }
 
         let resp = self
-            .http
-            .post(&url)
+            .apply_dpop_issuance(self.http.post(&url), "POST", &url)
             .json(&body)
             .send()
             .await
             .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         let status = resp.status();
         if !status.is_success() {
@@ -541,12 +546,13 @@ impl ElektrineApiClient {
         }
 
         let resp = self
-            .http
-            .post(&url)
+            .apply_dpop_issuance(self.http.post(&url), "POST", &url)
             .json(&body)
             .send()
             .await
             .map_err(|e| format_transport_error("network_error", &e, self.tor_proxy))?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         let status = resp.status();
         if !status.is_success() {
@@ -1226,8 +1232,7 @@ impl ElektrineApiClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/auth/elektrined/pair", self.base_url);
         let resp = self
-            .http
-            .post(&url)
+            .apply_dpop_issuance(self.http.post(&url), "POST", &url)
             .json(&serde_json::json!({
                 "pairing_id": pairing_id,
                 "secret_hash": secret_hash,
@@ -1237,6 +1242,8 @@ impl ElektrineApiClient {
             .send()
             .await
             .map_err(|e| format_transport_error("pairing_network_error", &e, self.tor_proxy))?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_secs = parse_retry_after_secs(resp.headers()).unwrap_or(15);
@@ -1263,14 +1270,15 @@ impl ElektrineApiClient {
             encode_path_segment(pairing_id)
         );
         let resp = self
-            .http
-            .get(&url)
+            .apply_dpop_issuance(self.http.get(&url), "GET", &url)
             .header("X-Pairing-Secret", pairing_secret)
             .send()
             .await
             .map_err(|e| {
                 format_transport_error("pairing_poll_network_error", &e, self.tor_proxy)
             })?;
+
+        self.capture_dpop_nonce(resp.headers());
 
         let status = resp.status();
         if status == reqwest::StatusCode::ACCEPTED {

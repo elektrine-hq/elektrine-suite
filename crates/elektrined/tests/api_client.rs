@@ -1485,3 +1485,116 @@ async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
         );
     }
 }
+
+#[tokio::test]
+async fn dpop_bound_api_token_sends_rfc9449_dpop_headers_and_nonce() {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    let dpop_key = elektrined::crypto::dpop::DpopKey::generate();
+    let expected_jkt = dpop_key.jwk_thumbprint().to_string();
+    let payload_str =
+        format!("1:1735516800:1738108800:0:0:nonce123:dpop={expected_jkt}:abcdef0123456789");
+    let bound_token = BASE64_URL_SAFE_NO_PAD.encode(payload_str.as_bytes());
+    let expected_ath = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(bound_token.as_bytes()));
+
+    let seen_nonces: Arc<RwLock<Vec<Option<String>>>> = Arc::new(RwLock::new(Vec::new()));
+    let seen_nonces_srv = Arc::clone(&seen_nonces);
+    let expected_tok_srv = bound_token.clone();
+    let expected_ath_srv = expected_ath.clone();
+
+    let app = Router::new().route(
+        "/api/sync/changes",
+        get(move |headers: HeaderMap| {
+            let seen_nonces = Arc::clone(&seen_nonces_srv);
+            let expected_tok = expected_tok_srv.clone();
+            let expected_ath = expected_ath_srv.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert_eq!(auth, format!("DPoP {expected_tok}"));
+
+                let dpop = headers
+                    .get("dpop")
+                    .and_then(|v| v.to_str().ok())
+                    .expect("DPoP header required");
+                let parts: Vec<&str> = dpop.split('.').collect();
+                assert_eq!(parts.len(), 3, "DPoP proof must be compact JWS");
+
+                let hdr_json: serde_json::Value = serde_json::from_slice(
+                    &BASE64_URL_SAFE_NO_PAD.decode(parts[0]).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(hdr_json["typ"], "dpop+jwt");
+                assert_eq!(hdr_json["alg"], "EdDSA");
+                assert_eq!(hdr_json["jwk"]["kty"], "OKP");
+                assert_eq!(hdr_json["jwk"]["crv"], "Ed25519");
+
+                let pk_bytes: [u8; 32] = BASE64_URL_SAFE_NO_PAD
+                    .decode(hdr_json["jwk"]["x"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let vk = VerifyingKey::from_bytes(&pk_bytes).unwrap();
+                let sig_bytes: [u8; 64] = BASE64_URL_SAFE_NO_PAD
+                    .decode(parts[2])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let sig = Signature::from_bytes(&sig_bytes);
+                let signing_input = format!("{}.{}", parts[0], parts[1]);
+                vk.verify(signing_input.as_bytes(), &sig)
+                    .expect("EdDSA DPoP signature must verify");
+
+                let claims: serde_json::Value = serde_json::from_slice(
+                    &BASE64_URL_SAFE_NO_PAD.decode(parts[1]).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(claims["htm"], "GET");
+                assert!(
+                    claims["htu"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("/api/sync/changes"),
+                    "htu must strip query string, got {:?}",
+                    claims["htu"]
+                );
+                assert!(!claims["htu"].as_str().unwrap().contains('?'));
+                assert_eq!(claims["ath"], expected_ath);
+
+                seen_nonces
+                    .write()
+                    .await
+                    .push(claims.get("nonce").and_then(|v| v.as_str()).map(String::from));
+
+                (
+                    StatusCode::OK,
+                    [("DPoP-Nonce", "server-nonce-abc123")],
+                    Json(json!({"changes": [], "latest_version": 7})),
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = ElektrineApiClient::new(&base_url).with_dpop_key(dpop_key);
+    assert_eq!(client.dpop_jkt(), expected_jkt);
+
+    let first = client.get_sync_changes(&bound_token, 5).await.unwrap();
+    assert_eq!(first["latest_version"], 7);
+
+    let second = client.get_sync_changes(&bound_token, 7).await.unwrap();
+    assert_eq!(second["latest_version"], 7);
+
+    let nonces = seen_nonces.read().await;
+    assert_eq!(nonces.len(), 2);
+    assert_eq!(nonces[0], None);
+    assert_eq!(nonces[1].as_deref(), Some("server-nonce-abc123"));
+}

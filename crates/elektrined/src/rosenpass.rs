@@ -169,10 +169,13 @@ pub async fn run_rosenpass_handshake_once(
     opts: &RosenpassRekeyOptions,
 ) -> Result<(u64, Zeroizing<[u8; 32]>, String), String> {
     let info_url = format!("{}/api/maid/servers/{}/rosenpass", base_url.trim_end_matches('/'), opts.server_id);
-    let info_resp = http
-        .get(&info_url)
-        .bearer_auth(token)
-        .send()
+    let info_resp = crate::client::apply_default_token_auth(
+        http.get(&info_url),
+        "GET",
+        &info_url,
+        token,
+    )
+    .send()
         .await
         .map_err(|e| format!("rosenpass_info_network_error: {e}"))?;
     if !info_resp.status().is_success() {
@@ -205,11 +208,14 @@ pub async fn run_rosenpass_handshake_once(
         base_url.trim_end_matches('/'),
         opts.server_id
     );
-    let hs_resp = http
-        .post(&hs_url)
-        .bearer_auth(token)
-        .json(&serde_json::json!({ "init_hello": init_hello_to_json(&init_hello) }))
-        .send()
+    let hs_resp = crate::client::apply_default_token_auth(
+        http.post(&hs_url),
+        "POST",
+        &hs_url,
+        token,
+    )
+    .json(&serde_json::json!({ "init_hello": init_hello_to_json(&init_hello) }))
+    .send()
         .await
         .map_err(|e| format!("rosenpass_handshake_network_error: {e}"))?;
     if !hs_resp.status().is_success() {

@@ -16,9 +16,7 @@ impl ElektrineApiClient {
             encode_path_segment(event_uid)
         );
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("caldav_get_network_error: {e}"))?;
@@ -48,9 +46,7 @@ impl ElektrineApiClient {
             encode_path_segment(event_uid)
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .header("Content-Type", "text/calendar; charset=utf-8")
             .body(ical_body.to_string())
             .send()
@@ -77,9 +73,7 @@ impl ElektrineApiClient {
             encode_path_segment(contact_uid)
         );
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("carddav_get_network_error: {e}"))?;
@@ -107,9 +101,7 @@ impl ElektrineApiClient {
             encode_path_segment(contact_uid)
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .header("Content-Type", "text/vcard; charset=utf-8")
             .body(vcard_body.to_string())
             .send()
@@ -137,9 +129,7 @@ impl ElektrineApiClient {
             clean_path
         );
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("soma_get_network_error: {e}"))?;
@@ -168,9 +158,7 @@ impl ElektrineApiClient {
             clean_path
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .header("Content-Type", "application/octet-stream")
             .body(data.to_vec())
             .send()
@@ -199,9 +187,7 @@ impl ElektrineApiClient {
             encode_path_segment(event_uid)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("caldav_delete_network_error: {e}"))?;
@@ -226,9 +212,7 @@ impl ElektrineApiClient {
             encode_path_segment(contact_uid)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("carddav_delete_network_error: {e}"))?;
@@ -254,9 +238,7 @@ impl ElektrineApiClient {
             clean_path
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("soma_delete_network_error: {e}"))?;
@@ -277,9 +259,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/soma/upload", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(&serde_json::json!({
                 "folder": folder,
                 "filename": transport_filename,
@@ -306,9 +286,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/soma/uploads", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -337,9 +315,7 @@ impl ElektrineApiClient {
             index
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .header("Content-Type", "application/octet-stream")
             .body(chunk_bytes.to_vec())
             .send()
@@ -365,9 +341,7 @@ impl ElektrineApiClient {
             encode_path_segment(session_id)
         );
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -389,9 +363,7 @@ impl ElektrineApiClient {
             encode_path_segment(session_id)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("soma_chunk_abort_network_error: {e}"))?;
@@ -417,9 +389,7 @@ impl ElektrineApiClient {
             payload["encrypted_meta"] = meta.clone();
         }
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(&payload)
             .send()
             .await
@@ -437,9 +407,7 @@ impl ElektrineApiClient {
     pub async fn delete_soma_file_by_id(&self, token: &str, id: &str) -> Result<(), String> {
         let url = format!("{}/api/soma/{}", self.base_url, encode_path_segment(id));
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("zk_soma_delete_network_error: {e}"))?;
@@ -454,9 +422,7 @@ impl ElektrineApiClient {
     pub async fn delete_soma_folder(&self, token: &str, path: &str) -> Result<(), String> {
         let url = format!("{}/api/soma/folders", self.base_url);
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .json(&serde_json::json!({ "path": path }))
             .send()
             .await
@@ -472,9 +438,7 @@ impl ElektrineApiClient {
     pub async fn list_api_calendars(&self, token: &str) -> Result<Vec<serde_json::Value>, String> {
         let url = format!("{}/api/calendars", self.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("calendar_api_list_network_error: {e}"))?;
@@ -510,9 +474,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/calendars", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -551,9 +513,7 @@ impl ElektrineApiClient {
                 encode_path_segment(calendar_id)
             );
             let resp = self
-                .http
-                .get(&url)
-                .bearer_auth(token)
+                .authed_get(&url, token)
                 .query(&[("limit", PAGE_LIMIT), ("offset", offset)])
                 .send()
                 .await
@@ -597,9 +557,7 @@ impl ElektrineApiClient {
             encode_path_segment(calendar_id)
         );
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -632,9 +590,7 @@ impl ElektrineApiClient {
             encode_path_segment(event_id)
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .json(payload)
             .send()
             .await
@@ -666,9 +622,7 @@ impl ElektrineApiClient {
             encode_path_segment(event_id)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("calendar_api_event_delete_network_error: {e}"))?;
@@ -690,9 +644,7 @@ impl ElektrineApiClient {
         while all_contacts.len() < MAX_CONTACTS {
             let url = format!("{}/api/contacts", self.base_url);
             let resp = self
-                .http
-                .get(&url)
-                .bearer_auth(token)
+                .authed_get(&url, token)
                 .query(&[("limit", PAGE_LIMIT), ("offset", offset)])
                 .send()
                 .await
@@ -738,9 +690,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/contacts", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -773,9 +723,7 @@ impl ElektrineApiClient {
             encode_path_segment(contact_id)
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .json(payload)
             .send()
             .await
@@ -803,9 +751,7 @@ impl ElektrineApiClient {
             encode_path_segment(contact_id)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("contacts_api_delete_network_error: {e}"))?;
@@ -823,9 +769,7 @@ impl ElektrineApiClient {
     ) -> Result<Vec<serde_json::Value>, String> {
         let url = format!("{}/api/engram/projects", self.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("engram_api_projects_network_error: {e}"))?;
@@ -860,9 +804,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/engram/projects", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -895,9 +837,7 @@ impl ElektrineApiClient {
         while all.len() < MAX_SOURCES {
             let url = format!("{}/api/engram/sources", self.base_url);
             let resp = self
-                .http
-                .get(&url)
-                .bearer_auth(token)
+                .authed_get(&url, token)
                 .query(&[
                     ("include_content", "true"),
                     ("limit", &PAGE_LIMIT.to_string()),
@@ -940,9 +880,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/engram/sources", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+            .authed_post(&url, token)
             .json(payload)
             .send()
             .await
@@ -975,9 +913,7 @@ impl ElektrineApiClient {
             encode_path_segment(source_id)
         );
         let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(token)
+            .authed_put(&url, token)
             .json(payload)
             .send()
             .await
@@ -1009,9 +945,7 @@ impl ElektrineApiClient {
             encode_path_segment(source_id)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("engram_api_delete_network_error: {e}"))?;
@@ -1034,9 +968,7 @@ impl ElektrineApiClient {
             encode_path_segment(project_id)
         );
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(token)
+            .authed_delete(&url, token)
             .send()
             .await
             .map_err(|e| format!("engram_api_delete_project_network_error: {e}"))?;
@@ -1055,9 +987,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/sync/changes", self.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .query(&[("cursor", since_version), ("since", since_version)])
             .send()
             .await
@@ -1087,9 +1017,7 @@ impl ElektrineApiClient {
     ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/vault/search-snapshot", self.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
+            .authed_get(&url, token)
             .send()
             .await
             .map_err(|e| format!("snapshot_network_error: {e}"))?;

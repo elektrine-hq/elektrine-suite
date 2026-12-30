@@ -98,6 +98,9 @@ async fn main() {
     if let Err(err) = elektrined::client::init_pq_opaque_pins_from_dir(&cfg.vault_path) {
         eprintln!("elektrined warning: failed to load persisted PQ-OPAQUE pins: {err}");
     }
+    if let Err(err) = elektrined::client::init_dpop_key_from_dir(&cfg.vault_path) {
+        eprintln!("elektrined warning: failed to load persisted DPoP key: {err}");
+    }
 
     match cfg.action {
         CliAction::PrintHelp => {
