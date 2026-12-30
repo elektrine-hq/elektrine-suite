@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod http;
 pub mod imap;
 pub mod keychain;
+pub mod rosenpass;
 pub mod service;
 pub mod smtp;
 pub mod sync;

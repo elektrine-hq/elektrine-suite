@@ -151,6 +151,9 @@ pub struct DaemonSyncState {
     pub last_update_check_at: Option<Instant>,
     pub account_theme: Option<crate::client::AccountTheme>,
     pub last_theme_refresh_at: Option<Instant>,
+    pub omr_ghost_pool_enabled: bool,
+    pub omr_key_registered: bool,
+    pub last_omr_scan_at: Option<Instant>,
 }
 
 impl Drop for DaemonSyncState {
@@ -280,6 +283,9 @@ impl DaemonSyncState {
             last_update_check_at: None,
             account_theme: None,
             last_theme_refresh_at: None,
+            omr_ghost_pool_enabled: false,
+            omr_key_registered: false,
+            last_omr_scan_at: None,
         }
     }
 
@@ -566,6 +572,7 @@ mod engram;
 #[path = "tests.rs"]
 mod engram_webdav_tests;
 mod loop_sync;
+mod omr_sync;
 mod outbound_dav;
 mod outbound_mail;
 mod soma;

@@ -146,6 +146,13 @@ pub enum CliAction {
     VerifyTransparency {
         json: bool,
     },
+    RosenpassRekey {
+        server_id: u64,
+        interface: String,
+        peer_pubkey: Option<String>,
+        psk_out: Option<PathBuf>,
+        once: bool,
+    },
     PrintHelp,
     PrintVersion,
 }
@@ -535,6 +542,9 @@ impl Config {
                 "unmount-drive" | "unmount" => {
                     cfg.action = CliAction::UnmountDrive;
                 }
+                "rosenpass-rekey" => {
+                    return Self::parse_rosenpass_rekey_subcommand(&args[i + 1..]);
+                }
                 "service" => {
                     i += 1;
                     match args.get(i).map(|s| s.as_str()) {
@@ -922,6 +932,75 @@ impl Config {
             cfg.kt_witness_quorum = 0;
         }
         cfg.action = CliAction::VerifyTransparency { json };
+        Ok(cfg)
+    }
+
+    fn parse_rosenpass_rekey_subcommand(sub_args: &[String]) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        let mut server_id: Option<u64> = None;
+        let mut interface = "wg0".to_string();
+        let mut peer_pubkey: Option<String> = None;
+        let mut psk_out: Option<PathBuf> = None;
+        let mut once = false;
+
+        let mut i = 0;
+        while i < sub_args.len() {
+            match sub_args[i].as_str() {
+                "-h" | "--help" | "help" => {
+                    cfg.action = CliAction::PrintHelp;
+                    return Ok(cfg);
+                }
+                "--once" => {
+                    once = true;
+                }
+                "--server-id" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--server-id requires a server ID")?;
+                    server_id = Some(
+                        val.trim()
+                            .parse::<u64>()
+                            .map_err(|e| format!("Invalid --server-id: {e}"))?,
+                    );
+                }
+                "--interface" | "-i" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--interface requires an interface name")?;
+                    interface = val.trim().to_string();
+                }
+                "--peer-pubkey" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--peer-pubkey requires a WireGuard pubkey")?;
+                    peer_pubkey = Some(val.trim().to_string());
+                }
+                "--psk-out" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--psk-out requires a file path")?;
+                    psk_out = Some(PathBuf::from(val));
+                }
+                "--server" | "--server-url" => {
+                    i += 1;
+                    let val = sub_args.get(i).ok_or("--server-url requires a URL")?;
+                    cfg.server_url = val.trim().to_string();
+                }
+                "--tor" => {
+                    cfg.tor_enabled = true;
+                    cfg.tor_explicit = true;
+                }
+                other => return Err(format!("Unknown rosenpass-rekey argument: {other}")),
+            }
+            i += 1;
+        }
+        let server_id = server_id
+            .filter(|&id| id > 0)
+            .ok_or("rosenpass-rekey requires --server-id <id>")?;
+        crate::client::validate_server_url(&cfg.server_url, cfg.tor_enabled)?;
+        cfg.action = CliAction::RosenpassRekey {
+            server_id,
+            interface,
+            peer_pubkey,
+            psk_out,
+            once,
+        };
         Ok(cfg)
     }
 

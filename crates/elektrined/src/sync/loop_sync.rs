@@ -739,6 +739,13 @@ pub(super) async fn sync_daemon_locked(
                     st.account_theme = Some(theme);
                     st.last_theme_refresh_at = Some(Instant::now());
                 }
+                let omr_enabled = mb_json
+                    .get("mailbox")
+                    .and_then(|m| m.get("private_storage"))
+                    .and_then(|p| p.get("omr_ghost_pool_enabled"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                state.write().await.omr_ghost_pool_enabled = omr_enabled;
                 let import_res = {
                     let mut v = vault.write().await;
                     v.import_wrapped_mailbox_keys(&mb_json)
@@ -2424,6 +2431,15 @@ pub(super) async fn sync_daemon_locked(
             }
         }
         mail_sweep_clean = tick_rate_limit_secs.is_none() && !mail_folder_fetch_had_error;
+        let _ = super::omr_sync::maybe_scan_omr_ghost_pool(
+            &api_client,
+            vault,
+            state,
+            subkeys.as_ref(),
+            user_id,
+            full_sweep,
+        )
+        .await;
     }
 
     if !complete_folder_snapshots.is_empty() {

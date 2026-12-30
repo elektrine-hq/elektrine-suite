@@ -256,6 +256,26 @@ async fn main() {
                 }
             }
         }
+        CliAction::RosenpassRekey {
+            server_id,
+            ref interface,
+            ref peer_pubkey,
+            ref psk_out,
+            once,
+        } => {
+            let opts = elektrined::rosenpass::RosenpassRekeyOptions {
+                server_id,
+                interface: interface.clone(),
+                peer_pubkey: peer_pubkey.clone(),
+                psk_out: psk_out.clone(),
+                once,
+            };
+            if let Err(err) = elektrined::rosenpass::run_rosenpass_rekey_loop(&cfg, &opts).await {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         CliAction::RunDaemon => {}
     }
 

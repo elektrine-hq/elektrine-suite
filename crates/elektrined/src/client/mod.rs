@@ -480,6 +480,9 @@ fn encode_dav_subpath(raw_path: &str) -> String {
 }
 
 impl ElektrineApiClient {
+    pub fn http_client(&self) -> &Client {
+        &self.http
+    }
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
