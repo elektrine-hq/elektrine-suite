@@ -488,11 +488,23 @@ impl ElektrineApiClient {
         &self,
         token: &str,
         domain: Option<&str>,
-    ) -> Result<Vec<(String, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])>, String> {
+        recipients: Option<&[String]>,
+    ) -> Result<(Vec<(String, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])>, bool), String> {
         let url = format!("{}/api/emails/outbound-seal-keys", self.base_url);
         let mut req = self.authed_get(&url, token);
         if let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.query(&[("domain", dom)]);
+        }
+        if let Some(rcpts) = recipients {
+            let joined = rcpts
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !joined.is_empty() {
+                req = req.query(&[("recipients", joined.as_str())]);
+            }
         }
         let resp = req
             .send()
@@ -504,6 +516,13 @@ impl ElektrineApiClient {
         let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
             .await
             .map_err(|e| format!("invalid_outbound_seal_keys_json: {e}"))?;
+        let has_local_recipient = val
+            .get("has_local_recipient")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if has_local_recipient {
+            return Ok((Vec::new(), true));
+        }
         let mut out = Vec::new();
         if let Some(keys) = val.get("keys").and_then(|v| v.as_array()) {
             for entry in keys {
@@ -522,7 +541,7 @@ impl ElektrineApiClient {
                 }
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
 
     pub async fn send_remote_email(
@@ -604,7 +623,7 @@ impl ElektrineApiClient {
         addresses: &[String],
     ) -> Result<serde_json::Value, String> {
         if addresses.is_empty() {
-            return Ok(serde_json::json!({ "keys": {} }));
+            return Ok(serde_json::json!({ "keys": {}, "local_recipients": [] }));
         }
         let url = format!("{}/api/emails/recipient-keys", self.base_url);
         let resp = self
@@ -639,6 +658,17 @@ impl ElektrineApiClient {
             .collect();
 
         let keys_map_opt = extract_recipient_keys_map(&json_val);
+        let local_recipients: Vec<String> = json_val
+            .get("local_recipients")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Some(ref kt_pub_b64) = self.trusted_kt_pubkey_b64 {
             let (tree_size, root_hash) = match self.verified_kt_checkpoint.clone() {
@@ -725,7 +755,10 @@ impl ElektrineApiClient {
                     verified_map.insert(norm_addr, canonical_recipient_key_json(&parsed_key));
                 }
             }
-            return Ok(serde_json::json!({ "keys": verified_map }));
+            return Ok(serde_json::json!({
+                "keys": verified_map,
+                "local_recipients": local_recipients
+            }));
         }
 
         if let Some(keys_map) = keys_map_opt {
@@ -745,7 +778,10 @@ impl ElektrineApiClient {
             }
         }
 
-        Ok(serde_json::json!({ "keys": verified_map }))
+        Ok(serde_json::json!({
+            "keys": verified_map,
+            "local_recipients": local_recipients
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]

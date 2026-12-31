@@ -683,10 +683,22 @@ pub async fn build_outbound_email_payload_with_pins(
     let mut recipient_envelopes = serde_json::Map::new();
     let mut recipient_previews = serde_json::Map::new();
     let mut recipient_attachments = serde_json::Map::new();
+    let mut local_recipients_set: HashSet<String> = HashSet::new();
     if (email_key.is_some() || own_mailbox_pubkey.is_some()) && !recipients.is_empty() {
         let keys_resp = api_client
             .lookup_recipient_public_keys(token, recipients)
             .await?;
+        if let Some(arr) = keys_resp.get("local_recipients").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    let norm = extract_clean_email_token(raw)
+                        .unwrap_or_else(|| raw.trim().to_ascii_lowercase());
+                    if !norm.is_empty() {
+                        local_recipients_set.insert(norm);
+                    }
+                }
+            }
+        }
         let keys_map_opt = crate::client::extract_recipient_keys_map(&keys_resp);
 
         let pin_scope = api_client.base_url().trim_end_matches('/');
@@ -876,12 +888,20 @@ pub async fn build_outbound_email_payload_with_pins(
         // Attempt direct client-side OutboundSeal v2 to mta-outbound's SEV-SNP-attested
         // X-Wing keys when sending exclusively to external recipients so elektrine_app
         // never observes plaintext subject, body, attachments, or recipients.
-        let sealed_direct = if recipient_envelopes.is_empty() {
-            if let Ok(seal_keys) = api_client
-                .fetch_outbound_seal_keys(token, Some(&sender_domain))
+        // Skip whenever any recipient is a hosted local address so InternalOrigin
+        // direct internal delivery applies instead of external SMTP loopback.
+        let has_local_recipient = !local_recipients_set.is_empty()
+            && recipients.iter().any(|r| {
+                let norm =
+                    extract_clean_email_token(r).unwrap_or_else(|| r.trim().to_ascii_lowercase());
+                local_recipients_set.contains(&norm)
+            });
+        let sealed_direct = if recipient_envelopes.is_empty() && !has_local_recipient {
+            if let Ok((seal_keys, server_reports_local)) = api_client
+                .fetch_outbound_seal_keys(token, Some(&sender_domain), Some(recipients))
                 .await
             {
-                if !seal_keys.is_empty() {
+                if !server_reports_local && !seal_keys.is_empty() {
                     let mut mta_map = serde_json::Map::new();
                     mta_map.insert("from".to_string(), serde_json::Value::String(from.to_string()));
                     mta_map.insert(

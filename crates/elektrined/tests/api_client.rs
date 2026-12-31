@@ -1598,3 +1598,88 @@ async fn dpop_bound_api_token_sends_rfc9449_dpop_headers_and_nonce() {
     assert_eq!(nonces[0], None);
     assert_eq!(nonces[1].as_deref(), Some("server-nonce-abc123"));
 }
+
+#[tokio::test]
+async fn outbound_seal_keys_and_recipient_keys_preserve_local_recipient_guard() {
+    let seen_recipients_param = Arc::new(RwLock::new(None::<String>));
+    let seen_clone = seen_recipients_param.clone();
+    let app = Router::new()
+        .route(
+            "/api/emails/recipient-keys",
+            post(|| async {
+                Json(json!({
+                    "keys": {},
+                    "local_recipients": ["localuser@elektrine.com"]
+                }))
+            }),
+        )
+        .route(
+            "/api/emails/outbound-seal-keys",
+            get(move |uri: axum::http::Uri| {
+                let seen_clone = seen_clone.clone();
+                async move {
+                    let rcpts = reqwest::Url::parse(&format!("http://localhost{}", uri))
+                        .ok()
+                        .and_then(|u| {
+                            u.query_pairs()
+                                .find(|(k, _)| k == "recipients")
+                                .map(|(_, v)| v.into_owned())
+                        });
+                    *seen_clone.write().await = rcpts.clone();
+                    let is_local = rcpts
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("localuser@elektrine.com");
+                    if is_local {
+                        Json(json!({ "keys": [], "has_local_recipient": true }))
+                    } else {
+                        Json(json!({
+                            "keys": [{
+                                "key_id": "mta-k1",
+                                "xwing_public_key": BASE64_STANDARD.encode([0x42u8; elektrine_core::XWING_PUBLIC_KEY_LEN])
+                            }],
+                            "has_local_recipient": false
+                        }))
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = ElektrineApiClient::new(&base_url);
+    let rcpts = vec!["localuser@elektrine.com".to_string()];
+
+    let rk = client
+        .lookup_recipient_public_keys("tok", &rcpts)
+        .await
+        .unwrap();
+    assert_eq!(
+        rk["local_recipients"],
+        json!(["localuser@elektrine.com"])
+    );
+
+    let (local_keys, has_local) = client
+        .fetch_outbound_seal_keys("tok", Some("elektrine.com"), Some(&rcpts))
+        .await
+        .unwrap();
+    assert!(has_local);
+    assert!(local_keys.is_empty());
+    assert_eq!(
+        seen_recipients_param.read().await.as_deref(),
+        Some("localuser@elektrine.com")
+    );
+
+    let ext_rcpts = vec!["external@remote.example".to_string()];
+    let (ext_keys, ext_has_local) = client
+        .fetch_outbound_seal_keys("tok", Some("elektrine.com"), Some(&ext_rcpts))
+        .await
+        .unwrap();
+    assert!(!ext_has_local);
+    assert_eq!(ext_keys.len(), 1);
+    assert_eq!(ext_keys[0].0, "mta-k1");
+}

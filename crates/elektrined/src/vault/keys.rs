@@ -71,6 +71,28 @@ impl VaultStore {
             || !self.private_rsa_keys.is_empty()
     }
 
+    pub fn hybrid_x25519_secret_keys(&self) -> Vec<zeroize::Zeroizing<[u8; 32]>> {
+        if !self.unlocked {
+            return Vec::new();
+        }
+        let mut keys: Vec<zeroize::Zeroizing<[u8; 32]>> = Vec::new();
+        let mut push_unique = |sk: &[u8; 32]| {
+            if !keys.iter().any(|existing| bool::from(existing[..].ct_eq(sk))) {
+                keys.push(zeroize::Zeroizing::new(*sk));
+            }
+        };
+        for (x_sk, _) in &self.private_hybrid_raw_keys {
+            push_unique(x_sk);
+        }
+        for bundle in self.private_hybrid_keys.values() {
+            push_unique(bundle.x25519_secret_key());
+        }
+        if let Some(active_sk) = &self.active_sk {
+            push_unique(active_sk.x25519_secret_key());
+        }
+        keys
+    }
+
     pub fn mailbox_public_key(&self) -> Option<&serde_json::Value> {
         self.mailbox_public_key.as_ref()
     }
