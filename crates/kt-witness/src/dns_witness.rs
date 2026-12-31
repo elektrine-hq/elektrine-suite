@@ -483,7 +483,7 @@ fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
             let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(k, _)| *k);
             let mut sorted = serde_json::Map::with_capacity(entries.len());
             for (k, v) in entries {
                 sorted.insert(k.clone(), canonicalize_json_value(v));
@@ -1085,7 +1085,7 @@ pub async fn run_dns_witness_sweep(
                 continue;
             };
             match outcome {
-                Ok((status_code, body)) if status_code == 200 => {
+                Ok((200, body)) => {
                     if key == "elektrine-build.json" {
                         match digest_elektrine_build_json(&body) {
                             Ok(digest) => {

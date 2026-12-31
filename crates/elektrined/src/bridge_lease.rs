@@ -407,11 +407,11 @@ pub fn derive_wireguard_ui_setup_token_v2(
     let mut hasher = Sha256::new();
     hasher.update(BRIDGE_UI_SETUP_TOKEN_DOMAIN);
     hasher.update(lease_secret_b64.trim().as_bytes());
-    hasher.update(&[0u8]);
+    hasher.update([0u8]);
     hasher.update(measurement.trim().to_ascii_lowercase().as_bytes());
-    hasher.update(&[0u8]);
+    hasher.update([0u8]);
     hasher.update(boot_id.trim().as_bytes());
-    hasher.update(&[0u8]);
+    hasher.update([0u8]);
     hasher.update(session_pubkey_b64.trim().as_bytes());
     let digest = hasher.finalize();
     Zeroizing::new(HEXLOWER.encode(&digest[..16]))

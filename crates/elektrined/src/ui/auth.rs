@@ -1035,8 +1035,10 @@ mod bridge_setup_token_tests {
 
     #[tokio::test]
     async fn consume_bridge_ui_setup_token_invalidates_and_zeroizes_after_onboarding() {
-        let mut cfg = crate::config::Config::default();
-        cfg.bridge_ui_setup_token = Some(Zeroizing::new("0123456789abcdef0123456789abcdef".into()));
+        let cfg = crate::config::Config {
+            bridge_ui_setup_token: Some(Zeroizing::new("0123456789abcdef0123456789abcdef".into())),
+            ..crate::config::Config::default()
+        };
         let shared = std::sync::Arc::new(tokio::sync::RwLock::new(cfg));
 
         let temp_vault = std::env::temp_dir().join(format!(

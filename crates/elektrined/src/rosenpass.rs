@@ -391,7 +391,7 @@ pub async fn run_rosenpass_rekey_loop(cfg: &Config, opts: &RosenpassRekeyOptions
                 eprintln!(
                     "elektrined rosenpass: rotated X-Wing PQ-PSK for server #{} ({}...) on interface '{}'; next rekey in {}s",
                     opts.server_id,
-                    &server_wg_pk.chars().take(12).collect::<String>(),
+                    server_wg_pk.chars().take(12).collect::<String>(),
                     opts.interface,
                     interval_secs
                 );

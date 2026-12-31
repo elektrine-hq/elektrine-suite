@@ -78,7 +78,7 @@ fn parse_scan_digest_json(val: &serde_json::Value) -> Result<OmrScanDigest, Stri
 ///
 /// Uses the exact same deterministic keypair derived from `subkeys.email_key`
 /// as Webmail (`omr_client.js`), decrypts recovered CTX-AES-256-GCM CAS blobs
-/// + inner Hybrid PQ V4 envelopes, and stores new emails directly into local
+/// and inner Hybrid PQ V4 envelopes, and stores new emails directly into local
 /// IMAP `INBOX` (`ghost-<cas_id_prefix>`).
 pub(super) async fn maybe_scan_omr_ghost_pool(
     api_client: &ElektrineApiClient,
