@@ -3,20 +3,23 @@ use crate::config::Config;
 use crate::crypto::b64::*;
 use crate::keychain::load_daemon_session;
 use data_encoding::HEXLOWER;
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
 use elektrine_core::{
     RosenpassInitHello, RosenpassRespHello, XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN,
     XWingSecretKey, rosenpass_finalize, rosenpass_initiate,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 const ROSENPASS_PROTOCOL_ID: &str = "elektrine-rosenpass-xwing-v1";
+const ROSENPASS_PINS_FILE: &str = "rosenpass_pins.json";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RosenpassServerInfo {
@@ -44,7 +47,52 @@ pub struct RosenpassRekeyOptions {
     pub interface: String,
     pub peer_pubkey: Option<String>,
     pub psk_out: Option<PathBuf>,
+    pub expected_xwing_pk: Option<String>,
+    pub attestation_pubkey: Option<String>,
+    pub server_wg_pubkey: Option<String>,
+    pub pin_store_dir: Option<PathBuf>,
     pub once: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosenpassServerPin {
+    pub server_wg_public_key: String,
+    pub xwing_public_key_sha256: String,
+    #[serde(default)]
+    pub attestation_ed25519_pubkey: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRosenpassServerKey {
+    pub xwing_sha256: String,
+    pub updated_pin: RosenpassServerPin,
+    pub authenticated_by_pinned_attestation: bool,
+    pub authenticated_by_explicit_pin: bool,
+}
+
+fn rosenpass_pin_key(base_url: &str, server_id: u64) -> String {
+    format!("{}|{server_id}", base_url.trim().trim_end_matches('/'))
+}
+
+pub fn load_rosenpass_pins(dir: &Path) -> Result<BTreeMap<String, RosenpassServerPin>, String> {
+    let path = dir.join(ROSENPASS_PINS_FILE);
+    let raw = match crate::keychain::read_owner_file(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("rosenpass_pin_store_read_error: {e}")),
+    };
+    serde_json::from_slice(&raw)
+        .map_err(|e| format!("rosenpass_pin_store_corrupted: {e}"))
+}
+
+pub fn save_rosenpass_pins(
+    dir: &Path,
+    pins: &BTreeMap<String, RosenpassServerPin>,
+) -> Result<(), String> {
+    crate::keychain::ensure_secure_dir(dir)?;
+    let bytes = serde_json::to_vec_pretty(pins)
+        .map_err(|e| format!("rosenpass_pin_store_serialize_error: {e}"))?;
+    crate::keychain::write_owner_only_file(&dir.join(ROSENPASS_PINS_FILE), &bytes)
 }
 
 fn decode_fixed<const N: usize>(b64: &str, label: &str) -> Result<[u8; N], String> {
@@ -89,32 +137,113 @@ pub fn resp_hello_from_json(val: &serde_json::Value) -> Result<RosenpassRespHell
     })
 }
 
+fn validate_wg_interface_name(interface: &str) -> Result<&str, String> {
+    let trimmed = interface.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid WireGuard interface name '{interface}'"));
+    }
+    Ok(trimmed)
+}
+
 fn read_wg_interface_pubkey(interface: &str) -> Result<String, String> {
+    let iface = validate_wg_interface_name(interface)?;
     let out = Command::new("wg")
-        .args(["show", interface, "public-key"])
+        .args(["show", iface, "public-key"])
         .output()
-        .map_err(|e| format!("failed to run 'wg show {interface} public-key': {e}"))?;
+        .map_err(|e| format!("failed to run 'wg show {iface} public-key': {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "'wg show {interface} public-key' failed: {}",
+            "'wg show {iface} public-key' failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     let pk = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if pk.is_empty() {
         return Err(format!(
-            "WireGuard interface '{interface}' returned an empty public key"
+            "WireGuard interface '{iface}' returned an empty public key"
         ));
     }
     Ok(pk)
 }
 
-fn apply_wg_psk(interface: &str, server_wg_pk_b64: &str, psk_bytes: &[u8; 32]) -> Result<(), String> {
+pub fn parse_wg_peers_output(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn read_wg_interface_peers(interface: &str) -> Result<Vec<String>, String> {
+    let iface = validate_wg_interface_name(interface)?;
+    let out = Command::new("wg")
+        .args(["show", iface, "peers"])
+        .output()
+        .map_err(|e| format!("failed to run 'wg show {iface} peers': {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "'wg show {iface} peers' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(parse_wg_peers_output(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn verify_wg_peer_configured(
+    interface: &str,
+    server_wg_pk_b64: &str,
+    configured_peers: &[String],
+    expected_server_wg_pin: Option<&str>,
+) -> Result<(), String> {
+    let iface = validate_wg_interface_name(interface)?;
+    let target = server_wg_pk_b64.trim();
+    if target.is_empty() {
+        return Err("rosenpass_empty_server_wg_pubkey".to_string());
+    }
+    if let Some(pin) = expected_server_wg_pin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !ct_eq_str(pin, target)
+    {
+        return Err(format!(
+            "rosenpass_server_wg_pubkey_mismatch: API peer '{target}' does not match pinned --server-wg-pubkey"
+        ));
+    }
+    if !configured_peers
+        .iter()
+        .any(|peer| ct_eq_str(peer.trim(), target))
+    {
+        return Err(format!(
+            "rosenpass_unknown_wg_peer: peer '{target}' is not configured on WireGuard interface '{iface}'; refusing to create dummy peer"
+        ));
+    }
+    Ok(())
+}
+
+fn apply_wg_psk(
+    interface: &str,
+    server_wg_pk_b64: &str,
+    psk_bytes: &[u8; 32],
+    expected_server_wg_pin: Option<&str>,
+) -> Result<(), String> {
+    let iface = validate_wg_interface_name(interface)?;
+    let configured_peers = read_wg_interface_peers(iface)?;
+    verify_wg_peer_configured(
+        iface,
+        server_wg_pk_b64,
+        &configured_peers,
+        expected_server_wg_pin,
+    )?;
+
     let psk_line = Zeroizing::new(format!("{}\n", BASE64_STANDARD.encode(psk_bytes)));
     let mut child = Command::new("wg")
         .args([
             "set",
-            interface,
+            iface,
             "peer",
             server_wg_pk_b64.trim(),
             "preshared-key",
@@ -165,16 +294,51 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
 }
 
+fn verify_strict_ed25519_key_bind(
+    att_pk_b64: &str,
+    sig_b64: &str,
+    server_id: u64,
+    server_wg_pk: &str,
+    actual_xwing_sha256: &str,
+) -> Result<(), String> {
+    let pk_bytes = decode_fixed::<32>(att_pk_b64, "attestation_ed25519_pubkey")?;
+    let sig_bytes = decode_fixed::<64>(sig_b64, "server_xwing_public_key_signature")?;
+    let vk = Ed25519VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|_| "rosenpass_attestation_pubkey_invalid".to_string())?;
+    if vk.is_weak() {
+        return Err("rosenpass_attestation_pubkey_weak".to_string());
+    }
+    let sig = Ed25519Signature::from_bytes(&sig_bytes);
+    let signing_msg = format!(
+        "elektrine:rosenpass:xwing:v1:key-bind|{}|{}|{}",
+        server_id,
+        server_wg_pk.trim(),
+        actual_xwing_sha256
+    );
+    vk.verify_strict(signing_msg.as_bytes(), &sig)
+        .map_err(|_| "rosenpass_attestation_signature_invalid".to_string())
+}
+
 /// Verifies `RosenpassServerInfo.server_xwing_public_key` against protocol
-/// metadata, optional response SHA-256 fingerprint, optional expected/pinned
-/// key or fingerprint, and optional Ed25519 attestation signature.
-pub fn verify_server_xwing_key(
+/// metadata, optional response SHA-256 fingerprint, optional explicit X-Wing /
+/// WireGuard / Ed25519 attestation pins, and optional persisted TOFU pin state.
+///
+/// Security invariants:
+/// 1. Whenever `attestation_ed25519_pubkey` is present (in config, TOFU pin, or
+///    API response), a valid strict Ed25519 `server_xwing_public_key_signature`
+///    over the canonical key-bind payload is mandatory (fail-closed).
+/// 2. When a persisted TOFU pin exists, any X-Wing key rotation is refused
+///    unless authenticated by a valid signature from the configured/pinned
+///    attestation key OR an explicit `--expected-xwing-pk` pin.
+pub fn verify_server_xwing_key_with_pin(
     info: &RosenpassServerInfo,
     expected_server_id: u64,
     server_xwing_pk: &[u8; XWING_PUBLIC_KEY_LEN],
     expected_xwing_pin: Option<&str>,
     expected_attestation_pubkey_b64: Option<&str>,
-) -> Result<String, String> {
+    expected_server_wg_pubkey_b64: Option<&str>,
+    persisted_pin: Option<&RosenpassServerPin>,
+) -> Result<VerifiedRosenpassServerKey, String> {
     if info.protocol.trim() != ROSENPASS_PROTOCOL_ID {
         return Err(format!(
             "rosenpass_unsupported_protocol: {}",
@@ -188,6 +352,15 @@ pub fn verify_server_xwing_key(
         ));
     }
 
+    let server_wg_trimmed = info.server_wg_public_key.trim();
+    if let Some(wg_pin) = expected_server_wg_pubkey_b64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !ct_eq_str(wg_pin, server_wg_trimmed)
+    {
+        return Err("rosenpass_server_wg_pubkey_mismatch".to_string());
+    }
+
     let actual_sha256 = HEXLOWER.encode(&Sha256::digest(server_xwing_pk));
 
     if let Some(ref declared_sha256) = info.server_xwing_public_key_sha256 {
@@ -197,6 +370,7 @@ pub fn verify_server_xwing_key(
         }
     }
 
+    let mut authenticated_by_explicit_pin = false;
     if let Some(pin) = expected_xwing_pin.map(str::trim).filter(|s| !s.is_empty()) {
         let pin_lower = pin.to_ascii_lowercase();
         let matches_sha256 = pin.len() == 64
@@ -206,56 +380,133 @@ pub fn verify_server_xwing_key(
         if !matches_sha256 && !matches_b64 {
             return Err("server_xwing_public_key_pin_mismatch".to_string());
         }
+        authenticated_by_explicit_pin = true;
     }
 
-    let required_att_pk = expected_attestation_pubkey_b64
+    let explicit_att_pk = expected_attestation_pubkey_b64
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let persisted_att_pk = persisted_pin
+        .and_then(|p| p.attestation_ed25519_pubkey.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pinned_att_pk = explicit_att_pk.or(persisted_att_pk);
+    let resp_att_pk = info
+        .attestation_ed25519_pubkey
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let att_pk_to_verify = match (required_att_pk, info.attestation_ed25519_pubkey.as_deref()) {
-        (Some(expected_pk), Some(resp_pk)) => {
-            if !ct_eq_str(expected_pk, resp_pk.trim()) {
-                return Err("rosenpass_attestation_pubkey_mismatch".to_string());
-            }
-            Some(expected_pk)
-        }
-        (Some(expected_pk), None) => Some(expected_pk),
-        (None, Some(resp_pk)) if !resp_pk.trim().is_empty() => Some(resp_pk.trim()),
-        _ => None,
-    };
+    let mut authenticated_by_pinned_attestation = false;
+    let verified_att_pk: Option<String>;
 
-    if let Some(att_pk_b64) = att_pk_to_verify {
+    if let Some(expected_pk) = pinned_att_pk {
+        if let Some(resp_pk) = resp_att_pk
+            && !ct_eq_str(expected_pk, resp_pk)
+        {
+            return Err("rosenpass_attestation_pubkey_mismatch".to_string());
+        }
         let Some(sig_b64) = info
             .server_xwing_public_key_signature
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            if required_att_pk.is_some() {
-                return Err("rosenpass_missing_attestation_signature".to_string());
-            }
-            return Ok(actual_sha256);
+            return Err("rosenpass_missing_attestation_signature".to_string());
         };
-        let pk_bytes = decode_fixed::<32>(att_pk_b64, "attestation_ed25519_pubkey")?;
-        let sig_bytes = decode_fixed::<64>(sig_b64, "server_xwing_public_key_signature")?;
-        let signing_msg = format!(
-            "elektrine:rosenpass:xwing:v1:key-bind|{}|{}|{}",
+        verify_strict_ed25519_key_bind(
+            expected_pk,
+            sig_b64,
             info.server_id,
-            info.server_wg_public_key.trim(),
-            actual_sha256
-        );
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk_bytes)
-            .verify(signing_msg.as_bytes(), &sig_bytes)
-            .map_err(|_| "rosenpass_attestation_signature_invalid".to_string())?;
+            server_wg_trimmed,
+            &actual_sha256,
+        )?;
+        authenticated_by_pinned_attestation = true;
+        verified_att_pk = Some(expected_pk.to_string());
+    } else if let Some(resp_pk) = resp_att_pk {
+        // Fail closed whenever attestation_ed25519_pubkey is present without a valid signature.
+        let Some(sig_b64) = info
+            .server_xwing_public_key_signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("rosenpass_missing_attestation_signature".to_string());
+        };
+        verify_strict_ed25519_key_bind(
+            resp_pk,
+            sig_b64,
+            info.server_id,
+            server_wg_trimmed,
+            &actual_sha256,
+        )?;
+        verified_att_pk = Some(resp_pk.to_string());
     } else if info
         .server_xwing_public_key_signature
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
     {
         return Err("rosenpass_signature_without_attestation_pubkey".to_string());
+    } else {
+        verified_att_pk = None;
     }
 
-    Ok(actual_sha256)
+    if let Some(prev) = persisted_pin {
+        if !ct_eq_str(prev.server_wg_public_key.trim(), server_wg_trimmed)
+            && expected_server_wg_pubkey_b64
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && !authenticated_by_pinned_attestation
+        {
+            return Err(
+                "rosenpass_unauthenticated_wg_key_rotation: server WireGuard public key changed from TOFU pin without a valid attestation signature or explicit --server-wg-pubkey"
+                    .to_string(),
+            );
+        }
+        if !ct_eq_str(&prev.xwing_public_key_sha256, &actual_sha256)
+            && !authenticated_by_pinned_attestation
+            && !authenticated_by_explicit_pin
+        {
+            return Err(
+                "rosenpass_unauthenticated_key_rotation: server X-Wing public key changed from TOFU pin without a valid attestation signature or explicit --expected-xwing-pk"
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(VerifiedRosenpassServerKey {
+        xwing_sha256: actual_sha256.clone(),
+        updated_pin: RosenpassServerPin {
+            server_wg_public_key: server_wg_trimmed.to_string(),
+            xwing_public_key_sha256: actual_sha256,
+            attestation_ed25519_pubkey: verified_att_pk,
+        },
+        authenticated_by_pinned_attestation,
+        authenticated_by_explicit_pin,
+    })
+}
+
+/// Verifies `RosenpassServerInfo.server_xwing_public_key` against protocol
+/// metadata, optional response SHA-256 fingerprint, optional expected/pinned
+/// key or fingerprint, and strict Ed25519 attestation signature.
+pub fn verify_server_xwing_key(
+    info: &RosenpassServerInfo,
+    expected_server_id: u64,
+    server_xwing_pk: &[u8; XWING_PUBLIC_KEY_LEN],
+    expected_xwing_pin: Option<&str>,
+    expected_attestation_pubkey_b64: Option<&str>,
+) -> Result<String, String> {
+    verify_server_xwing_key_with_pin(
+        info,
+        expected_server_id,
+        server_xwing_pk,
+        expected_xwing_pin,
+        expected_attestation_pubkey_b64,
+        None,
+        None,
+    )
+    .map(|v| v.xwing_sha256)
 }
 
 fn resolve_api_token(cfg: &Config) -> Result<String, String> {
@@ -282,7 +533,60 @@ pub async fn run_rosenpass_handshake_once(
     client_wg_pk: &[u8; 32],
     opts: &RosenpassRekeyOptions,
 ) -> Result<(u64, Zeroizing<[u8; 32]>, String), String> {
-    let info_url = format!("{}/api/maid/servers/{}/rosenpass", base_url.trim_end_matches('/'), opts.server_id);
+    let env_xwing_pin = std::env::var("ELEKTRINED_ROSENPASS_EXPECTED_XWING_PK")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_att_pk = std::env::var("ELEKTRINED_ROSENPASS_ATTESTATION_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_server_wg_pk = std::env::var("ELEKTRINED_ROSENPASS_SERVER_WG_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let effective_xwing_pin = opts
+        .expected_xwing_pk
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_xwing_pin.as_deref());
+    let effective_att_pk = opts
+        .attestation_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_att_pk.as_deref());
+    let effective_server_wg_pk = opts
+        .server_wg_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_server_wg_pk.as_deref());
+
+    if effective_xwing_pin.is_none()
+        && effective_att_pk.is_none()
+        && opts.pin_store_dir.is_none()
+    {
+        return Err(
+            "rosenpass_unauthenticated_server_key: pass --attestation-pubkey, --expected-xwing-pk, or a persistent pin_store_dir for TOFU pinning"
+                .to_string(),
+        );
+    }
+
+    let pin_key = rosenpass_pin_key(base_url, opts.server_id);
+    let mut all_pins = match opts.pin_store_dir.as_deref() {
+        Some(dir) => load_rosenpass_pins(dir)?,
+        None => BTreeMap::new(),
+    };
+    let persisted_pin = all_pins.get(&pin_key).cloned();
+
+    let info_url = format!(
+        "{}/api/maid/servers/{}/rosenpass",
+        base_url.trim_end_matches('/'),
+        opts.server_id
+    );
     let info_resp = crate::client::apply_default_token_auth(
         http.get(&info_url),
         "GET",
@@ -290,27 +594,29 @@ pub async fn run_rosenpass_handshake_once(
         token,
     )
     .send()
-        .await
-        .map_err(|e| format!("rosenpass_info_network_error: {e}"))?;
+    .await
+    .map_err(|e| format!("rosenpass_info_network_error: {e}"))?;
     if !info_resp.status().is_success() {
         return Err(format!("rosenpass_info_http_{}", info_resp.status()));
     }
-    let info: RosenpassServerInfo = info_resp
-        .json()
-        .await
-        .map_err(|e| format!("rosenpass_info_invalid_json: {e}"))?;
+    let info: RosenpassServerInfo = crate::client::read_bounded_json(
+        info_resp,
+        crate::client::MAX_API_METADATA_BODY_BYTES,
+    )
+    .await
+    .map_err(|e| format!("rosenpass_info_invalid_json: {e}"))?;
 
     let server_xwing_pk =
         decode_fixed::<XWING_PUBLIC_KEY_LEN>(&info.server_xwing_public_key, "server_xwing_public_key")?;
     let server_wg_pk = decode_fixed::<32>(&info.server_wg_public_key, "server_wg_public_key")?;
-    let env_xwing_pin = std::env::var("ELEKTRINED_ROSENPASS_EXPECTED_XWING_PK").ok();
-    let env_att_pk = std::env::var("ELEKTRINED_ROSENPASS_ATTESTATION_PUBKEY").ok();
-    let _verified_sha256 = verify_server_xwing_key(
+    let verified_key = verify_server_xwing_key_with_pin(
         &info,
         opts.server_id,
         &server_xwing_pk,
-        env_xwing_pin.as_deref(),
-        env_att_pk.as_deref(),
+        effective_xwing_pin,
+        effective_att_pk,
+        effective_server_wg_pk,
+        persisted_pin.as_ref(),
     )?;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -339,15 +645,17 @@ pub async fn run_rosenpass_handshake_once(
     )
     .json(&serde_json::json!({ "init_hello": init_hello_to_json(&init_hello) }))
     .send()
-        .await
-        .map_err(|e| format!("rosenpass_handshake_network_error: {e}"))?;
+    .await
+    .map_err(|e| format!("rosenpass_handshake_network_error: {e}"))?;
     if !hs_resp.status().is_success() {
         return Err(format!("rosenpass_handshake_http_{}", hs_resp.status()));
     }
-    let hs_json: serde_json::Value = hs_resp
-        .json()
-        .await
-        .map_err(|e| format!("rosenpass_handshake_invalid_json: {e}"))?;
+    let hs_json: serde_json::Value = crate::client::read_bounded_json(
+        hs_resp,
+        crate::client::MAX_API_METADATA_BODY_BYTES,
+    )
+    .await
+    .map_err(|e| format!("rosenpass_handshake_invalid_json: {e}"))?;
     let resp_hello = resp_hello_from_json(&hs_json)?;
 
     let wg_psk = rosenpass_finalize(init_state, client_xwing_sk, &resp_hello)
@@ -356,17 +664,31 @@ pub async fn run_rosenpass_handshake_once(
     if let Some(ref psk_path) = opts.psk_out {
         write_psk_file(psk_path, &wg_psk)?;
     } else {
-        apply_wg_psk(&opts.interface, &info.server_wg_public_key, &wg_psk)?;
+        apply_wg_psk(
+            &opts.interface,
+            &info.server_wg_public_key,
+            &wg_psk,
+            effective_server_wg_pk,
+        )?;
+    }
+
+    if let Some(dir) = opts.pin_store_dir.as_deref() {
+        all_pins.insert(pin_key, verified_key.updated_pin);
+        save_rosenpass_pins(dir, &all_pins)?;
     }
 
     Ok((info.rekey_interval_secs.max(30), wg_psk, info.server_wg_public_key))
 }
 
 pub async fn run_rosenpass_rekey_loop(cfg: &Config, opts: &RosenpassRekeyOptions) -> Result<(), String> {
+    let mut effective_opts = opts.clone();
+    if effective_opts.pin_store_dir.is_none() {
+        effective_opts.pin_store_dir = Some(cfg.vault_path.clone());
+    }
     let token = resolve_api_token(cfg)?;
-    let peer_pk_b64 = match opts.peer_pubkey.as_deref() {
+    let peer_pk_b64 = match effective_opts.peer_pubkey.as_deref() {
         Some(pk) if !pk.trim().is_empty() => pk.trim().to_string(),
-        _ => read_wg_interface_pubkey(&opts.interface)?,
+        _ => read_wg_interface_pubkey(&effective_opts.interface)?,
     };
     let client_wg_pk = decode_fixed::<32>(&peer_pk_b64, "peer_pubkey")?;
     let client_xwing_sk =
@@ -383,25 +705,25 @@ pub async fn run_rosenpass_rekey_loop(cfg: &Config, opts: &RosenpassRekeyOptions
             &token,
             &client_xwing_sk,
             &client_wg_pk,
-            opts,
+            &effective_opts,
         )
         .await
         {
             Ok((interval_secs, _psk, server_wg_pk)) => {
                 eprintln!(
                     "elektrined rosenpass: rotated X-Wing PQ-PSK for server #{} ({}...) on interface '{}'; next rekey in {}s",
-                    opts.server_id,
+                    effective_opts.server_id,
                     server_wg_pk.chars().take(12).collect::<String>(),
-                    opts.interface,
+                    effective_opts.interface,
                     interval_secs
                 );
-                if opts.once {
+                if effective_opts.once {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
             }
             Err(err) => {
-                if opts.once {
+                if effective_opts.once {
                     return Err(err);
                 }
                 eprintln!("elektrined rosenpass: rekey attempt failed ({err}); retrying in 15s");
@@ -522,5 +844,425 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn med10_fails_closed_on_missing_attestation_signature_weak_key_and_unauthenticated_tofu_rotation() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let server_sk1 = XWingSecretKey::generate().unwrap();
+        let pk1 = server_sk1.public_key_bytes();
+        let sha1 = HEXLOWER.encode(&Sha256::digest(pk1));
+        let server_sk2 = XWingSecretKey::generate().unwrap();
+        let pk2 = server_sk2.public_key_bytes();
+        let sha2 = HEXLOWER.encode(&Sha256::digest(pk2));
+        let server_wg_b64 = BASE64_STANDARD.encode([0x11u8; 32]);
+        let other_wg_b64 = BASE64_STANDARD.encode([0x99u8; 32]);
+
+        let att_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let att_pk_b64 = BASE64_STANDARD.encode(att_sk.verifying_key().to_bytes());
+        let sign_bind = |sk: &SigningKey, wg: &str, sha: &str| {
+            let msg = format!("elektrine:rosenpass:xwing:v1:key-bind|42|{wg}|{sha}");
+            BASE64_STANDARD.encode(sk.sign(msg.as_bytes()).to_bytes())
+        };
+
+        // 1. attestation_ed25519_pubkey present in response WITHOUT signature must fail closed even when no CLI pin is set.
+        let unsigned_with_att = RosenpassServerInfo {
+            protocol: ROSENPASS_PROTOCOL_ID.to_string(),
+            server_id: 42,
+            server_wg_public_key: server_wg_b64.clone(),
+            server_xwing_public_key: BASE64_STANDARD.encode(pk1),
+            server_xwing_public_key_sha256: Some(sha1.clone()),
+            server_xwing_public_key_signature: None,
+            attestation_ed25519_pubkey: Some(att_pk_b64.clone()),
+            rekey_interval_secs: 120,
+        };
+        let err = verify_server_xwing_key(&unsigned_with_att, 42, pk1, None, None).unwrap_err();
+        assert!(
+            err.contains("rosenpass_missing_attestation_signature"),
+            "got: {err}"
+        );
+
+        // 2. Weak/small-order attestation Ed25519 public key must be rejected.
+        let mut identity_pt = [0u8; 32];
+        identity_pt[0] = 1;
+        let mut forged_sig = [0u8; 64];
+        forged_sig[..32].copy_from_slice(&identity_pt);
+        let weak_info = RosenpassServerInfo {
+            attestation_ed25519_pubkey: Some(BASE64_STANDARD.encode(identity_pt)),
+            server_xwing_public_key_signature: Some(BASE64_STANDARD.encode(forged_sig)),
+            ..unsigned_with_att.clone()
+        };
+        let weak_err = verify_server_xwing_key(&weak_info, 42, pk1, None, None).unwrap_err();
+        assert!(
+            weak_err.contains("rosenpass_attestation_pubkey_weak"),
+            "got: {weak_err}"
+        );
+
+        // 3. TOFU pin established on key 1 (without attestation pubkey).
+        let tofu_pin = RosenpassServerPin {
+            server_wg_public_key: server_wg_b64.clone(),
+            xwing_public_key_sha256: sha1.clone(),
+            attestation_ed25519_pubkey: None,
+        };
+        let rotated_unauth = RosenpassServerInfo {
+            protocol: ROSENPASS_PROTOCOL_ID.to_string(),
+            server_id: 42,
+            server_wg_public_key: server_wg_b64.clone(),
+            server_xwing_public_key: BASE64_STANDARD.encode(pk2),
+            server_xwing_public_key_sha256: Some(sha2.clone()),
+            server_xwing_public_key_signature: None,
+            attestation_ed25519_pubkey: None,
+            rekey_interval_secs: 120,
+        };
+        let rot_err = verify_server_xwing_key_with_pin(
+            &rotated_unauth,
+            42,
+            pk2,
+            None,
+            None,
+            None,
+            Some(&tofu_pin),
+        )
+        .unwrap_err();
+        assert!(
+            rot_err.contains("rosenpass_unauthenticated_key_rotation"),
+            "got: {rot_err}"
+        );
+
+        // 4. Attacker attaching a fresh unpinned self-signed attestation key during TOFU rotation must STILL fail closed!
+        let attacker_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let attacker_pk_b64 = BASE64_STANDARD.encode(attacker_sk.verifying_key().to_bytes());
+        let attacker_self_signed = RosenpassServerInfo {
+            attestation_ed25519_pubkey: Some(attacker_pk_b64),
+            server_xwing_public_key_signature: Some(sign_bind(&attacker_sk, &server_wg_b64, &sha2)),
+            ..rotated_unauth.clone()
+        };
+        let spoof_err = verify_server_xwing_key_with_pin(
+            &attacker_self_signed,
+            42,
+            pk2,
+            None,
+            None,
+            None,
+            Some(&tofu_pin),
+        )
+        .unwrap_err();
+        assert!(
+            spoof_err.contains("rosenpass_unauthenticated_key_rotation"),
+            "got: {spoof_err}"
+        );
+
+        // 5. Explicit --expected-xwing-pk authorizes rotation cleanly.
+        let ok_explicit = verify_server_xwing_key_with_pin(
+            &rotated_unauth,
+            42,
+            pk2,
+            Some(&sha2),
+            None,
+            None,
+            Some(&tofu_pin),
+        )
+        .unwrap();
+        assert_eq!(ok_explicit.xwing_sha256, sha2);
+
+        // 6. Rotation signed by previously pinned attestation key succeeds and updates pin.
+        let attested_pin = RosenpassServerPin {
+            server_wg_public_key: server_wg_b64.clone(),
+            xwing_public_key_sha256: sha1,
+            attestation_ed25519_pubkey: Some(att_pk_b64.clone()),
+        };
+        let rotated_attested = RosenpassServerInfo {
+            attestation_ed25519_pubkey: Some(att_pk_b64),
+            server_xwing_public_key_signature: Some(sign_bind(&att_sk, &server_wg_b64, &sha2)),
+            ..rotated_unauth.clone()
+        };
+        let ok_attested = verify_server_xwing_key_with_pin(
+            &rotated_attested,
+            42,
+            pk2,
+            None,
+            None,
+            None,
+            Some(&attested_pin),
+        )
+        .unwrap();
+        assert!(ok_attested.authenticated_by_pinned_attestation);
+        assert_eq!(ok_attested.updated_pin.xwing_public_key_sha256, sha2);
+
+        // 7. Unauthenticated WireGuard server pubkey swap is refused.
+        let wg_swapped = RosenpassServerInfo {
+            server_wg_public_key: other_wg_b64,
+            ..unsigned_with_att
+        };
+        let wg_err = verify_server_xwing_key_with_pin(
+            &wg_swapped,
+            42,
+            pk1,
+            None,
+            None,
+            Some(&server_wg_b64),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            wg_err.contains("rosenpass_server_wg_pubkey_mismatch"),
+            "got: {wg_err}"
+        );
+    }
+
+    #[test]
+    fn med10_wg_peer_verification_refuses_unknown_or_mismatched_peers() {
+        let peer_a = BASE64_STANDARD.encode([0x11u8; 32]);
+        let peer_b = BASE64_STANDARD.encode([0x22u8; 32]);
+        let peer_evil = BASE64_STANDARD.encode([0x99u8; 32]);
+
+        let parsed = parse_wg_peers_output(&format!("{peer_a}\n  {peer_b}  \n\n"));
+        assert_eq!(parsed, vec![peer_a.clone(), peer_b.clone()]);
+
+        assert!(verify_wg_peer_configured("wg0", &peer_a, &parsed, None).is_ok());
+        assert!(verify_wg_peer_configured("wg0", &peer_a, &parsed, Some(&peer_a)).is_ok());
+
+        let unknown_err = verify_wg_peer_configured("wg0", &peer_evil, &parsed, None).unwrap_err();
+        assert!(
+            unknown_err.contains("rosenpass_unknown_wg_peer"),
+            "got: {unknown_err}"
+        );
+
+        let mismatch_err =
+            verify_wg_peer_configured("wg0", &peer_a, &parsed, Some(&peer_b)).unwrap_err();
+        assert!(
+            mismatch_err.contains("rosenpass_server_wg_pubkey_mismatch"),
+            "got: {mismatch_err}"
+        );
+
+        assert!(verify_wg_peer_configured("-bad", &peer_a, &parsed, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn med10_handshake_enforces_bounded_json_and_persistent_tofu_across_rekeys() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::{get, post}};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let server_sk1 = Arc::new(XWingSecretKey::generate().unwrap());
+        let server_sk2 = Arc::new(XWingSecretKey::generate().unwrap());
+        let server_wg = [0x11u8; 32];
+        let server_wg_b64 = BASE64_STANDARD.encode(server_wg);
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Key1,
+            Key2Unauth,
+            OversizedInfo,
+            OversizedHandshake,
+        }
+        let mode = Arc::new(Mutex::new(Mode::Key1));
+
+        let app = Router::new()
+            .route(
+                "/api/maid/servers/42/rosenpass",
+                get({
+                    let mode = mode.clone();
+                    let sk1 = server_sk1.clone();
+                    let sk2 = server_sk2.clone();
+                    let wg_b64 = server_wg_b64.clone();
+                    move || {
+                        let mode = mode.clone();
+                        let sk1 = sk1.clone();
+                        let sk2 = sk2.clone();
+                        let wg_b64 = wg_b64.clone();
+                        async move {
+                            let cur = *mode.lock().unwrap();
+                            match cur {
+                                Mode::OversizedInfo => {
+                                    let big = vec![b' '; crate::client::MAX_API_METADATA_BODY_BYTES + 2048];
+                                    (StatusCode::OK, big).into_response()
+                                }
+                                Mode::Key2Unauth => {
+                                    let pk = sk2.public_key_bytes();
+                                    let sha = HEXLOWER.encode(&Sha256::digest(pk));
+                                    Json(serde_json::json!({
+                                        "protocol": ROSENPASS_PROTOCOL_ID,
+                                        "server_id": 42,
+                                        "server_wg_public_key": wg_b64,
+                                        "server_xwing_public_key": BASE64_STANDARD.encode(pk),
+                                        "server_xwing_public_key_sha256": sha,
+                                        "rekey_interval_secs": 120
+                                    }))
+                                    .into_response()
+                                }
+                                Mode::Key1 | Mode::OversizedHandshake => {
+                                    let pk = sk1.public_key_bytes();
+                                    let sha = HEXLOWER.encode(&Sha256::digest(pk));
+                                    Json(serde_json::json!({
+                                        "protocol": ROSENPASS_PROTOCOL_ID,
+                                        "server_id": 42,
+                                        "server_wg_public_key": wg_b64,
+                                        "server_xwing_public_key": BASE64_STANDARD.encode(pk),
+                                        "server_xwing_public_key_sha256": sha,
+                                        "rekey_interval_secs": 120
+                                    }))
+                                    .into_response()
+                                }
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/maid/servers/42/rosenpass/handshake",
+                post({
+                    let mode = mode.clone();
+                    let sk1 = server_sk1.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let mode = mode.clone();
+                        let sk1 = sk1.clone();
+                        async move {
+                            let cur = *mode.lock().unwrap();
+                            if matches!(cur, Mode::OversizedHandshake) {
+                                let big = vec![b' '; crate::client::MAX_API_METADATA_BODY_BYTES + 2048];
+                                return (StatusCode::OK, big).into_response();
+                            }
+                            let ih = &body["init_hello"];
+                            let init_hello = RosenpassInitHello {
+                                sidi: decode_fixed::<4>(ih["sidi"].as_str().unwrap(), "sidi").unwrap(),
+                                espk_i: decode_fixed::<XWING_PUBLIC_KEY_LEN>(ih["espk_i"].as_str().unwrap(), "espk_i").unwrap(),
+                                sct_r: decode_fixed::<XWING_CIPHERTEXT_LEN>(ih["sct_r"].as_str().unwrap(), "sct_r").unwrap(),
+                                enc_nonce: decode_fixed::<12>(ih["enc_nonce"].as_str().unwrap(), "enc_nonce").unwrap(),
+                                encrypted_identity: BASE64_STANDARD
+                                    .decode(ih["encrypted_identity"].as_str().unwrap())
+                                    .unwrap(),
+                                mac1: decode_fixed::<32>(ih["mac1"].as_str().unwrap(), "mac1").unwrap(),
+                            };
+                            let resp = rosenpass_respond(&sk1, &server_wg, &init_hello).unwrap();
+                            Json(serde_json::json!({
+                                "resp_hello": {
+                                    "sidi": BASE64_STANDARD.encode(resp.resp_hello.sidi),
+                                    "sidr": BASE64_STANDARD.encode(resp.resp_hello.sidr),
+                                    "ect_i": BASE64_STANDARD.encode(resp.resp_hello.ect_i),
+                                    "sct_i": BASE64_STANDARD.encode(resp.resp_hello.sct_i),
+                                    "confirm_tag": BASE64_STANDARD.encode(resp.resp_hello.confirm_tag),
+                                }
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("elektrined-rp-tofu-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let psk_path = dir.join("wg.psk");
+        let http = reqwest::Client::new();
+        let client_sk = XWingSecretKey::generate().unwrap();
+        let client_wg = [0x22u8; 32];
+
+        // 0. Refuses completely unpinned handshake (no pin_store_dir, no expected_xwing_pk, no attestation_pubkey).
+        let unpinned_opts = RosenpassRekeyOptions {
+            server_id: 42,
+            interface: "wg0".to_string(),
+            peer_pubkey: None,
+            psk_out: Some(psk_path.clone()),
+            expected_xwing_pk: None,
+            attestation_pubkey: None,
+            server_wg_pubkey: None,
+            pin_store_dir: None,
+            once: true,
+        };
+        let unpinned_err = run_rosenpass_handshake_once(
+            &http,
+            &base_url,
+            "tok",
+            &client_sk,
+            &client_wg,
+            &unpinned_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            unpinned_err.contains("rosenpass_unauthenticated_server_key"),
+            "got: {unpinned_err}"
+        );
+
+        let opts = RosenpassRekeyOptions {
+            pin_store_dir: Some(dir.clone()),
+            ..unpinned_opts
+        };
+
+        // 1. First handshake succeeds and persists TOFU pin.
+        let (interval, _psk, wg_pk) = run_rosenpass_handshake_once(
+            &http,
+            &base_url,
+            "tok",
+            &client_sk,
+            &client_wg,
+            &opts,
+        )
+        .await
+        .expect("initial TOFU handshake");
+        assert_eq!(interval, 120);
+        assert_eq!(wg_pk, server_wg_b64);
+        assert!(dir.join(ROSENPASS_PINS_FILE).exists());
+
+        // 2. Unauthenticated rotation to key 2 is blocked by persisted TOFU pin!
+        *mode.lock().unwrap() = Mode::Key2Unauth;
+        let rot_err = run_rosenpass_handshake_once(
+            &http,
+            &base_url,
+            "tok",
+            &client_sk,
+            &client_wg,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            rot_err.contains("rosenpass_unauthenticated_key_rotation"),
+            "got: {rot_err}"
+        );
+
+        // 3. Oversized /rosenpass info response is rejected by read_bounded_json.
+        *mode.lock().unwrap() = Mode::OversizedInfo;
+        let big_info_err = run_rosenpass_handshake_once(
+            &http,
+            &base_url,
+            "tok",
+            &client_sk,
+            &client_wg,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            big_info_err.contains("safety limit"),
+            "got: {big_info_err}"
+        );
+
+        // 4. Oversized /rosenpass/handshake response is rejected by read_bounded_json.
+        *mode.lock().unwrap() = Mode::OversizedHandshake;
+        let big_hs_err = run_rosenpass_handshake_once(
+            &http,
+            &base_url,
+            "tok",
+            &client_sk,
+            &client_wg,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            big_hs_err.contains("safety limit"),
+            "got: {big_hs_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        srv.abort();
     }
 }

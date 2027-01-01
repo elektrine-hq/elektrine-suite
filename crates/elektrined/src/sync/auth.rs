@@ -79,7 +79,7 @@ pub async fn authenticate_remote_srp_bundle(
         .or(cfg_kt_pub);
     ensure_kt_quorum_has_pubkey(cfg_kt_quorum, effective_kt_pub.as_deref())?;
 
-    let (prev_min_srp, cached_wdek, prev_kt_size, prev_kt_root) = {
+    let (prev_min_srp, prev_require_opaque, cached_wdek, prev_kt_size, prev_kt_root) = {
         let st = state.read().await;
         let same_user = st
             .authenticated_user
@@ -88,6 +88,7 @@ pub async fn authenticate_remote_srp_bundle(
             .unwrap_or(true);
         (
             if same_user { st.min_srp_version } else { 0 },
+            if same_user { st.require_opaque } else { false },
             if same_user {
                 st.wrapped_dek.clone()
             } else {
@@ -97,14 +98,19 @@ pub async fn authenticate_remote_srp_bundle(
             st.kt_root_hash.clone(),
         )
     };
-    let has_account_key_dek = req
-        .wrapped_dek_override
-        .as_ref()
-        .or(cached_wdek.as_ref())
+    let effective_wdek = req.wrapped_dek_override.as_ref().or(cached_wdek.as_ref());
+    let has_opaque_export_dek = effective_wdek
+        .map(|w| w.kdf.eq_ignore_ascii_case("opaque-export"))
+        .unwrap_or(false);
+    let has_account_key_dek = effective_wdek
         .map(|w| {
             w.kdf.eq_ignore_ascii_case("account-key") || w.kdf.eq_ignore_ascii_case("opaque-export")
         })
         .unwrap_or(false);
+    let has_persisted_opaque_pin = crate::keychain::load_daemon_pq_opaque_pins(&vault_path)
+        .map_err(|e| format!("pq_opaque_pin_store_error: {e}"))?
+        .contains_key(&server_url);
+    let require_opaque = prev_require_opaque || has_opaque_export_dek || has_persisted_opaque_pin;
     let prev_kt_ref = prev_kt_size.zip(prev_kt_root.as_deref());
 
     let auth = api_client
@@ -117,6 +123,7 @@ pub async fn authenticate_remote_srp_bundle(
                 expected_kt_origin: &kt_origin,
                 min_srp_version: prev_min_srp,
                 has_account_key_dek,
+                require_opaque,
                 allow_legacy_srp_upgrade: req.allow_legacy_srp_upgrade,
                 prev_kt_checkpoint: prev_kt_ref,
             },
@@ -257,6 +264,11 @@ pub async fn authenticate_remote_srp_bundle(
             st.kt_root_hash = auth.kt_root_hash.clone();
         }
         st.min_srp_version = new_min_srp;
+        st.require_opaque = prev_require_opaque
+            || auth.opaque_kek.is_some()
+            || committed_wrapped_dek
+                .as_ref()
+                .is_some_and(|w| w.kdf.eq_ignore_ascii_case("opaque-export"));
         st.explicitly_locked = false;
         if committed_wrapped_dek.is_some() {
             st.wrapped_dek = committed_wrapped_dek;
@@ -962,4 +974,178 @@ pub async fn try_restore_saved_session_with_opts(
 
     vault.read().await.notify_sync();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::{get, post}};
+    use elektrine_core::{MLKEM768_EK_LEN, XWING_PUBLIC_KEY_LEN};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn med09_sync_auth_enforces_require_opaque_on_opaque_export_dek_pin_and_account_flag() {
+        let mut xwing_pk = [0u8; XWING_PUBLIC_KEY_LEN];
+        xwing_pk[..MLKEM768_EK_LEN].fill(0x01);
+        xwing_pk[MLKEM768_EK_LEN] = 0x09;
+        let xwing_pk_b64 = BASE64_STANDARD.encode(xwing_pk);
+
+        let app = Router::new()
+            .route(
+                "/api/auth/opaque/params",
+                get({
+                    let pk = xwing_pk_b64.clone();
+                    move || {
+                        let pk = pk.clone();
+                        async move {
+                            Json(serde_json::json!({
+                                "version": 2,
+                                "pq_ake": "xwing",
+                                "server_xwing_pk": pk
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/auth/srp/challenge",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "mode": "srp",
+                        "challenge_id": "downgraded-srp-1",
+                        "salt": BASE64_STANDARD.encode([0x11u8; 16]),
+                        "B": "01",
+                        "identity": "alice",
+                        "version": 3
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir1 = std::env::temp_dir().join(format!("elektrined-sync-med09-1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir1).unwrap();
+        let cfg1 = Config {
+            server_url: base_url.clone(),
+            tor_enabled: false,
+            vault_path: dir1.clone(),
+            trusted_kt_pubkey_b64: None,
+            trusted_kt_witnesses: Vec::new(),
+            kt_witness_quorum: 0,
+            ..Config::default()
+        };
+        let cfg1_arc = Arc::new(RwLock::new(cfg1.clone()));
+        let vault1 = Arc::new(RwLock::new(crate::vault::VaultStore::new_locked()));
+        let state1 = DaemonSyncState::new_shared(&cfg1);
+
+        // 1. wrapped_dek.kdf == "opaque-export" must fail closed on SRP challenge.
+        let err_dek = authenticate_remote_srp_bundle(
+            &cfg1_arc,
+            &vault1,
+            &state1,
+            SrpLoginRequest {
+                username: "alice",
+                password: "Password123!",
+                wrapped_dek_override: Some(WrappedDek {
+                    version: 3,
+                    algorithm: "AES-256-GCM".to_string(),
+                    kdf: "opaque-export".to_string(),
+                    salt: String::new(),
+                    iv: BASE64_STANDARD.encode([0x22u8; 12]),
+                    ciphertext: BASE64_STANDARD.encode([0x33u8; 48]),
+                    opaque_version: Some(2),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_dek.contains("opaque_downgrade_blocked"),
+            "opaque-export DEK must refuse SRP fallback, got: {err_dek}"
+        );
+
+        // 2. Persisted PQ-OPAQUE pin on disk must fail closed even without wrapped_dek_override.
+        let dir2 = std::env::temp_dir().join(format!("elektrined-sync-med09-2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut pins = std::collections::HashMap::new();
+        pins.insert(base_url.clone(), xwing_pk_b64);
+        crate::keychain::save_daemon_pq_opaque_pins(&dir2, &pins).unwrap();
+
+        let cfg2 = Config {
+            server_url: base_url.clone(),
+            tor_enabled: false,
+            vault_path: dir2.clone(),
+            trusted_kt_pubkey_b64: None,
+            trusted_kt_witnesses: Vec::new(),
+            kt_witness_quorum: 0,
+            ..Config::default()
+        };
+        let cfg2_arc = Arc::new(RwLock::new(cfg2.clone()));
+        let vault2 = Arc::new(RwLock::new(crate::vault::VaultStore::new_locked()));
+        let state2 = DaemonSyncState::new_shared(&cfg2);
+
+        let err_pin = authenticate_remote_srp_bundle(
+            &cfg2_arc,
+            &vault2,
+            &state2,
+            SrpLoginRequest {
+                username: "alice",
+                password: "Password123!",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_pin.contains("opaque_downgrade_blocked"),
+            "persisted server_xwing_pk pin must refuse SRP fallback, got: {err_pin}"
+        );
+
+        // 3. Account OPAQUE flag in DaemonSyncState must also fail closed on SRP fallback.
+        let dir3 = std::env::temp_dir().join(format!("elektrined-sync-med09-3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir3).unwrap();
+        let cfg3 = Config {
+            server_url: base_url.clone(),
+            tor_enabled: false,
+            vault_path: dir3.clone(),
+            trusted_kt_pubkey_b64: None,
+            trusted_kt_witnesses: Vec::new(),
+            kt_witness_quorum: 0,
+            ..Config::default()
+        };
+        let cfg3_arc = Arc::new(RwLock::new(cfg3.clone()));
+        let vault3 = Arc::new(RwLock::new(crate::vault::VaultStore::new_locked()));
+        let state3 = DaemonSyncState::new_shared(&cfg3);
+        {
+            let mut st = state3.write().await;
+            st.authenticated_user = Some("alice".to_string());
+            st.require_opaque = true;
+        }
+        let err_flag = authenticate_remote_srp_bundle(
+            &cfg3_arc,
+            &vault3,
+            &state3,
+            SrpLoginRequest {
+                username: "alice",
+                password: "Password123!",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_flag.contains("opaque_downgrade_blocked"),
+            "account require_opaque flag must refuse SRP fallback, got: {err_flag}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
+        srv.abort();
+    }
 }

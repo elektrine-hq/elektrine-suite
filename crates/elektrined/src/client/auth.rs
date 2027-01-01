@@ -882,6 +882,7 @@ impl ElektrineApiClient {
                 expected_kt_origin,
                 min_srp_version: 0,
                 has_account_key_dek: false,
+                require_opaque: false,
                 allow_legacy_srp_upgrade: false,
                 prev_kt_checkpoint: None,
             },
@@ -895,6 +896,7 @@ impl ElektrineApiClient {
         password: &str,
         opts: SrpAuthOptions<'_>,
     ) -> Result<RemoteSrpAuth, String> {
+        let had_persisted_opaque_pin = self.load_pinned_pq_opaque_pk()?.is_some();
         let opaque_params = self.fetch_opaque_params_checked().await?;
         let opaque_start =
             opaque_login_start(password.as_bytes(), opaque_params.server_xwing_pk.as_ref())
@@ -932,11 +934,31 @@ impl ElektrineApiClient {
             (None, raw)
         };
 
+        let require_opaque =
+            opts.require_opaque || blind_identity_token.is_some() || had_persisted_opaque_pin;
+
         if raw_challenge
             .get("mode")
             .and_then(|v| v.as_str())
             .is_some_and(|m| m.eq_ignore_ascii_case("opaque"))
         {
+            if blind_identity_token.is_some() && opaque_start.pq_ct.is_none() {
+                return Err(
+                    "pq_opaque_downgrade_blocked: missing server X-Wing public key for Monarch blind PQ-OPAQUE sign-in"
+                        .to_string(),
+                );
+            }
+            if opaque_start.pq_ct.is_some()
+                && raw_challenge
+                    .get("pq_ake")
+                    .and_then(|v| v.as_bool())
+                    == Some(false)
+            {
+                return Err(
+                    "pq_opaque_downgrade_blocked: server downgraded PQ-OPAQUE handshake to classical 3DH"
+                        .to_string(),
+                );
+            }
             let challenge_id = raw_challenge
                 .get("challenge_id")
                 .and_then(|v| v.as_str())
@@ -1012,6 +1034,16 @@ impl ElektrineApiClient {
                 kt_tree_size,
                 kt_root_hash,
             });
+        }
+
+        if require_opaque {
+            let offered_mode = raw_challenge
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("srp");
+            return Err(format!(
+                "opaque_downgrade_blocked: PQ-OPAQUE authentication is required (refusing silent fallback to '{offered_mode}')"
+            ));
         }
 
         let challenge: SrpChallengeResponse = serde_json::from_value(raw_challenge)
@@ -1181,8 +1213,8 @@ impl ElektrineApiClient {
         trusted_kt_pubkey_b64: Option<&str>,
         expected_kt_origin: &str,
     ) -> Result<(String, UnlockedKeys), String> {
-        let has_ak_dek = wrapped_dek.kdf.eq_ignore_ascii_case("account-key")
-            || wrapped_dek.kdf.eq_ignore_ascii_case("opaque-export");
+        let is_opaque_dek = wrapped_dek.kdf.eq_ignore_ascii_case("opaque-export");
+        let has_ak_dek = wrapped_dek.kdf.eq_ignore_ascii_case("account-key") || is_opaque_dek;
         let auth = self
             .authenticate_srp_with_options(
                 username,
@@ -1193,6 +1225,7 @@ impl ElektrineApiClient {
                     expected_kt_origin,
                     min_srp_version: if has_ak_dek { 3 } else { 0 },
                     has_account_key_dek: has_ak_dek,
+                    require_opaque: is_opaque_dek,
                     allow_legacy_srp_upgrade: false,
                     prev_kt_checkpoint: None,
                 },

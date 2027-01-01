@@ -72,14 +72,14 @@ const REKOR_DEFAULT_PUBLIC_KEY_SPKI_B64: &str =
 const REKOR_DEFAULT_LOG_ID: &str =
     "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d";
 
-#[derive(Debug, Default)]
-struct UkiPins {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UkiPins {
     all: HashSet<String>,
     by_profile: HashMap<String, HashSet<String>>,
 }
 
 impl UkiPins {
-    fn from_value(parsed: &Value) -> Self {
+    pub(crate) fn from_value(parsed: &Value) -> Self {
         let mut out = Self::default();
         if let Some(arr) = parsed.get("measurements").and_then(Value::as_array) {
             for item in arr {
@@ -102,7 +102,7 @@ impl UkiPins {
         out
     }
 
-    fn is_pinned_for_kind(&self, kind: &str, measurement_hex: &str) -> bool {
+    pub(crate) fn is_pinned_for_kind(&self, kind: &str, measurement_hex: &str) -> bool {
         let norm = measurement_hex.trim().to_ascii_lowercase();
         let allowed: &[&str] = match kind {
             "mta_relay" | "mta_outbound_relay" => &["mx"],
@@ -508,7 +508,7 @@ impl AuditReport {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -518,7 +518,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn sha512_bytes(bytes: &[u8]) -> [u8; 64] {
+pub(crate) fn sha512_bytes(bytes: &[u8]) -> [u8; 64] {
     let digest = Sha512::digest(bytes);
     let mut out = [0u8; 64];
     out.copy_from_slice(&digest);
@@ -581,7 +581,7 @@ pub fn verify_mldsa65_raw(payload: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
     vk.verify(payload, &signature).is_ok()
 }
 
-fn verify_ed25519_b64(pub_b64: &str, msg: &[u8], sig_b64: &str) -> bool {
+pub(crate) fn verify_ed25519_b64(pub_b64: &str, msg: &[u8], sig_b64: &str) -> bool {
     let Some(pub_bytes) = decode_b64_loose(pub_b64) else {
         return false;
     };
@@ -597,8 +597,11 @@ fn verify_ed25519_b64(pub_b64: &str, msg: &[u8], sig_b64: &str) -> bool {
     let Ok(vk) = Ed25519Key::from_bytes(&pk_arr) else {
         return false;
     };
+    if vk.is_weak() {
+        return false;
+    }
     let sig = Ed25519Signature::from_bytes(&sig_arr);
-    vk.verify(msg, &sig).is_ok()
+    vk.verify_strict(msg, &sig).is_ok()
 }
 
 // --- Minimal strict ASN.1 DER / X.509 / AMD SEV-SNP verifier ----------------
@@ -953,7 +956,7 @@ pub fn parse_sev_snp_report(report_b64: &str) -> Result<ParsedSevSnpReport, &'st
     })
 }
 
-fn verify_sev_snp_chain(
+pub(crate) fn verify_sev_snp_chain(
     parsed: &ParsedSevSnpReport,
     certs: &Value,
 ) -> Result<String, &'static str> {
@@ -1110,7 +1113,7 @@ fn verify_sev_snp_chain(
     Ok(generation.to_string())
 }
 
-fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
+pub(crate) fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
     let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
     let pubkey = entry.get("public_key").and_then(Value::as_str).unwrap_or("");
     let subject = entry.get("subject").and_then(Value::as_str).unwrap_or("");
@@ -2739,5 +2742,67 @@ mod tests {
             );
         }
         assert!(report.summary.fail >= 3);
+    }
+
+    #[test]
+    fn low07_verify_ed25519_b64_uses_strict_verification_and_rejects_weak_keys() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        // 1. Canonical signature with normal key verifies.
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pk_b64 = BASE64_STANDARD.encode(sk.verifying_key().to_bytes());
+        let msg = b"elektrine-low07-strict-ed25519-test";
+        let sig = sk.sign(msg);
+        let sig_b64 = BASE64_STANDARD.encode(sig.to_bytes());
+        assert!(verify_ed25519_b64(&pk_b64, msg, &sig_b64));
+        assert!(!verify_ed25519_b64(&pk_b64, b"tampered-msg", &sig_b64));
+
+        // 2. Small-order / identity public key ([1, 0, ..., 0]) with R = identity, S = 0.
+        // Non-strict verification can accept small-order points; verify_ed25519_b64 must reject.
+        let mut identity_point = [0u8; 32];
+        identity_point[0] = 1;
+        let weak_vk = Ed25519Key::from_bytes(&identity_point).expect("valid compressed point");
+        assert!(weak_vk.is_weak());
+        let mut forged_sig = [0u8; 64];
+        forged_sig[..32].copy_from_slice(&identity_point);
+        assert!(
+            !verify_ed25519_b64(
+                &BASE64_STANDARD.encode(identity_point),
+                msg,
+                &BASE64_STANDARD.encode(forged_sig),
+            ),
+            "weak identity public key must be rejected"
+        );
+
+        // 3. Order-2 small-order point (y = -1 mod p = 2^255 - 20) must also be rejected.
+        let mut order2_point = [0xffu8; 32];
+        order2_point[0] = 0xec;
+        order2_point[31] = 0x7f;
+        let order2_vk = Ed25519Key::from_bytes(&order2_point).expect("valid order-2 point");
+        assert!(order2_vk.is_weak());
+        assert!(
+            !verify_ed25519_b64(
+                &BASE64_STANDARD.encode(order2_point),
+                msg,
+                &BASE64_STANDARD.encode(forged_sig),
+            ),
+            "order-2 weak public key must be rejected"
+        );
+
+        // 4. Non-canonical S (high bit set, S >= L) must be rejected by verify_strict.
+        let mut non_canonical_sig = sig.to_bytes();
+        non_canonical_sig[63] |= 0x80;
+        assert!(
+            !verify_ed25519_b64(&pk_b64, msg, &BASE64_STANDARD.encode(non_canonical_sig)),
+            "non-canonical S signature must be rejected"
+        );
+
+        // 5. Small-order R component with a normal key must be rejected by verify_strict.
+        let mut small_r_sig = sig.to_bytes();
+        small_r_sig[..32].copy_from_slice(&identity_point);
+        assert!(
+            !verify_ed25519_b64(&pk_b64, msg, &BASE64_STANDARD.encode(small_r_sig)),
+            "small-order R signature must be rejected"
+        );
     }
 }

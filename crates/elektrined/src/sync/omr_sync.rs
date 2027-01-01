@@ -9,6 +9,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const OMR_SCAN_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const OMR_DEFAULT_LOOKBACK_HOURS: u64 = 30 * 24;
+const OMR_ALLOW_EXPERIMENTAL_ENV: &str = "ELEKTRINED_OMR_ALLOW_EXPERIMENTAL_PARAMS";
+
+fn parse_omr_experimental_opt_in(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        let norm = v.trim();
+        norm.eq_ignore_ascii_case("true") || norm == "1"
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn omr_experimental_params_allowed() -> bool {
+    parse_omr_experimental_opt_in(std::env::var(OMR_ALLOW_EXPERIMENTAL_ENV).ok().as_deref())
+}
 
 fn current_omr_epoch() -> u64 {
     SystemTime::now()
@@ -74,12 +87,12 @@ fn parse_scan_digest_json(val: &serde_json::Value) -> Result<OmrScanDigest, Stri
 }
 
 /// Scans the shared Monarch Ghost Pool (Single-Server RLWE OMR) whenever the
-/// user has opted their Private/Monarch mailbox into Ghost Pool delivery.
+/// user has opted their Private/Monarch mailbox into Ghost Pool delivery AND
+/// `ELEKTRINED_OMR_ALLOW_EXPERIMENTAL_PARAMS=true` (or `1`) is explicitly set.
 ///
-/// Uses the exact same deterministic keypair derived from `subkeys.email_key`
-/// as Webmail (`omr_client.js`), decrypts recovered CTX-AES-256-GCM CAS blobs
-/// and inner Hybrid PQ V4 envelopes, and stores new emails directly into local
-/// IMAP `INBOX` (`ghost-<cas_id_prefix>`).
+/// Experimental `N=256` `elektrine-omr-rlwe-v1` parameters are gated fail-closed
+/// by default so `elektrined` never generates, uploads, or scans with weak RLWE
+/// detection/clue keys until production parameters (`N>=4096`/`N>=8192`) ship.
 pub(super) async fn maybe_scan_omr_ghost_pool(
     api_client: &ElektrineApiClient,
     vault: &SharedVault,
@@ -87,6 +100,27 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
     subkeys: Option<&crate::vault::FeatureSubkeys>,
     user_id: Option<u64>,
     force: bool,
+) -> usize {
+    maybe_scan_omr_ghost_pool_with_policy(
+        api_client,
+        vault,
+        state,
+        subkeys,
+        user_id,
+        force,
+        omr_experimental_params_allowed(),
+    )
+    .await
+}
+
+async fn maybe_scan_omr_ghost_pool_with_policy(
+    api_client: &ElektrineApiClient,
+    vault: &SharedVault,
+    state: &SharedDaemonState,
+    subkeys: Option<&crate::vault::FeatureSubkeys>,
+    user_id: Option<u64>,
+    force: bool,
+    allow_experimental: bool,
 ) -> usize {
     let Some(sk) = subkeys else {
         return 0;
@@ -107,6 +141,16 @@ pub(super) async fn maybe_scan_omr_ghost_pool(
         )
     };
     if !enabled || (!force && recently_scanned) {
+        return 0;
+    }
+
+    if !allow_experimental {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "elektrined security notice: refusing experimental N=256 OMR v1 key generation/registration/scan (set {OMR_ALLOW_EXPERIMENTAL_ENV}=true to opt in for testing)"
+            );
+        });
         return 0;
     }
 
@@ -670,5 +714,149 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].filename, "doc.txt");
         assert_eq!(parsed.attachments[0].data, b"hello-attachment");
+    }
+
+    #[test]
+    fn crit03_experimental_omr_gate_defaults_closed_and_accepts_only_explicit_opt_in() {
+        assert!(!parse_omr_experimental_opt_in(None));
+        assert!(!parse_omr_experimental_opt_in(Some("")));
+        assert!(!parse_omr_experimental_opt_in(Some("0")));
+        assert!(!parse_omr_experimental_opt_in(Some("false")));
+        assert!(!parse_omr_experimental_opt_in(Some("FALSE")));
+        assert!(!parse_omr_experimental_opt_in(Some("yes")));
+        assert!(!parse_omr_experimental_opt_in(Some("2")));
+        assert!(parse_omr_experimental_opt_in(Some("true")));
+        assert!(parse_omr_experimental_opt_in(Some("TRUE")));
+        assert!(parse_omr_experimental_opt_in(Some(" true ")));
+        assert!(parse_omr_experimental_opt_in(Some("1")));
+        assert!(parse_omr_experimental_opt_in(Some(" 1 ")));
+    }
+
+    #[tokio::test]
+    async fn crit03_omr_sync_refuses_keygen_registration_and_scan_when_not_opted_in() {
+        use axum::{Json, Router, routing::{get, post}};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let register_hits = Arc::new(AtomicUsize::new(0));
+        let epoch_hits = Arc::new(AtomicUsize::new(0));
+        let scan_hits = Arc::new(AtomicUsize::new(0));
+
+        let reg_c = register_hits.clone();
+        let ep_c = epoch_hits.clone();
+        let sc_c = scan_hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/omr/register",
+                post(move || {
+                    let c = reg_c.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/emails/omr-key",
+                post({
+                    let reg_c2 = register_hits.clone();
+                    move || {
+                        let c = reg_c2.clone();
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!({ "ok": true }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/omr/epochs",
+                get(move || {
+                    let c = ep_c.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "current_epoch": 1, "epochs": [] }))
+                    }
+                }),
+            )
+            .route(
+                "/api/omr/scan",
+                post(move || {
+                    let c = sc_c.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "pool_size": 0 }))
+                    }
+                }),
+            )
+            .fallback({
+                let any_reg = register_hits.clone();
+                move || {
+                    let c = any_reg.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "ok": true }))
+                    }
+                }
+            });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api_client = ElektrineApiClient::new(&base_url);
+        let mut v = crate::vault::VaultStore::new_locked();
+        v.unlock_with_mdk([0x33u8; 32], CustodyMode::SovereignZeroKnowledge)
+            .unwrap();
+        let subkeys = v.subkeys().unwrap().clone();
+        let vault: SharedVault = Arc::new(RwLock::new(v));
+
+        let mut cfg = Config::default();
+        cfg.vault_path = std::env::temp_dir().join(format!(
+            "elektrined-crit03-omr-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = DaemonSyncState::new_shared(&cfg);
+        state.write().await.omr_ghost_pool_enabled = true;
+
+        // Fail-closed default (allow_experimental = false): zero network calls, zero registration.
+        let imported = maybe_scan_omr_ghost_pool_with_policy(
+            &api_client,
+            &vault,
+            &state,
+            Some(&subkeys),
+            Some(42),
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(imported, 0);
+        assert_eq!(register_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(epoch_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(scan_hits.load(Ordering::SeqCst), 0);
+        assert!(!state.read().await.omr_key_registered);
+        assert!(state.read().await.omr_key_handle.is_none());
+
+        // Explicit opt-in (allow_experimental = true) permits the experimental flow.
+        let _ = maybe_scan_omr_ghost_pool_with_policy(
+            &api_client,
+            &vault,
+            &state,
+            Some(&subkeys),
+            Some(42),
+            true,
+            true,
+        )
+        .await;
+        assert!(
+            register_hits.load(Ordering::SeqCst) > 0 || epoch_hits.load(Ordering::SeqCst) > 0,
+            "explicit opt-in should allow experimental OMR registration/scan"
+        );
+
+        let _ = std::fs::remove_dir_all(&cfg.vault_path);
+        srv.abort();
     }
 }

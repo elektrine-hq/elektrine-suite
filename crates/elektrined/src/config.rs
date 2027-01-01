@@ -151,6 +151,9 @@ pub enum CliAction {
         interface: String,
         peer_pubkey: Option<String>,
         psk_out: Option<PathBuf>,
+        expected_xwing_pk: Option<String>,
+        attestation_pubkey: Option<String>,
+        server_wg_pubkey: Option<String>,
         once: bool,
     },
     PrintHelp,
@@ -941,6 +944,18 @@ impl Config {
         let mut interface = "wg0".to_string();
         let mut peer_pubkey: Option<String> = None;
         let mut psk_out: Option<PathBuf> = None;
+        let mut expected_xwing_pk: Option<String> = env::var("ELEKTRINED_ROSENPASS_EXPECTED_XWING_PK")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut attestation_pubkey: Option<String> = env::var("ELEKTRINED_ROSENPASS_ATTESTATION_PUBKEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut server_wg_pubkey: Option<String> = env::var("ELEKTRINED_ROSENPASS_SERVER_WG_PUBKEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut once = false;
 
         let mut i = 0;
@@ -977,6 +992,27 @@ impl Config {
                     let val = sub_args.get(i).ok_or("--psk-out requires a file path")?;
                     psk_out = Some(PathBuf::from(val));
                 }
+                "--expected-xwing-pk" => {
+                    i += 1;
+                    let val = sub_args
+                        .get(i)
+                        .ok_or("--expected-xwing-pk requires a base64 public key or SHA-256 hex digest")?;
+                    expected_xwing_pk = Some(val.trim().to_string()).filter(|s| !s.is_empty());
+                }
+                "--attestation-pubkey" => {
+                    i += 1;
+                    let val = sub_args
+                        .get(i)
+                        .ok_or("--attestation-pubkey requires a base64 Ed25519 public key")?;
+                    attestation_pubkey = Some(val.trim().to_string()).filter(|s| !s.is_empty());
+                }
+                "--server-wg-pubkey" => {
+                    i += 1;
+                    let val = sub_args
+                        .get(i)
+                        .ok_or("--server-wg-pubkey requires a base64 WireGuard public key")?;
+                    server_wg_pubkey = Some(val.trim().to_string()).filter(|s| !s.is_empty());
+                }
                 "--server" | "--server-url" => {
                     i += 1;
                     let val = sub_args.get(i).ok_or("--server-url requires a URL")?;
@@ -986,19 +1022,59 @@ impl Config {
                     cfg.tor_enabled = true;
                     cfg.tor_explicit = true;
                 }
-                other => return Err(format!("Unknown rosenpass-rekey argument: {other}")),
+                other => {
+                    if let Some((flag, val)) = other.split_once('=') {
+                        match flag {
+                            "--server-id" => {
+                                server_id = Some(
+                                    val.trim()
+                                        .parse::<u64>()
+                                        .map_err(|e| format!("Invalid --server-id: {e}"))?,
+                                );
+                            }
+                            "--interface" => interface = val.trim().to_string(),
+                            "--peer-pubkey" => peer_pubkey = Some(val.trim().to_string()),
+                            "--psk-out" => psk_out = Some(PathBuf::from(val)),
+                            "--expected-xwing-pk" => {
+                                expected_xwing_pk =
+                                    Some(val.trim().to_string()).filter(|s| !s.is_empty());
+                            }
+                            "--attestation-pubkey" => {
+                                attestation_pubkey =
+                                    Some(val.trim().to_string()).filter(|s| !s.is_empty());
+                            }
+                            "--server-wg-pubkey" => {
+                                server_wg_pubkey =
+                                    Some(val.trim().to_string()).filter(|s| !s.is_empty());
+                            }
+                            "--server" | "--server-url" => cfg.server_url = val.trim().to_string(),
+                            _ => return Err(format!("Unknown rosenpass-rekey argument: {other}")),
+                        }
+                    } else {
+                        return Err(format!("Unknown rosenpass-rekey argument: {other}"));
+                    }
+                }
             }
             i += 1;
         }
         let server_id = server_id
             .filter(|&id| id > 0)
             .ok_or("rosenpass-rekey requires --server-id <id>")?;
+        if interface.is_empty()
+            || interface.starts_with('-')
+            || interface.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("Invalid --interface name: '{interface}'"));
+        }
         crate::client::validate_server_url(&cfg.server_url, cfg.tor_enabled)?;
         cfg.action = CliAction::RosenpassRekey {
             server_id,
             interface,
             peer_pubkey,
             psk_out,
+            expected_xwing_pk,
+            attestation_pubkey,
+            server_wg_pubkey,
             once,
         };
         Ok(cfg)
@@ -1107,7 +1183,8 @@ impl Config {
             "  elektrined mount-drive\n",
             "  elektrined unmount-drive\n",
             "  elektrined verify [--server-url <URL>] [--tor] [--json]\n",
-            "  elektrined verify-release --sums <SHA256SUMS> --sig <SHA256SUMS.sig> [--pq-sig <SHA256SUMS.mldsa65.sig>] [--file <artifact>] [--pubkey <base64_ed25519_pub>] [--pq-pubkey <base64_mldsa65_pub>]\n\n",
+            "  elektrined verify-release --sums <SHA256SUMS> --sig <SHA256SUMS.sig> [--pq-sig <SHA256SUMS.mldsa65.sig>] [--file <artifact>] [--pubkey <base64_ed25519_pub>] [--pq-pubkey <base64_mldsa65_pub>]\n",
+            "  elektrined rosenpass-rekey --server-id <ID> [--interface <IFACE>] [--expected-xwing-pk <PK_OR_SHA256>] [--attestation-pubkey <ED25519_B64>] [--server-wg-pubkey <WG_B64>] [--once]\n\n",
             "OPTIONS:\n",
             "  --server-url <URL>          Remote Elektrine server URL (default: https://elektrine.com)\n",
             "  --ui-port <PORT>            Loopback Web UI port (default: 8080, auto-falls back if busy)\n",
@@ -1233,5 +1310,67 @@ mod tests {
         non_headless.imap_bind = "10.66.0.1:1143".parse().unwrap();
         non_headless.wireguard_bind_iface = "-bad".to_string();
         assert!(non_headless.validate_bridge_bind_policy().is_err());
+    }
+
+    #[test]
+    fn med10_rosenpass_rekey_parses_pinning_cli_flags_and_rejects_bad_interface() {
+        let args = vec![
+            "rosenpass-rekey".to_string(),
+            "--server-id".to_string(),
+            "42".to_string(),
+            "--interface".to_string(),
+            "wg-maid".to_string(),
+            "--expected-xwing-pk".to_string(),
+            "aa".repeat(32),
+            "--attestation-pubkey".to_string(),
+            "att-pk-b64".to_string(),
+            "--server-wg-pubkey=wg-srv-pk-b64".to_string(),
+            "--once".to_string(),
+        ];
+        let cfg = Config::from_env_and_args(&args).expect("parse rosenpass-rekey flags");
+        assert_eq!(
+            cfg.action,
+            CliAction::RosenpassRekey {
+                server_id: 42,
+                interface: "wg-maid".to_string(),
+                peer_pubkey: None,
+                psk_out: None,
+                expected_xwing_pk: Some("aa".repeat(32)),
+                attestation_pubkey: Some("att-pk-b64".to_string()),
+                server_wg_pubkey: Some("wg-srv-pk-b64".to_string()),
+                once: true,
+            }
+        );
+
+        let eq_args = vec![
+            "rosenpass-rekey".to_string(),
+            "--server-id=9".to_string(),
+            "--expected-xwing-pk=pk-b64".to_string(),
+            "--attestation-pubkey=ed-b64".to_string(),
+            "--server-wg-pubkey=wg-b64".to_string(),
+        ];
+        let eq_cfg = Config::from_env_and_args(&eq_args).expect("parse = flags");
+        assert_eq!(
+            eq_cfg.action,
+            CliAction::RosenpassRekey {
+                server_id: 9,
+                interface: "wg0".to_string(),
+                peer_pubkey: None,
+                psk_out: None,
+                expected_xwing_pk: Some("pk-b64".to_string()),
+                attestation_pubkey: Some("ed-b64".to_string()),
+                server_wg_pubkey: Some("wg-b64".to_string()),
+                once: false,
+            }
+        );
+
+        let bad_iface = vec![
+            "rosenpass-rekey".to_string(),
+            "--server-id".to_string(),
+            "42".to_string(),
+            "--interface".to_string(),
+            "-evil".to_string(),
+        ];
+        assert!(Config::from_env_and_args(&bad_iface).is_err());
     }
 }

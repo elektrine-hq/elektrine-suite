@@ -203,6 +203,44 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
     let challenge_id = "srp-challenge-daemon-1".to_string();
     let relayed_outbound = Arc::new(RwLock::new(Vec::<serde_json::Value>::new()));
 
+    // Build a genuine KT-verified PQ-KEM key for recipient@elektrine.com in a 256-leaf tree.
+    let rcpt_mvk = elektrine_core::MasterVaultKey::generate().unwrap();
+    let (rcpt_pk, _rcpt_sk) = rcpt_mvk
+        .derive_epoch_kem_keypair(elektrine_core::KeyEpoch::new(1).unwrap())
+        .unwrap();
+    let rcpt_x25519_pk = rcpt_pk.x25519_pk;
+    let rcpt_mlkem_ek = rcpt_pk.mlkem768_ek;
+    let rcpt_pq_json = json!({
+        "format": "elektrine-pqkem-pubkey-v1",
+        "epoch": 1,
+        "x25519_pub": BASE64_STANDARD.encode(rcpt_x25519_pk),
+        "mlkem_ek": BASE64_STANDARD.encode(rcpt_mlkem_ek),
+    })
+    .to_string();
+    let (rcpt_fp_digest, _rcpt_fp_str) =
+        elektrined::crypto::kt::compute_pqkem_kt_fingerprint(&rcpt_x25519_pk, &rcpt_mlkem_ek);
+    let rcpt_kt_leaf = elektrined::crypto::kt::build_kt_leaf(
+        "recipient@elektrine.com",
+        elektrined::crypto::kt::KT_KIND_PQKEM,
+        &rcpt_fp_digest,
+        1_735_689_600_000,
+    );
+    let mut kt_leaf_hashes = Vec::with_capacity(256);
+    kt_leaf_hashes.push(elektrined::crypto::kt::rfc6962_leaf_hash(&rcpt_kt_leaf));
+    for idx in 1u64..256 {
+        let mut dummy = [0u8; 32];
+        dummy[..8].copy_from_slice(&idx.to_be_bytes());
+        kt_leaf_hashes.push(dummy);
+    }
+    let kt_root_bytes = elektrined::crypto::kt::rfc6962_root_from_leaf_hashes(&kt_leaf_hashes);
+    let kt_root_b64 = BASE64_STANDARD.encode(kt_root_bytes);
+    let rcpt_kt_path_b64: Vec<String> =
+        elektrined::crypto::kt::rfc6962_audit_path_from_leaf_hashes(&kt_leaf_hashes, 0)
+            .into_iter()
+            .map(|h| BASE64_STANDARD.encode(h))
+            .collect();
+    let rcpt_kt_leaf_b64 = BASE64_STANDARD.encode(&rcpt_kt_leaf);
+
     let app = Router::new()
         .route(
             "/api/auth/srp/challenge",
@@ -290,11 +328,13 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
             get({
                 let sk = kt_signing_key.clone();
                 let orig = origin.to_string();
+                let root_b64 = kt_root_b64.clone();
                 move || {
                     let sk = sk.clone();
                     let orig = orig.clone();
+                    let root_b64 = root_b64.clone();
                     async move {
-                        let body = format!("{orig}\n256\n{}\n", BASE64_STANDARD.encode([7u8; 32]));
+                        let body = format!("{orig}\n256\n{root_b64}\n");
                         let kid = c2sp_key_id(&orig, &sk.verifying_key().to_bytes());
                         let sig = sk.sign(body.as_bytes());
                         let mut sig_blob = Vec::with_capacity(68);
@@ -310,6 +350,26 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
                             note,
                         )
                             .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/kt/proof",
+            get({
+                let leaf_b64 = rcpt_kt_leaf_b64.clone();
+                let path_b64 = rcpt_kt_path_b64.clone();
+                move || {
+                    let leaf_b64 = leaf_b64.clone();
+                    let path_b64 = path_b64.clone();
+                    async move {
+                        Json(json!({
+                            "leaf": leaf_b64,
+                            "position": 0,
+                            "size": 256,
+                            "path": path_b64
+                        }))
+                        .into_response()
                     }
                 }
             }),
@@ -418,7 +478,25 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
         )
         .route(
             "/api/emails/recipient-keys",
-            post(|| async { (StatusCode::OK, Json(json!({ "keys": {} }))).into_response() }),
+            post({
+                let rcpt_pq = rcpt_pq_json.clone();
+                move || {
+                    let rcpt_pq = rcpt_pq.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "keys": {
+                                    "recipient@elektrine.com": {
+                                        "pqkem_public_key": rcpt_pq
+                                    }
+                                }
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
         )
         .route(
             "/api/emails/send",
@@ -578,7 +656,7 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
 
-        wh.write_all(b"RCPT TO:<recipient@example.net>\r\n")
+        wh.write_all(b"RCPT TO:<recipient@elektrine.com>\r\n")
             .await
             .unwrap();
         line.clear();
@@ -589,7 +667,7 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
         reader.read_line(&mut line).await.unwrap();
 
         wh.write_all(
-            b"From: daemon_bridge_user@elektrine.com\r\nTo: recipient@example.net\r\nSubject: Relayed Over Sync\r\n\r\nOutbound body.\r\n.\r\n",
+            b"From: daemon_bridge_user@elektrine.com\r\nTo: recipient@elektrine.com\r\nSubject: Relayed Over Sync\r\n\r\nOutbound body.\r\n.\r\n",
         )
         .await
         .unwrap();
@@ -604,8 +682,13 @@ async fn srp_login_kt_unlock_sync_and_smtp_outbound_relay() {
     {
         let sent_reqs = relayed_outbound.read().await;
         assert_eq!(sent_reqs.len(), 1);
-        assert_eq!(sent_reqs[0]["subject"], "Relayed Over Sync");
+        assert_eq!(sent_reqs[0]["subject"], "Encrypted message");
         assert!(sent_reqs[0].get("client_encrypted_payload").is_some());
+        assert!(
+            sent_reqs[0]
+                .pointer("/recipient_envelopes/recipient@elektrine.com")
+                .is_some()
+        );
     }
 
     let lock_resp = send_auth_http(
@@ -3574,10 +3657,10 @@ async fn outbound_smtp_permanent_4xx_drops_without_infinite_requeue_while_5xx_re
     v_store.set_bridge_password(bridge_pw.clone());
     v_store.queue_outbound(OutboundSubmission {
         from: "alice@elektrine.com".to_string(),
-        recipients: vec!["bad@invalid.test".to_string()],
+        recipients: vec!["bad@elektrine.com".to_string()],
         subject: "Bad Permanent Send".to_string(),
         body: "Will fail with 422.".to_string(),
-        raw_rfc822: b"From: alice@elektrine.com\r\nTo: bad@invalid.test\r\nSubject: Bad Permanent Send\r\n\r\nWill fail with 422.\r\n".to_vec(),
+        raw_rfc822: b"From: alice@elektrine.com\r\nTo: bad@elektrine.com\r\nSubject: Bad Permanent Send\r\n\r\nWill fail with 422.\r\n".to_vec(),
     });
     let vault = Arc::new(RwLock::new(v_store));
     let state = DaemonSyncState::new_shared(&cfg);

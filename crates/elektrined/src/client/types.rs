@@ -358,6 +358,26 @@ pub struct RemoteSrpAuth {
     pub kt_root_hash: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OutboundSealKeyEntry {
+    pub key_id: String,
+    pub xwing_public_key: [u8; XWING_PUBLIC_KEY_LEN],
+    pub xwing_public_key_b64: String,
+    pub public_key_b64: Option<String>,
+    pub ed25519_pub_b64: Option<String>,
+    pub seal_key_sha256: Option<String>,
+    pub attestation: Option<serde_json::Value>,
+    pub sev_snp_certs: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OutboundSealKeysResponse {
+    pub keys: Vec<OutboundSealKeyEntry>,
+    pub hosted_domains: Vec<String>,
+    pub hosted_domains_signature: Option<String>,
+    pub hosted_domains_pubkey: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SrpAuthOptions<'a> {
     pub two_factor_code: Option<&'a str>,
@@ -365,6 +385,7 @@ pub struct SrpAuthOptions<'a> {
     pub expected_kt_origin: &'a str,
     pub min_srp_version: u8,
     pub has_account_key_dek: bool,
+    pub require_opaque: bool,
     pub allow_legacy_srp_upgrade: bool,
     pub prev_kt_checkpoint: Option<(u64, &'a str)>,
 }

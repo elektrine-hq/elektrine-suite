@@ -264,6 +264,9 @@ async fn main() {
             ref interface,
             ref peer_pubkey,
             ref psk_out,
+            ref expected_xwing_pk,
+            ref attestation_pubkey,
+            ref server_wg_pubkey,
             once,
         } => {
             let opts = elektrined::rosenpass::RosenpassRekeyOptions {
@@ -271,6 +274,10 @@ async fn main() {
                 interface: interface.clone(),
                 peer_pubkey: peer_pubkey.clone(),
                 psk_out: psk_out.clone(),
+                expected_xwing_pk: expected_xwing_pk.clone(),
+                attestation_pubkey: attestation_pubkey.clone(),
+                server_wg_pubkey: server_wg_pubkey.clone(),
+                pin_store_dir: Some(cfg.vault_path.clone()),
                 once,
             };
             if let Err(err) = elektrined::rosenpass::run_rosenpass_rekey_loop(&cfg, &opts).await {

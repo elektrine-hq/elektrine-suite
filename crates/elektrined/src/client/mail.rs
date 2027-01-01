@@ -484,27 +484,98 @@ impl ElektrineApiClient {
         })
     }
 
+    pub(crate) fn trusted_kt_pubkey_b64(&self) -> Option<&str> {
+        self.trusted_kt_pubkey_b64.as_deref()
+    }
+
+    pub(crate) async fn fetch_attestation_log_certs(
+        &self,
+        kt_position: u64,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/attestations/log/{kt_position}/certs", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("attestation_certs_network_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("attestation_certs_http_{}", resp.status()));
+        }
+        read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("invalid_attestation_certs_json: {e}"))
+    }
+
+    pub(crate) async fn fetch_verified_uki_pins(&self) -> Result<crate::verify::UkiPins, String> {
+        let canary_url = format!("{}/canary-key.mldsa65.pem", self.base_url);
+        let canary_resp = self
+            .http
+            .get(&canary_url)
+            .send()
+            .await
+            .map_err(|e| format!("uki_pins_canary_network_error: {e}"))?;
+        if !canary_resp.status().is_success() {
+            return Err(format!("uki_pins_canary_http_{}", canary_resp.status()));
+        }
+        let canary_bytes = read_bounded_bytes(canary_resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("uki_pins_canary_read_error: {e}"))?;
+        let canary_pem = String::from_utf8_lossy(&canary_bytes);
+        let canary_raw_pub = crate::verify::parse_mldsa65_pem(&canary_pem)
+            .ok_or_else(|| "uki_pins_canary_invalid_pem".to_string())?;
+        if crate::verify::sha256_hex(&canary_raw_pub)
+            != crate::verify::PINNED_CANARY_MLDSA65_PUBKEY_SHA256
+        {
+            return Err("uki_pins_canary_key_pin_mismatch".to_string());
+        }
+
+        let pins_url = format!("{}/api/attestations/uki-pins", self.base_url);
+        let sig_url = format!("{}/api/attestations/uki-pins.mldsa65.sig", self.base_url);
+        let pins_resp = self
+            .http
+            .get(&pins_url)
+            .send()
+            .await
+            .map_err(|e| format!("uki_pins_network_error: {e}"))?;
+        if !pins_resp.status().is_success() {
+            return Err(format!("uki_pins_http_{}", pins_resp.status()));
+        }
+        let pins_bytes = read_bounded_bytes(pins_resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("uki_pins_read_error: {e}"))?;
+
+        let sig_resp = self
+            .http
+            .get(&sig_url)
+            .send()
+            .await
+            .map_err(|e| format!("uki_pins_sig_network_error: {e}"))?;
+        if !sig_resp.status().is_success() {
+            return Err(format!("uki_pins_sig_http_{}", sig_resp.status()));
+        }
+        let sig_bytes = read_bounded_bytes(sig_resp, MAX_API_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("uki_pins_sig_read_error: {e}"))?;
+
+        if !crate::verify::verify_mldsa65_raw(&pins_bytes, &sig_bytes, &canary_raw_pub) {
+            return Err("uki_pins_mldsa65_signature_invalid".to_string());
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&pins_bytes)
+            .map_err(|e| format!("uki_pins_invalid_json: {e}"))?;
+        Ok(crate::verify::UkiPins::from_value(&parsed))
+    }
+
     pub async fn fetch_outbound_seal_keys(
         &self,
         token: &str,
         domain: Option<&str>,
-        recipients: Option<&[String]>,
-    ) -> Result<(Vec<(String, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])>, bool), String> {
+    ) -> Result<OutboundSealKeysResponse, String> {
+        const MAX_OUTBOUND_SEAL_KEYS_BODY_BYTES: usize = 512 * 1024;
         let url = format!("{}/api/emails/outbound-seal-keys", self.base_url);
         let mut req = self.authed_get(&url, token);
         if let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.query(&[("domain", dom)]);
-        }
-        if let Some(rcpts) = recipients {
-            let joined = rcpts
-                .iter()
-                .map(|r| r.trim())
-                .filter(|r| !r.is_empty())
-                .collect::<Vec<_>>()
-                .join(",");
-            if !joined.is_empty() {
-                req = req.query(&[("recipients", joined.as_str())]);
-            }
         }
         let resp = req
             .send()
@@ -513,35 +584,118 @@ impl ElektrineApiClient {
         if !resp.status().is_success() {
             return Err(format!("outbound_seal_keys_http_{}", resp.status()));
         }
-        let val = read_bounded_json::<serde_json::Value>(resp, MAX_API_METADATA_BODY_BYTES)
+        let val = read_bounded_json::<serde_json::Value>(resp, MAX_OUTBOUND_SEAL_KEYS_BODY_BYTES)
             .await
             .map_err(|e| format!("invalid_outbound_seal_keys_json: {e}"))?;
-        let has_local_recipient = val
-            .get("has_local_recipient")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if has_local_recipient {
-            return Ok((Vec::new(), true));
-        }
-        let mut out = Vec::new();
-        if let Some(keys) = val.get("keys").and_then(|v| v.as_array()) {
-            for entry in keys {
-                let Some(key_id) = entry.get("key_id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(xwing_b64) = entry.get("xwing_public_key").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if let Ok(raw) = BASE64_STANDARD.decode(xwing_b64.trim().as_bytes())
-                    && raw.len() == elektrine_core::XWING_PUBLIC_KEY_LEN
-                {
-                    let mut pk = [0u8; elektrine_core::XWING_PUBLIC_KEY_LEN];
-                    pk.copy_from_slice(&raw);
-                    out.push((key_id.trim().to_string(), pk));
+
+        let mut hosted_domains = Vec::new();
+        if let Some(arr) = val.get("hosted_domains").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(dom) = item.as_str() {
+                    let norm = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if !norm.is_empty() && !hosted_domains.contains(&norm) {
+                        hosted_domains.push(norm);
+                    }
                 }
             }
         }
-        Ok((out, false))
+        let hosted_domains_signature = val
+            .get("hosted_domains_signature")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let hosted_domains_pubkey = val
+            .get("hosted_domains_pubkey")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut keys = Vec::new();
+        if let Some(raw_keys) = val.get("keys").and_then(|v| v.as_array()) {
+            for entry in raw_keys {
+                let Some(key_id) = entry
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err("invalid_outbound_seal_key_missing_key_id".to_string());
+                };
+                let Some(xwing_b64_raw) = entry
+                    .get("xwing_public_key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let raw = BASE64_STANDARD
+                    .decode(xwing_b64_raw.as_bytes())
+                    .map_err(|_| "invalid_outbound_seal_xwing_public_key_base64".to_string())?;
+                if raw.len() != elektrine_core::XWING_PUBLIC_KEY_LEN {
+                    return Err("invalid_outbound_seal_xwing_public_key_length".to_string());
+                }
+                let mut xwing_public_key = [0u8; elektrine_core::XWING_PUBLIC_KEY_LEN];
+                xwing_public_key.copy_from_slice(&raw);
+
+                let public_key_b64 = entry
+                    .get("public_key")
+                    .or_else(|| entry.get("public_key_b64"))
+                    .or_else(|| entry.get("x25519_pub"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let ed25519_pub_b64 = entry
+                    .get("ed25519_pub")
+                    .or_else(|| entry.get("ed25519_public_key"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let attestation = entry
+                    .get("attestation")
+                    .or_else(|| entry.get("outbound_attestation"))
+                    .filter(|v| v.is_object())
+                    .cloned();
+                let seal_key_sha256 = entry
+                    .get("seal_key_sha256")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        attestation
+                            .as_ref()
+                            .and_then(|a| a.get("seal_key_sha256"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let sev_snp_certs = entry
+                    .get("sev_snp_certs")
+                    .or_else(|| entry.get("certs"))
+                    .or_else(|| {
+                        attestation
+                            .as_ref()
+                            .and_then(|a| a.get("sev_snp_certs").or_else(|| a.get("certs")))
+                    })
+                    .filter(|v| v.is_object())
+                    .cloned();
+
+                keys.push(OutboundSealKeyEntry {
+                    key_id: key_id.to_string(),
+                    xwing_public_key,
+                    xwing_public_key_b64: BASE64_STANDARD.encode(xwing_public_key),
+                    public_key_b64,
+                    ed25519_pub_b64,
+                    seal_key_sha256,
+                    attestation,
+                    sev_snp_certs,
+                });
+            }
+        }
+        Ok(OutboundSealKeysResponse {
+            keys,
+            hosted_domains,
+            hosted_domains_signature,
+            hosted_domains_pubkey,
+        })
     }
 
     pub async fn send_remote_email(

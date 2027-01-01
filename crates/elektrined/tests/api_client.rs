@@ -1287,7 +1287,7 @@ async fn fetch_remote_emails_retries_without_inline_payloads_on_oversized_respon
 }
 
 #[tokio::test]
-async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
+async fn monarch_blind_login_never_sends_plaintext_username_and_refuses_srp_downgrade() {
     use elektrine_core::{
         MLKEM768_EK_LEN, R255_ELEMENT_LEN, RistrettoOracleNodeKey, XWING_PUBLIC_KEY_LEN,
         r255_hash_to_point,
@@ -1310,25 +1310,14 @@ async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
     let password = "MonarchBlindPassword2026!";
     let mut salt = [0u8; 16];
     elektrined::crypto::b64::fill_csprng(&mut salt);
-    let n = get_rfc_n();
-    let account_key = derive_account_key(password, &salt).unwrap();
-    let srp_secret = derive_srp_secret(&account_key);
-    let x = srp_x("monarch", &srp_secret, &salt);
-    let verifier = srp_verifier(&x, &n);
-    let mut b_bytes = [0u8; 32];
-    elektrined::crypto::b64::fill_csprng(&mut b_bytes);
-    let b_secret = BigUint::from_bytes_be(&b_bytes);
 
     let captured_bodies = Arc::new(RwLock::new(Vec::<String>::new()));
+    let srp_verify_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let captured_for_blind = Arc::clone(&captured_bodies);
     let captured_for_challenge = Arc::clone(&captured_bodies);
-    let captured_for_verify = Arc::clone(&captured_bodies);
+    let srp_verify_hits_srv = Arc::clone(&srp_verify_hits);
     let oracle_for_blind = Arc::clone(&oracle);
     let expected_tok_for_challenge = expected_token_b64.clone();
-    let verifier_for_challenge = verifier.clone();
-    let b_secret_for_challenge = b_secret.clone();
-    let verifier_for_verify = verifier.clone();
-    let b_secret_for_verify = b_secret.clone();
 
     let app = Router::new()
         .route(
@@ -1372,8 +1361,6 @@ async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
             post(move |Json(payload): Json<serde_json::Value>| {
                 let captured = Arc::clone(&captured_for_challenge);
                 let expected_tok = expected_tok_for_challenge.clone();
-                let verifier = verifier_for_challenge.clone();
-                let b_secret = b_secret_for_challenge.clone();
                 async move {
                     captured.write().await.push(payload.to_string());
                     assert!(
@@ -1388,20 +1375,12 @@ async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
                     assert!(payload["ke1"].as_str().is_some_and(|s| !s.is_empty()));
                     assert!(payload["pq_ct"].as_str().is_some_and(|s| !s.is_empty()));
 
-                    let n_ref = get_rfc_n();
-                    let k = srp_k(&n_ref);
-                    let gb = BigUint::from(G).modpow(&b_secret, &n_ref);
-                    let b_pub = (&k * &verifier + gb) % &n_ref;
-                    let b_hex: String = b_pub
-                        .to_bytes_be()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect();
+                    // Malicious/downgraded server attempts to fall back to classical SRP-6a.
                     Json(json!({
                         "mode": "srp",
                         "challenge_id": "blind-chall-1",
                         "salt": BASE64_STANDARD.encode(salt),
-                        "B": b_hex,
+                        "B": "01",
                         "identity": "monarch",
                         "version": 3
                     }))
@@ -1410,48 +1389,11 @@ async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
         )
         .route(
             "/api/auth/srp/verify",
-            post(move |Json(payload): Json<serde_json::Value>| {
-                let captured = Arc::clone(&captured_for_verify);
-                let verifier = verifier_for_verify.clone();
-                let b_secret = b_secret_for_verify.clone();
+            post(move || {
+                let hits = Arc::clone(&srp_verify_hits_srv);
                 async move {
-                    captured.write().await.push(payload.to_string());
-                    assert_eq!(
-                        payload["username"].as_str(),
-                        Some(""),
-                        "blind SRP fallback verify must omit plaintext username"
-                    );
-                    let a_hex = payload["A"].as_str().unwrap_or("");
-                    let a_bytes: Vec<u8> = (0..a_hex.len())
-                        .step_by(2)
-                        .filter_map(|i| u8::from_str_radix(&a_hex[i..i + 2], 16).ok())
-                        .collect();
-                    let a_pub = BigUint::from_bytes_be(&a_bytes);
-                    let n_ref = get_rfc_n();
-                    let k = srp_k(&n_ref);
-                    let gb = BigUint::from(G).modpow(&b_secret, &n_ref);
-                    let b_pub = (&k * &verifier + gb) % &n_ref;
-                    let u = srp_u(&a_pub, &b_pub);
-                    let vu = verifier.modpow(&u, &n_ref);
-                    let s_val = ((&a_pub * vu) % &n_ref).modpow(&b_secret, &n_ref);
-                    let k_digest = Sha256::digest(i2osp(&s_val, 512));
-                    let mut k_sess = [0u8; 32];
-                    k_sess.copy_from_slice(&k_digest);
-                    let expected_m1 =
-                        srp_m1("monarch", &salt, &a_pub, &b_pub, &k_sess, &n_ref);
-                    let m2_bytes = srp_m2(&a_pub, &expected_m1, &k_sess);
-                    let m2_hex: String = m2_bytes.iter().map(|b| format!("{b:02x}")).collect();
-                    Json(json!({
-                        "token": "blind-monarch-session-token",
-                        "token_type": "api",
-                        "M2": m2_hex,
-                        "user": {
-                            "id": 5000000001u64,
-                            "username": "monarch",
-                            "monarch_mode": true,
-                            "primary_domain": "murderkube.com"
-                        }
-                    }))
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
                 }
             }),
         );
@@ -1463,7 +1405,7 @@ async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
     });
 
     let client = ElektrineApiClient::new(&base_url);
-    let auth = client
+    let err = client
         .authenticate_srp(
             "SecretMonarch@MurderKube.com",
             password,
@@ -1471,19 +1413,194 @@ async fn monarch_blind_login_never_sends_plaintext_username_over_the_wire() {
             "elektrine.com/kt/v1",
         )
         .await
-        .expect("blind Monarch login should succeed");
-
-    assert_eq!(auth.token, "blind-monarch-session-token");
-    assert_eq!(auth.user_id, Some(5_000_000_001));
+        .unwrap_err();
+    assert!(
+        err.contains("opaque_downgrade_blocked"),
+        "blind Monarch login must refuse SRP fallback, got: {err}"
+    );
+    assert_eq!(
+        srp_verify_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "client must never invoke /api/auth/srp/verify after opaque downgrade refusal"
+    );
 
     let bodies = captured_bodies.read().await;
-    assert_eq!(bodies.len(), 3, "expected blind + challenge + verify calls");
+    assert_eq!(bodies.len(), 2, "expected blind + challenge calls only");
     for body in bodies.iter() {
         assert!(
             !body.to_ascii_lowercase().contains("secretmonarch"),
             "plaintext Monarch username leaked over HTTP: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn med09_enforces_pinned_pq_opaque_for_require_opaque_opaque_export_dek_and_persisted_pin() {
+    use elektrine_core::{MLKEM768_EK_LEN, XWING_PUBLIC_KEY_LEN};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut xwing_pk = [0u8; XWING_PUBLIC_KEY_LEN];
+    xwing_pk[..MLKEM768_EK_LEN].fill(0x01);
+    xwing_pk[MLKEM768_EK_LEN] = 0x09;
+    let xwing_pk_b64 = BASE64_STANDARD.encode(xwing_pk);
+
+    let mode = Arc::new(RwLock::new("srp".to_string()));
+    let srp_verify_hits = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new()
+        .route(
+            "/api/auth/opaque/params",
+            get({
+                let pk_b64 = xwing_pk_b64.clone();
+                move || {
+                    let pk_b64 = pk_b64.clone();
+                    async move {
+                        Json(json!({
+                            "version": 2,
+                            "pq_ake": "xwing",
+                            "server_xwing_pk": pk_b64
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/auth/srp/challenge",
+            post({
+                let mode = Arc::clone(&mode);
+                move || {
+                    let mode = Arc::clone(&mode);
+                    async move {
+                        let m = mode.read().await.clone();
+                        if m == "opaque_classical_downgrade" {
+                            Json(json!({
+                                "mode": "opaque",
+                                "pq_ake": false,
+                                "challenge_id": "ch-pq-down",
+                                "ke2": BASE64_STANDARD.encode([0u8; 32])
+                            }))
+                        } else {
+                            Json(json!({
+                                "mode": "srp",
+                                "challenge_id": "ch-srp-1",
+                                "salt": BASE64_STANDARD.encode([0x11u8; 16]),
+                                "B": "01",
+                                "identity": "alice",
+                                "version": 3
+                            }))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/auth/srp/verify",
+            post({
+                let hits = Arc::clone(&srp_verify_hits);
+                move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("elektrined-med09-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Explicit require_opaque = true fails closed on SRP challenge.
+    let client_no_pin = ElektrineApiClient::new(&base_url).with_trust_state_dir(&tmp_dir);
+    let err_explicit = client_no_pin
+        .authenticate_srp_with_options(
+            "alice",
+            "Password123!",
+            SrpAuthOptions {
+                require_opaque: true,
+                expected_kt_origin: "elektrine.com/kt/v1",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_explicit.contains("opaque_downgrade_blocked"),
+        "got: {err_explicit}"
+    );
+
+    // 2. Now that server_xwing_pk pin has been persisted in tmp_dir, EVEN require_opaque = false
+    //    must fail closed on SRP challenge!
+    let err_pinned = client_no_pin
+        .authenticate_srp_with_options(
+            "alice",
+            "Password123!",
+            SrpAuthOptions {
+                require_opaque: false,
+                expected_kt_origin: "elektrine.com/kt/v1",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_pinned.contains("opaque_downgrade_blocked"),
+        "persisted server_xwing_pk pin must enforce OPAQUE, got: {err_pinned}"
+    );
+
+    // 3. authenticate_and_unlock with opaque-export wrapped DEK fails closed on SRP challenge
+    //    even with a fresh pin directory.
+    let fresh_dir =
+        std::env::temp_dir().join(format!("elektrined-med09-dek-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fresh_dir).unwrap();
+    let client_dek = ElektrineApiClient::new(&base_url).with_trust_state_dir(&fresh_dir);
+    let opaque_wdek = WrappedDek {
+        version: 3,
+        algorithm: "AES-256-GCM".to_string(),
+        kdf: "opaque-export".to_string(),
+        salt: String::new(),
+        iv: BASE64_STANDARD.encode([0x22u8; 12]),
+        ciphertext: BASE64_STANDARD.encode([0x33u8; 48]),
+        opaque_version: Some(2),
+    };
+    let err_dek = client_dek
+        .authenticate_and_unlock("alice", "Password123!", &opaque_wdek, None, "elektrine.com/kt/v1")
+        .await
+        .err()
+        .expect("opaque-export DEK must fail closed on SRP challenge");
+    assert!(
+        err_dek.contains("opaque_downgrade_blocked"),
+        "opaque-export DEK must enforce OPAQUE, got: {err_dek}"
+    );
+
+    // 4. PQ-OPAQUE downgrade to classical 3DH (pq_ake: false) is also blocked!
+    *mode.write().await = "opaque_classical_downgrade".to_string();
+    let err_pq = client_no_pin
+        .authenticate_srp_with_options(
+            "alice",
+            "Password123!",
+            SrpAuthOptions {
+                require_opaque: true,
+                expected_kt_origin: "elektrine.com/kt/v1",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_pq.contains("pq_opaque_downgrade_blocked"),
+        "got: {err_pq}"
+    );
+
+    assert_eq!(srp_verify_hits.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&fresh_dir);
 }
 
 #[tokio::test]
@@ -1600,9 +1717,13 @@ async fn dpop_bound_api_token_sends_rfc9449_dpop_headers_and_nonce() {
 }
 
 #[tokio::test]
-async fn outbound_seal_keys_and_recipient_keys_preserve_local_recipient_guard() {
-    let seen_recipients_param = Arc::new(RwLock::new(None::<String>));
-    let seen_clone = seen_recipients_param.clone();
+async fn high07_outbound_seal_keys_omits_recipients_query_and_parses_hosted_domains_and_attestation() {
+    let seen_query = Arc::new(RwLock::new(None::<String>));
+    let seen_clone = seen_query.clone();
+    let xwing_bytes = [0x42u8; elektrine_core::XWING_PUBLIC_KEY_LEN];
+    let xwing_sha = data_encoding::HEXLOWER.encode(&Sha256::digest(xwing_bytes));
+    let xwing_sha_srv = xwing_sha.clone();
+
     let app = Router::new()
         .route(
             "/api/emails/recipient-keys",
@@ -1617,30 +1738,25 @@ async fn outbound_seal_keys_and_recipient_keys_preserve_local_recipient_guard() 
             "/api/emails/outbound-seal-keys",
             get(move |uri: axum::http::Uri| {
                 let seen_clone = seen_clone.clone();
+                let xwing_sha_srv = xwing_sha_srv.clone();
                 async move {
-                    let rcpts = reqwest::Url::parse(&format!("http://localhost{}", uri))
-                        .ok()
-                        .and_then(|u| {
-                            u.query_pairs()
-                                .find(|(k, _)| k == "recipients")
-                                .map(|(_, v)| v.into_owned())
-                        });
-                    *seen_clone.write().await = rcpts.clone();
-                    let is_local = rcpts
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("localuser@elektrine.com");
-                    if is_local {
-                        Json(json!({ "keys": [], "has_local_recipient": true }))
-                    } else {
-                        Json(json!({
-                            "keys": [{
-                                "key_id": "mta-k1",
-                                "xwing_public_key": BASE64_STANDARD.encode([0x42u8; elektrine_core::XWING_PUBLIC_KEY_LEN])
-                            }],
-                            "has_local_recipient": false
-                        }))
-                    }
+                    *seen_clone.write().await = uri.query().map(str::to_string);
+                    Json(json!({
+                        "keys": [{
+                            "key_id": "mta-k1",
+                            "xwing_public_key": BASE64_STANDARD.encode(xwing_bytes),
+                            "seal_key_sha256": xwing_sha_srv,
+                            "attestation": {
+                                "version": "mta-outbound-attest-v1",
+                                "hostname": "mx.elektrine.com",
+                                "role": "primary",
+                                "boot_id": "boot-1",
+                                "seal_key_sha256": xwing_sha_srv
+                            }
+                        }],
+                        "hosted_domains": ["Elektrine.com", "customhosted.example."],
+                        "has_local_recipient": true
+                    }))
                 }
             }),
         );
@@ -1658,28 +1774,29 @@ async fn outbound_seal_keys_and_recipient_keys_preserve_local_recipient_guard() 
         .lookup_recipient_public_keys("tok", &rcpts)
         .await
         .unwrap();
-    assert_eq!(
-        rk["local_recipients"],
-        json!(["localuser@elektrine.com"])
-    );
+    assert_eq!(rk["local_recipients"], json!(["localuser@elektrine.com"]));
 
-    let (local_keys, has_local) = client
-        .fetch_outbound_seal_keys("tok", Some("elektrine.com"), Some(&rcpts))
+    let resp = client
+        .fetch_outbound_seal_keys("tok", Some("elektrine.com"))
         .await
         .unwrap();
-    assert!(has_local);
-    assert!(local_keys.is_empty());
-    assert_eq!(
-        seen_recipients_param.read().await.as_deref(),
-        Some("localuser@elektrine.com")
+    assert_eq!(seen_query.read().await.as_deref(), Some("domain=elektrine.com"));
+    assert!(
+        !seen_query
+            .read()
+            .await
+            .as_deref()
+            .unwrap_or("")
+            .contains("recipients"),
+        "GET /api/emails/outbound-seal-keys must never include plaintext recipients in query string"
     );
-
-    let ext_rcpts = vec!["external@remote.example".to_string()];
-    let (ext_keys, ext_has_local) = client
-        .fetch_outbound_seal_keys("tok", Some("elektrine.com"), Some(&ext_rcpts))
-        .await
-        .unwrap();
-    assert!(!ext_has_local);
-    assert_eq!(ext_keys.len(), 1);
-    assert_eq!(ext_keys[0].0, "mta-k1");
+    // Unauthenticated has_local_recipient: true must NOT drop keys!
+    assert_eq!(resp.keys.len(), 1);
+    assert_eq!(resp.keys[0].key_id, "mta-k1");
+    assert_eq!(resp.keys[0].seal_key_sha256.as_deref(), Some(xwing_sha.as_str()));
+    assert!(resp.keys[0].attestation.is_some());
+    assert_eq!(
+        resp.hosted_domains,
+        vec!["elektrine.com".to_string(), "customhosted.example".to_string()]
+    );
 }

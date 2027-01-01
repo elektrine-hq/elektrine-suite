@@ -1477,7 +1477,8 @@ async fn high10_kt_checkpoint_persists_blocks_rollback_and_rejects_stale_recipie
     );
 
     // 6) Hosted same-domain recipient omitted from /api/emails/recipient-keys MUST fail closed,
-    // while external recipient (e.g. gmail.com) still builds a plaintext outbound payload.
+    // and external-only recipient without attested OutboundSeal v2 keys MUST ALSO fail closed
+    // instead of silently downgrading to plaintext (HIGH-07).
     key_mode.store(4, Ordering::SeqCst);
     let plain_client = ElektrineApiClient::new(&url);
     let email_key = [0x99u8; 32];
@@ -1499,7 +1500,7 @@ async fn high10_kt_checkpoint_persists_blocks_rollback_and_rejects_stale_recipie
         "expected fail-closed hosted recipient error, got: {hosted_err}"
     );
 
-    let external_ok = build_outbound_email_payload(
+    let external_err = build_outbound_email_payload(
         &plain_client,
         "tok",
         Some(&email_key),
@@ -1511,8 +1512,11 @@ async fn high10_kt_checkpoint_persists_blocks_rollback_and_rejects_stale_recipie
         None,
     )
     .await
-    .unwrap();
-    assert_eq!(external_ok["subject"].as_str(), Some("Hello"));
+    .unwrap_err();
+    assert!(
+        external_err.contains("outbound_seal_keys_unavailable"),
+        "external recipient without attested OutboundSeal v2 keys must fail closed, got: {external_err}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

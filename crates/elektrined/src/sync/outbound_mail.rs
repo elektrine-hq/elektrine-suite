@@ -1,4 +1,442 @@
 use super::*;
+use subtle::ConstantTimeEq;
+
+const OUTBOUND_SEAL_ALLOW_UNATTESTED_DEV_ENV: &str = "ELEKTRINED_OUTBOUND_SEAL_ALLOW_UNATTESTED_DEV";
+
+fn parse_outbound_seal_dev_override(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        let norm = v.trim();
+        norm.eq_ignore_ascii_case("true") || norm == "1"
+    })
+    .unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OutboundSealVerifyPolicy {
+    pub allow_unattested_dev: bool,
+    pub uki_pins: Option<crate::verify::UkiPins>,
+    pub trusted_hosted_domains_pubkeys_b64: Vec<String>,
+    #[cfg(test)]
+    pub skip_amd_ark_chain_for_test: bool,
+}
+
+impl OutboundSealVerifyPolicy {
+    pub(crate) fn from_env(api_client: &ElektrineApiClient) -> Self {
+        let mut trusted = vec![crate::crypto::release_verify::DEFAULT_RELEASE_PUBKEY_B64.to_string()];
+        if let Some(kt_pk) = api_client
+            .trusted_kt_pubkey_b64()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            trusted.push(kt_pk.to_string());
+        }
+        Self {
+            allow_unattested_dev: parse_outbound_seal_dev_override(
+                std::env::var(OUTBOUND_SEAL_ALLOW_UNATTESTED_DEV_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
+            uki_pins: None,
+            trusted_hosted_domains_pubkeys_b64: trusted,
+            #[cfg(test)]
+            skip_amd_ark_chain_for_test: false,
+        }
+    }
+}
+
+fn ct_eq_str_ascii(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
+}
+
+pub(crate) fn compute_mta_outbound_seal_key_bundle_sha256(
+    key_id: &str,
+    x25519_pub_b64: &str,
+    xwing_pub_b64: &str,
+    ed25519_pub_b64: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"mta-outbound-seal-key-v1\0");
+    hasher.update(key_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(x25519_pub_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(xwing_pub_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(ed25519_pub_b64.as_bytes());
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
+}
+
+fn is_valid_dns_domain(domain: &str) -> bool {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn recipient_domain_in_set(recipient: &str, domains: &HashSet<String>) -> bool {
+    let norm =
+        extract_clean_email_token(recipient).unwrap_or_else(|| recipient.trim().to_ascii_lowercase());
+    let Some((_, dom)) = norm.split_once('@') else {
+        return false;
+    };
+    let dom_norm = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+    !dom_norm.is_empty() && domains.contains(&dom_norm)
+}
+
+fn build_client_local_domains(from: &str, base_url: &str) -> HashSet<String> {
+    let mut domains = HashSet::new();
+    if let Some(sender_dom) = extract_clean_email_token(from)
+        .and_then(|addr| addr.split_once('@').map(|(_, d)| d.trim().trim_end_matches('.').to_ascii_lowercase()))
+        .filter(|d| !d.is_empty())
+    {
+        domains.insert(sender_dom);
+    }
+    if let Some(server_dom) = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()))
+        .filter(|h| {
+            !h.is_empty()
+                && !h.eq_ignore_ascii_case("localhost")
+                && !h.ends_with(".onion")
+                && !h.ends_with(".i2p")
+                && h.trim_matches(|c| c == '[' || c == ']')
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+        })
+    {
+        domains.insert(server_dom);
+    }
+    if crate::config::url_uses_official_elektrine_host(base_url) {
+        domains.insert("elektrine.com".to_string());
+        domains.insert("elektrine.net".to_string());
+        domains.insert("elektrine.org".to_string());
+    }
+    domains
+}
+
+fn canonical_mta_outbound_attestation_payload(att: &serde_json::Value) -> Result<String, String> {
+    let base_keys = ["boot_id", "hostname", "public_key", "role"];
+    let optional_keys = [
+        "binary_sha256",
+        "kernel_release",
+        "runtime_invariants_digest",
+        "seal_key_sha256",
+        "sev_snp_report",
+        "sev_snp_report_data_version",
+    ];
+    let mut fields = std::collections::BTreeMap::<&str, String>::new();
+    for key in base_keys {
+        let val = att
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("outbound_seal_attestation_missing_{key}"))?;
+        fields.insert(key, val.to_string());
+    }
+    for key in optional_keys {
+        if let Some(val) = att
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.insert(key, val.to_string());
+        }
+    }
+    let mut out = String::with_capacity(256);
+    out.push_str("mta-outbound-attest-v1\n");
+    for (k, v) in fields {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&v);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn verify_seal_key_sha256_binding(
+    entry: &crate::client::OutboundSealKeyEntry,
+    allow_missing_for_dev: bool,
+) -> Result<Option<String>, String> {
+    let raw_xwing_sha256 = crate::verify::sha256_hex(&entry.xwing_public_key);
+    let bundle_sha256 = match (entry.public_key_b64.as_deref(), entry.ed25519_pub_b64.as_deref()) {
+        (Some(x25519_b64), Some(ed_b64)) => {
+            let x_raw = BASE64_STANDARD
+                .decode(x25519_b64.trim().as_bytes())
+                .map_err(|_| "outbound_seal_invalid_x25519_public_key".to_string())?;
+            let e_raw = BASE64_STANDARD
+                .decode(ed_b64.trim().as_bytes())
+                .map_err(|_| "outbound_seal_invalid_ed25519_public_key".to_string())?;
+            if x_raw.len() != 32 || e_raw.len() != 32 {
+                return Err("outbound_seal_invalid_bundle_key_lengths".to_string());
+            }
+            Some(compute_mta_outbound_seal_key_bundle_sha256(
+                &entry.key_id,
+                &BASE64_STANDARD.encode(&x_raw),
+                &entry.xwing_public_key_b64,
+                &BASE64_STANDARD.encode(&e_raw),
+            ))
+        }
+        _ => None,
+    };
+
+    let entry_sha = entry
+        .seal_key_sha256
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let att_sha = entry
+        .attestation
+        .as_ref()
+        .and_then(|a| a.get("seal_key_sha256"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if let (Some(es), Some(ats)) = (&entry_sha, &att_sha)
+        && !ct_eq_str_ascii(es, ats)
+    {
+        return Err("outbound_seal_key_sha256_attestation_mismatch".to_string());
+    }
+
+    let Some(claimed) = att_sha.or(entry_sha) else {
+        if allow_missing_for_dev && entry.attestation.is_none() {
+            return Ok(None);
+        }
+        return Err("outbound_seal_missing_seal_key_sha256".to_string());
+    };
+
+    if claimed.len() != 64 || !claimed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("outbound_seal_invalid_seal_key_sha256_format".to_string());
+    }
+    let matches_raw = ct_eq_str_ascii(&claimed, &raw_xwing_sha256);
+    let matches_bundle = bundle_sha256
+        .as_deref()
+        .is_some_and(|b| ct_eq_str_ascii(&claimed, b));
+    if !matches_raw && !matches_bundle {
+        return Err(format!(
+            "outbound_seal_key_sha256_mismatch: key '{}' digest does not match xwing_public_key",
+            entry.key_id
+        ));
+    }
+    Ok(Some(claimed))
+}
+
+async fn verify_outbound_seal_key_entry(
+    api_client: &ElektrineApiClient,
+    entry: &crate::client::OutboundSealKeyEntry,
+    policy: &OutboundSealVerifyPolicy,
+    resolved_uki_pins: Option<&crate::verify::UkiPins>,
+) -> Result<Option<String>, String> {
+    let verified_seal_sha = verify_seal_key_sha256_binding(entry, policy.allow_unattested_dev)?;
+
+    let Some(att) = entry.attestation.as_ref() else {
+        if policy.allow_unattested_dev {
+            return Ok(None);
+        }
+        return Err(format!(
+            "outbound_seal_missing_attestation: key '{}' lacks required mta-outbound-sev-snp-v2 attestation",
+            entry.key_id
+        ));
+    };
+
+    if let Some(ver) = att.get("version").and_then(|v| v.as_str())
+        && ver.trim() != "mta-outbound-attest-v1"
+    {
+        return Err(format!(
+            "outbound_seal_unsupported_attestation_version: {}",
+            ver.trim()
+        ));
+    }
+
+    let seal_sha256 = verified_seal_sha
+        .ok_or_else(|| "outbound_seal_missing_seal_key_sha256".to_string())?;
+
+    let hostname = att
+        .get("hostname")
+        .or_else(|| att.get("subject"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "outbound_seal_attestation_missing_hostname".to_string())?;
+    let role = att
+        .get("role")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "primary" | "backup" | "dedicated"))
+        .ok_or_else(|| "outbound_seal_attestation_invalid_role".to_string())?;
+    let boot_id = att
+        .get("boot_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "outbound_seal_attestation_missing_boot_id".to_string())?;
+    let pub_b64 = att
+        .get("public_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "outbound_seal_attestation_missing_public_key".to_string())?;
+    let sig_b64 = att
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "outbound_seal_attestation_missing_signature".to_string())?;
+
+    let canonical = canonical_mta_outbound_attestation_payload(att)?;
+    if !crate::verify::verify_ed25519_b64(pub_b64, canonical.as_bytes(), sig_b64) {
+        return Err(format!(
+            "outbound_seal_attestation_signature_invalid: key '{}' failed strict Ed25519 attestation check",
+            entry.key_id
+        ));
+    }
+
+    let report_b64 = att
+        .get("sev_snp_report")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "outbound_seal_missing_sev_snp_report: key '{}' lacks AMD SEV-SNP hardware report",
+                entry.key_id
+            )
+        })?;
+    let parsed_rep = crate::verify::parse_sev_snp_report(report_b64)
+        .map_err(|e| format!("outbound_seal_invalid_sev_snp_report: {e}"))?;
+
+    let rd_entry = serde_json::json!({
+        "kind": "mta_outbound_relay",
+        "public_key": pub_b64,
+        "subject": hostname,
+        "boot_id": boot_id,
+        "seal_key_sha256": seal_sha256,
+        "manifest_json": serde_json::json!({ "role": role }).to_string(),
+    });
+    let expected_rds = crate::verify::expected_report_data_candidates(&rd_entry);
+    if expected_rds.is_empty()
+        || !expected_rds
+            .iter()
+            .any(|cand| bool::from(parsed_rep.report_data.ct_eq(cand)))
+    {
+        return Err(format!(
+            "outbound_seal_report_data_mismatch: key '{}' SEV-SNP REPORT_DATA does not bind mta-outbound-sev-snp-v2 fields and seal_key_sha256",
+            entry.key_id
+        ));
+    }
+
+    #[cfg(test)]
+    let skip_chain = policy.skip_amd_ark_chain_for_test;
+    #[cfg(not(test))]
+    let skip_chain = false;
+
+    if !skip_chain {
+        let fetched_certs = if entry.sev_snp_certs.is_none()
+            && att.get("certs").is_none()
+            && att.get("sev_snp_certs").is_none()
+        {
+            if let Some(kt_pos) = att.get("kt_position").and_then(|v| v.as_u64()) {
+                Some(
+                    api_client
+                        .fetch_attestation_log_certs(kt_pos)
+                        .await
+                        .map_err(|e| format!("outbound_seal_sev_snp_certs_fetch_failed: {e}"))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let certs_val = entry
+            .sev_snp_certs
+            .as_ref()
+            .or_else(|| att.get("certs").filter(|v| v.is_object()))
+            .or_else(|| att.get("sev_snp_certs").filter(|v| v.is_object()))
+            .or(fetched_certs.as_ref())
+            .ok_or_else(|| {
+                format!(
+                    "outbound_seal_missing_sev_snp_certs: key '{}' lacks AMD ARK/ASK/VCEK cert chain",
+                    entry.key_id
+                )
+            })?;
+        crate::verify::verify_sev_snp_chain(&parsed_rep, certs_val)
+            .map_err(|e| format!("outbound_seal_sev_snp_chain_invalid: {e}"))?;
+    }
+
+    let uki_pins = resolved_uki_pins.ok_or_else(|| {
+        "outbound_seal_missing_uki_pins: unable to verify UKI launch measurement against ML-DSA-65 signed pins"
+            .to_string()
+    })?;
+    if !uki_pins.is_pinned_for_kind("mta_outbound_relay", &parsed_rep.measurement_hex) {
+        return Err(format!(
+            "outbound_seal_uki_measurement_not_pinned: key '{}' SEV-SNP measurement {} is not in pinned mx UKI list",
+            entry.key_id, parsed_rep.measurement_hex
+        ));
+    }
+
+    Ok(Some(pub_b64.to_string()))
+}
+
+fn verify_and_merge_hosted_domains(
+    seal_resp: &crate::client::OutboundSealKeysResponse,
+    trusted_pubkeys: &[String],
+    target: &mut HashSet<String>,
+) -> Result<(), String> {
+    let mut validated: Vec<String> = Vec::new();
+    for raw_dom in &seal_resp.hosted_domains {
+        let norm = raw_dom.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !is_valid_dns_domain(&norm) {
+            return Err(format!(
+                "outbound_seal_invalid_hosted_domain: refusing malformed hosted domain '{raw_dom}'"
+            ));
+        }
+        if !validated.contains(&norm) {
+            validated.push(norm);
+        }
+    }
+
+    if let Some(sig_b64) = seal_resp.hosted_domains_signature.as_deref() {
+        let mut sorted = validated.clone();
+        sorted.sort();
+        let mut canonical = String::from("elektrine-hosted-domains-v1\n");
+        for d in &sorted {
+            canonical.push_str(d);
+            canonical.push('\n');
+        }
+        let sig_ok = if let Some(resp_pk) = seal_resp.hosted_domains_pubkey.as_deref() {
+            trusted_pubkeys.iter().any(|tp| ct_eq_str_ascii(tp, resp_pk))
+                && crate::verify::verify_ed25519_b64(resp_pk, canonical.as_bytes(), sig_b64)
+        } else {
+            trusted_pubkeys
+                .iter()
+                .any(|tp| crate::verify::verify_ed25519_b64(tp, canonical.as_bytes(), sig_b64))
+        };
+        if !sig_ok {
+            return Err("outbound_seal_hosted_domains_signature_invalid".to_string());
+        }
+    }
+
+    for dom in validated {
+        target.insert(dom);
+    }
+    Ok(())
+}
 
 pub(super) fn seal_mailbox_envelope_single(
     pub_key: &ParsedRecipientPubKey,
@@ -409,6 +847,39 @@ pub async fn build_outbound_email_payload_with_pins(
     raw_rfc822: Option<&[u8]>,
     pinned_recipients: Option<&mut std::collections::HashMap<String, String>>,
 ) -> Result<serde_json::Value, String> {
+    let policy = OutboundSealVerifyPolicy::from_env(api_client);
+    build_outbound_email_payload_with_policy(
+        api_client,
+        token,
+        email_key,
+        own_mailbox_pubkey,
+        user_id,
+        from,
+        recipients,
+        subject,
+        body,
+        raw_rfc822,
+        pinned_recipients,
+        &policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_outbound_email_payload_with_policy(
+    api_client: &ElektrineApiClient,
+    token: &str,
+    email_key: Option<&[u8; 32]>,
+    own_mailbox_pubkey: Option<&serde_json::Value>,
+    user_id: Option<u64>,
+    from: &str,
+    recipients: &[String],
+    subject: &str,
+    body: &str,
+    raw_rfc822: Option<&[u8]>,
+    pinned_recipients: Option<&mut std::collections::HashMap<String, String>>,
+    outbound_seal_policy: &OutboundSealVerifyPolicy,
+) -> Result<serde_json::Value, String> {
     let now_date = utc_http_date();
 
     let parsed_raw = raw_rfc822
@@ -683,22 +1154,13 @@ pub async fn build_outbound_email_payload_with_pins(
     let mut recipient_envelopes = serde_json::Map::new();
     let mut recipient_previews = serde_json::Map::new();
     let mut recipient_attachments = serde_json::Map::new();
-    let mut local_recipients_set: HashSet<String> = HashSet::new();
+    let allow_hosted_plaintext = std::env::var("ELEKTRINED_ALLOW_HOSTED_PLAINTEXT_FALLBACK")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     if (email_key.is_some() || own_mailbox_pubkey.is_some()) && !recipients.is_empty() {
         let keys_resp = api_client
             .lookup_recipient_public_keys(token, recipients)
             .await?;
-        if let Some(arr) = keys_resp.get("local_recipients").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(raw) = item.as_str() {
-                    let norm = extract_clean_email_token(raw)
-                        .unwrap_or_else(|| raw.trim().to_ascii_lowercase());
-                    if !norm.is_empty() {
-                        local_recipients_set.insert(norm);
-                    }
-                }
-            }
-        }
         let keys_map_opt = crate::client::extract_recipient_keys_map(&keys_resp);
 
         let pin_scope = api_client.base_url().trim_end_matches('/');
@@ -778,9 +1240,6 @@ pub async fn build_outbound_email_payload_with_pins(
             }
         }
 
-        let allow_hosted_plaintext = std::env::var("ELEKTRINED_ALLOW_HOSTED_PLAINTEXT_FALLBACK")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
         if !allow_hosted_plaintext {
             let explicit_sender_domain = extract_clean_email_token(from)
                 .and_then(|addr| addr.split_once('@').map(|(_, d)| d.to_ascii_lowercase()))
@@ -888,126 +1347,196 @@ pub async fn build_outbound_email_payload_with_pins(
         // Attempt direct client-side OutboundSeal v2 to mta-outbound's SEV-SNP-attested
         // X-Wing keys when sending exclusively to external recipients so elektrine_app
         // never observes plaintext subject, body, attachments, or recipients.
-        // Skip whenever any recipient is a hosted local address so InternalOrigin
-        // direct internal delivery applies instead of external SMTP loopback.
-        let has_local_recipient = !local_recipients_set.is_empty()
-            && recipients.iter().any(|r| {
-                let norm =
-                    extract_clean_email_token(r).unwrap_or_else(|| r.trim().to_ascii_lowercase());
-                local_recipients_set.contains(&norm)
-            });
+        // Local vs external classification uses client-known hosted domains plus
+        // validated/signed `hosted_domains` from the server, NEVER an unauthenticated
+        // `has_local_recipient: true` boolean.
+        let mut known_hosted_domains = build_client_local_domains(from, api_client.base_url());
+        let mut has_local_recipient = recipients
+            .iter()
+            .any(|r| recipient_domain_in_set(r, &known_hosted_domains));
+
         let sealed_direct = if recipient_envelopes.is_empty() && !has_local_recipient {
-            if let Ok((seal_keys, server_reports_local)) = api_client
-                .fetch_outbound_seal_keys(token, Some(&sender_domain), Some(recipients))
+            let seal_resp = api_client
+                .fetch_outbound_seal_keys(token, Some(&sender_domain))
                 .await
-            {
-                if !server_reports_local && !seal_keys.is_empty() {
-                    let mut mta_map = serde_json::Map::new();
-                    mta_map.insert("from".to_string(), serde_json::Value::String(from.to_string()));
+                .map_err(|e| {
+                    format!(
+                        "outbound_seal_keys_unavailable: {e}; refusing plaintext external outbound send"
+                    )
+                })?;
+
+            let needs_uki_pins = seal_resp
+                .keys
+                .iter()
+                .any(|k| k.attestation.is_some());
+            let fetched_uki_pins = if needs_uki_pins && outbound_seal_policy.uki_pins.is_none() {
+                Some(
+                    api_client
+                        .fetch_verified_uki_pins()
+                        .await
+                        .map_err(|e| format!("outbound_seal_uki_pins_unavailable: {e}"))?,
+                )
+            } else {
+                None
+            };
+            let effective_uki_pins = outbound_seal_policy
+                .uki_pins
+                .as_ref()
+                .or(fetched_uki_pins.as_ref());
+
+            let mut verified_keys: Vec<(String, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])> =
+                Vec::with_capacity(seal_resp.keys.len());
+            let mut trusted_domain_pubkeys =
+                outbound_seal_policy.trusted_hosted_domains_pubkeys_b64.clone();
+            for entry in &seal_resp.keys {
+                if let Some(attested_mta_pk) = verify_outbound_seal_key_entry(
+                    api_client,
+                    entry,
+                    outbound_seal_policy,
+                    effective_uki_pins,
+                )
+                .await?
+                {
+                    trusted_domain_pubkeys.push(attested_mta_pk);
+                }
+                verified_keys.push((entry.key_id.clone(), entry.xwing_public_key));
+            }
+
+            verify_and_merge_hosted_domains(
+                &seal_resp,
+                &trusted_domain_pubkeys,
+                &mut known_hosted_domains,
+            )?;
+
+            has_local_recipient = recipients
+                .iter()
+                .any(|r| recipient_domain_in_set(r, &known_hosted_domains));
+
+            if has_local_recipient {
+                if (email_key.is_some() || own_mailbox_pubkey.is_some()) && !allow_hosted_plaintext
+                {
+                    for rcpt in recipients {
+                        let norm = extract_clean_email_token(rcpt)
+                            .unwrap_or_else(|| rcpt.trim().to_ascii_lowercase());
+                        if !recipient_envelopes.contains_key(&norm)
+                            && recipient_domain_in_set(rcpt, &known_hosted_domains)
+                        {
+                            return Err(format!(
+                                "e2ee_hosted_recipient_key_missing: encryption key omitted for hosted recipient {norm}; refusing silent plaintext downgrade"
+                            ));
+                        }
+                    }
+                }
+                None
+            } else {
+                if verified_keys.is_empty() {
+                    return Err(
+                        "outbound_seal_keys_empty: no attested mta-outbound X-Wing seal keys available; refusing plaintext external outbound send"
+                            .to_string(),
+                    );
+                }
+                let mut mta_map = serde_json::Map::new();
+                mta_map.insert("from".to_string(), serde_json::Value::String(from.to_string()));
+                mta_map.insert(
+                    "to".to_string(),
+                    serde_json::Value::Array(
+                        env_to
+                            .iter()
+                            .map(|r| serde_json::Value::String(r.clone()))
+                            .collect(),
+                    ),
+                );
+                if !env_cc.is_empty() {
                     mta_map.insert(
-                        "to".to_string(),
+                        "cc".to_string(),
                         serde_json::Value::Array(
-                            env_to
+                            env_cc
                                 .iter()
                                 .map(|r| serde_json::Value::String(r.clone()))
                                 .collect(),
                         ),
                     );
-                    if !env_cc.is_empty() {
-                        mta_map.insert(
-                            "cc".to_string(),
-                            serde_json::Value::Array(
-                                env_cc
-                                    .iter()
-                                    .map(|r| serde_json::Value::String(r.clone()))
-                                    .collect(),
-                            ),
-                        );
-                    }
-                    if !env_bcc.is_empty() {
-                        mta_map.insert(
-                            "bcc".to_string(),
-                            serde_json::Value::Array(
-                                env_bcc
-                                    .iter()
-                                    .map(|r| serde_json::Value::String(r.clone()))
-                                    .collect(),
-                            ),
-                        );
-                    }
+                }
+                if !env_bcc.is_empty() {
                     mta_map.insert(
-                        "message_id".to_string(),
-                        serde_json::Value::String(effective_message_id.clone()),
+                        "bcc".to_string(),
+                        serde_json::Value::Array(
+                            env_bcc
+                                .iter()
+                                .map(|r| serde_json::Value::String(r.clone()))
+                                .collect(),
+                        ),
                     );
-                    if let Some(ref irt) = parsed_raw.in_reply_to {
-                        mta_map.insert(
-                            "in_reply_to".to_string(),
-                            serde_json::Value::String(irt.clone()),
-                        );
-                    }
-                    if let Some(ref refs) = parsed_raw.references {
-                        mta_map.insert(
-                            "references".to_string(),
-                            serde_json::Value::String(refs.clone()),
-                        );
-                    }
+                }
+                mta_map.insert(
+                    "message_id".to_string(),
+                    serde_json::Value::String(effective_message_id.clone()),
+                );
+                if let Some(ref irt) = parsed_raw.in_reply_to {
                     mta_map.insert(
-                        "subject".to_string(),
-                        serde_json::Value::String(subject.to_string()),
+                        "in_reply_to".to_string(),
+                        serde_json::Value::String(irt.clone()),
                     );
+                }
+                if let Some(ref refs) = parsed_raw.references {
                     mta_map.insert(
-                        "text_body".to_string(),
-                        serde_json::Value::String(effective_text.clone()),
+                        "references".to_string(),
+                        serde_json::Value::String(refs.clone()),
                     );
-                    if let Some(ref html) = effective_html {
-                        mta_map.insert(
-                            "html_body".to_string(),
-                            serde_json::Value::String(html.clone()),
-                        );
-                    }
-                    if let Some(raw) = raw_rfc822 {
-                        let scrubbed = strip_bcc_headers_from_raw_rfc822(raw);
-                        mta_map.insert(
-                            "raw_base64".to_string(),
-                            serde_json::Value::String(BASE64_STANDARD.encode(&scrubbed)),
-                        );
-                    }
-                    let targets: Vec<(&str, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])> = seal_keys
+                }
+                mta_map.insert(
+                    "subject".to_string(),
+                    serde_json::Value::String(subject.to_string()),
+                );
+                mta_map.insert(
+                    "text_body".to_string(),
+                    serde_json::Value::String(effective_text.clone()),
+                );
+                if let Some(ref html) = effective_html {
+                    mta_map.insert(
+                        "html_body".to_string(),
+                        serde_json::Value::String(html.clone()),
+                    );
+                }
+                if let Some(raw) = raw_rfc822 {
+                    let scrubbed = strip_bcc_headers_from_raw_rfc822(raw);
+                    mta_map.insert(
+                        "raw_base64".to_string(),
+                        serde_json::Value::String(BASE64_STANDARD.encode(&scrubbed)),
+                    );
+                }
+                let targets: Vec<(&str, [u8; elektrine_core::XWING_PUBLIC_KEY_LEN])> =
+                    verified_keys
                         .iter()
                         .map(|(kid, pk)| (kid.as_str(), *pk))
                         .collect();
-                    let mta_json = serde_json::to_vec(&serde_json::Value::Object(mta_map))
-                        .unwrap_or_default();
-                    elektrine_core::seal_outbound_xwing_payload_for_recipients(&targets, &mta_json)
-                        .ok()
-                        .map(|env| {
-                            let rcpts: Vec<serde_json::Value> = env
-                                .recipients
-                                .into_iter()
-                                .map(|r| {
-                                    serde_json::json!({
-                                        "key_id": r.key_id,
-                                        "ct_xwing": BASE64_STANDARD.encode(r.ct_xwing),
-                                        "nonce": BASE64_STANDARD.encode(r.nonce),
-                                        "ciphertext": BASE64_STANDARD.encode(r.ciphertext),
-                                        "tag": BASE64_STANDARD.encode(r.tag),
-                                    })
-                                })
-                                .collect();
-                            serde_json::json!({
-                                "version": 2,
-                                "algorithm": "X-Wing-XChaCha20-Poly1305",
-                                "recipients": rcpts,
-                                "payload_nonce": BASE64_STANDARD.encode(env.payload_nonce),
-                                "ciphertext": BASE64_STANDARD.encode(env.ciphertext),
-                                "tag": BASE64_STANDARD.encode(env.tag),
-                            })
+                let mut mta_json = serde_json::to_vec(&serde_json::Value::Object(mta_map))
+                    .map_err(|e| format!("outbound_seal_serialize_failed: {e}"))?;
+                let env_res =
+                    elektrine_core::seal_outbound_xwing_payload_for_recipients(&targets, &mta_json);
+                mta_json.zeroize();
+                let env = env_res.map_err(|e| format!("outbound_seal_encrypt_failed: {e}"))?;
+                let rcpts: Vec<serde_json::Value> = env
+                    .recipients
+                    .into_iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "key_id": r.key_id,
+                            "ct_xwing": BASE64_STANDARD.encode(r.ct_xwing),
+                            "nonce": BASE64_STANDARD.encode(r.nonce),
+                            "ciphertext": BASE64_STANDARD.encode(r.ciphertext),
+                            "tag": BASE64_STANDARD.encode(r.tag),
                         })
-                } else {
-                    None
-                }
-            } else {
-                None
+                    })
+                    .collect();
+                Some(serde_json::json!({
+                    "version": 2,
+                    "algorithm": "X-Wing-XChaCha20-Poly1305",
+                    "recipients": rcpts,
+                    "payload_nonce": BASE64_STANDARD.encode(env.payload_nonce),
+                    "ciphertext": BASE64_STANDARD.encode(env.ciphertext),
+                    "tag": BASE64_STANDARD.encode(env.tag),
+                }))
             }
         } else {
             None
@@ -1028,6 +1557,12 @@ pub async fn build_outbound_email_payload_with_pins(
             );
             map.insert("body".to_string(), serde_json::Value::String(String::new()));
         } else {
+            if recipient_envelopes.is_empty() && !has_local_recipient {
+                return Err(
+                    "outbound_seal_required: refusing plaintext external outbound send"
+                        .to_string(),
+                );
+            }
             map.insert(
                 "message_id".to_string(),
                 serde_json::Value::String(effective_message_id),
@@ -1807,4 +2342,597 @@ pub(super) fn build_draft_email_payload(
         }
     }
     Ok(serde_json::Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use elektrine_core::XWingSecretKey;
+    use tokio::net::TcpListener;
+
+    fn build_synthetic_sev_snp_report(report_data: [u8; 64], measurement: [u8; 48]) -> String {
+        let mut raw = vec![0u8; 1184];
+        raw[0..4].copy_from_slice(&2u32.to_le_bytes()); // version 2
+        raw[8..16].copy_from_slice(&0u64.to_le_bytes()); // policy: DEBUG=0, MIGRATE_MA=0
+        raw[48..52].copy_from_slice(&0u32.to_le_bytes()); // vmpl = 0
+        raw[52..56].copy_from_slice(&1u32.to_le_bytes()); // sig_algo = ECDSA P-384
+        raw[72..76].copy_from_slice(&0u32.to_le_bytes()); // flags = 0
+        raw[80..144].copy_from_slice(&report_data);
+        raw[144..192].copy_from_slice(&measurement);
+        raw[0x1a0..0x1e0].fill(0x5A); // non-zero chip_id
+        BASE64_STANDARD.encode(&raw)
+    }
+
+    fn build_signed_mta_attestation(
+        att_sk: &SigningKey,
+        hostname: &str,
+        role: &str,
+        boot_id: &str,
+        seal_key_sha256: &str,
+        measurement: [u8; 48],
+    ) -> serde_json::Value {
+        let pub_b64 = BASE64_STANDARD.encode(att_sk.verifying_key().to_bytes());
+        let mut rd_input = Vec::new();
+        rd_input.extend_from_slice(b"mta-outbound-sev-snp-v2\0");
+        rd_input.extend_from_slice(pub_b64.as_bytes());
+        rd_input.push(0);
+        rd_input.extend_from_slice(hostname.to_ascii_lowercase().as_bytes());
+        rd_input.push(0);
+        rd_input.extend_from_slice(role.as_bytes());
+        rd_input.push(0);
+        rd_input.extend_from_slice(boot_id.as_bytes());
+        rd_input.push(0);
+        rd_input.extend_from_slice(seal_key_sha256.to_ascii_lowercase().as_bytes());
+        let rd = crate::verify::sha512_bytes(&rd_input);
+        let report_b64 = build_synthetic_sev_snp_report(rd, measurement);
+
+        let mut att = serde_json::json!({
+            "version": "mta-outbound-attest-v1",
+            "hostname": hostname,
+            "role": role,
+            "boot_id": boot_id,
+            "public_key": pub_b64,
+            "seal_key_sha256": seal_key_sha256,
+            "sev_snp_report_data_version": "v2",
+            "sev_snp_report": report_b64,
+        });
+        let canonical = canonical_mta_outbound_attestation_payload(&att).unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(att_sk.sign(canonical.as_bytes()).to_bytes());
+        att["signature"] = serde_json::Value::String(sig_b64);
+        att
+    }
+
+    #[tokio::test]
+    async fn high07_outbound_seal_verifies_attestation_omits_recipients_query_and_fails_closed() {
+        let xwing_sk = XWingSecretKey::generate().unwrap();
+        let xwing_pk = *xwing_sk.public_key_bytes();
+        let xwing_pk_b64 = BASE64_STANDARD.encode(xwing_pk);
+        let raw_seal_sha = crate::verify::sha256_hex(&xwing_pk);
+
+        let x25519_pub_b64 = BASE64_STANDARD.encode([0x12u8; 32]);
+        let ed_seal_pub_b64 = BASE64_STANDARD.encode([0x34u8; 32]);
+        let bundle_seal_sha = compute_mta_outbound_seal_key_bundle_sha256(
+            "mta-bundle-1",
+            &x25519_pub_b64,
+            &xwing_pk_b64,
+            &ed_seal_pub_b64,
+        );
+
+        let att_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let measurement = [0xABu8; 48];
+        let meas_hex = data_encoding::HEXLOWER.encode(&measurement);
+        let pins = crate::verify::UkiPins::from_value(&serde_json::json!({
+            "measurements": [{ "profile": "mx", "measurement": meas_hex }]
+        }));
+
+        let seen_queries: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
+        let response_body: Arc<RwLock<(StatusCode, serde_json::Value)>> = Arc::new(RwLock::new((
+            StatusCode::OK,
+            serde_json::json!({ "keys": [] }),
+        )));
+
+        let app = Router::new()
+            .route(
+                "/api/emails/recipient-keys",
+                post(|| async {
+                    // Even if server claims external address in local_recipients, client must ignore it.
+                    Json(serde_json::json!({
+                        "keys": {},
+                        "local_recipients": ["victim@external.example"]
+                    }))
+                }),
+            )
+            .route(
+                "/api/emails/outbound-seal-keys",
+                get({
+                    let seen = seen_queries.clone();
+                    let body = response_body.clone();
+                    move |uri: axum::http::Uri| {
+                        let seen = seen.clone();
+                        let body = body.clone();
+                        async move {
+                            seen.write()
+                                .await
+                                .push(uri.query().unwrap_or("").to_string());
+                            let (code, val) = body.read().await.clone();
+                            (code, Json(val))
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api_client = ElektrineApiClient::new(&base_url);
+        let email_key = [0x55u8; 32];
+        let rcpts = vec![
+            "victim@external.example".to_string(),
+            "secret-bcc@remote.test".to_string(),
+        ];
+
+        // 1. Valid raw SHA-256(xwing_public_key) + mta-outbound-sev-snp-v2 attestation seals cleanly
+        //    and NEVER leaks plaintext recipients in query string!
+        let valid_att_raw = build_signed_mta_attestation(
+            &att_sk,
+            "mx.elektrine.com",
+            "primary",
+            "boot-mx-1",
+            &raw_seal_sha,
+            measurement,
+        );
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [{
+                    "key_id": "mta-raw-1",
+                    "xwing_public_key": xwing_pk_b64,
+                    "seal_key_sha256": raw_seal_sha,
+                    "attestation": valid_att_raw,
+                }],
+                "hosted_domains": ["elektrine.com"]
+            }),
+        );
+        let test_policy = OutboundSealVerifyPolicy {
+            allow_unattested_dev: false,
+            uki_pins: Some(pins.clone()),
+            trusted_hosted_domains_pubkeys_b64: Vec::new(),
+            skip_amd_ark_chain_for_test: true,
+        };
+        let payload = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Top Secret Subject",
+            "Top Secret Body",
+            Some(b"From: alice@elektrine.com\r\nTo: victim@external.example\r\nSubject: Top Secret Subject\r\n\r\nTop Secret Body\r\n"),
+            None,
+            &test_policy,
+        )
+        .await
+        .expect("attested outbound seal should succeed");
+
+        assert!(payload.get("client_sealed_outbound").is_some());
+        assert!(payload.get("to").is_none());
+        assert!(payload.get("cc").is_none());
+        assert!(payload.get("bcc").is_none());
+        assert!(payload.get("raw_rfc822").is_none());
+        assert_eq!(payload["subject"], "Encrypted message");
+        assert_eq!(payload["body"], "");
+        assert!(!payload.to_string().contains("Top Secret Subject"));
+        assert!(!payload.to_string().contains("victim@external.example"));
+        assert!(!payload.to_string().contains("secret-bcc@remote.test"));
+
+        {
+            let qs = seen_queries.read().await;
+            assert_eq!(qs.len(), 1);
+            assert_eq!(qs[0], "domain=elektrine.com");
+            assert!(!qs[0].contains("recipients"));
+            assert!(!qs[0].contains("victim@external.example"));
+            assert!(!qs[0].contains("secret-bcc@remote.test"));
+        }
+
+        // 2. Valid canonical mta-outbound-seal-key-v1 bundle digest also verifies!
+        let valid_att_bundle = build_signed_mta_attestation(
+            &att_sk,
+            "mx.elektrine.com",
+            "primary",
+            "boot-mx-1",
+            &bundle_seal_sha,
+            measurement,
+        );
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [{
+                    "key_id": "mta-bundle-1",
+                    "xwing_public_key": xwing_pk_b64,
+                    "public_key": x25519_pub_b64,
+                    "ed25519_pub": ed_seal_pub_b64,
+                    "seal_key_sha256": bundle_seal_sha,
+                    "attestation": valid_att_bundle,
+                }]
+            }),
+        );
+        let bundle_payload = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Bundle Subject",
+            "Bundle Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .expect("bundle-attested outbound seal should succeed");
+        assert!(bundle_payload.get("client_sealed_outbound").is_some());
+
+        // 3. Production policy (skip_amd_ark_chain_for_test = false) MUST reject missing/forged AMD cert chain!
+        let prod_policy = OutboundSealVerifyPolicy {
+            allow_unattested_dev: false,
+            uki_pins: Some(pins.clone()),
+            trusted_hosted_domains_pubkeys_b64: Vec::new(),
+            skip_amd_ark_chain_for_test: false,
+        };
+        let err_no_certs = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &prod_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_no_certs.contains("outbound_seal_missing_sev_snp_certs"),
+            "got: {err_no_certs}"
+        );
+
+        // 4. Unauthenticated has_local_recipient: true with keys: [] MUST FAIL CLOSED!
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [],
+                "has_local_recipient": true
+            }),
+        );
+        let err_fake_local = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_fake_local.contains("outbound_seal_keys_empty"),
+            "got: {err_fake_local}"
+        );
+
+        // 5. Missing attestation fails closed in production!
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [{
+                    "key_id": "mta-unattested",
+                    "xwing_public_key": xwing_pk_b64,
+                    "seal_key_sha256": raw_seal_sha,
+                }]
+            }),
+        );
+        let err_unatt = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_unatt.contains("outbound_seal_missing_attestation"),
+            "got: {err_unatt}"
+        );
+
+        // 6. Substituted X-Wing public key (SHA-256 mismatch) MUST fail closed!
+        let attacker_sk = XWingSecretKey::generate().unwrap();
+        let attacker_pk_b64 = BASE64_STANDARD.encode(attacker_sk.public_key_bytes());
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [{
+                    "key_id": "mta-raw-1",
+                    "xwing_public_key": attacker_pk_b64,
+                    "seal_key_sha256": raw_seal_sha,
+                    "attestation": valid_att_raw,
+                }]
+            }),
+        );
+        let err_swap = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_swap.contains("outbound_seal_key_sha256_mismatch"),
+            "got: {err_swap}"
+        );
+
+        // 7. Tampered Ed25519 attestation signature MUST fail closed!
+        let mut bad_sig_att = valid_att_raw.clone();
+        bad_sig_att["signature"] = serde_json::Value::String(BASE64_STANDARD.encode([0x99u8; 64]));
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [{
+                    "key_id": "mta-raw-1",
+                    "xwing_public_key": xwing_pk_b64,
+                    "seal_key_sha256": raw_seal_sha,
+                    "attestation": bad_sig_att,
+                }]
+            }),
+        );
+        let err_sig = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_sig.contains("outbound_seal_attestation_signature_invalid"),
+            "got: {err_sig}"
+        );
+
+        // 8. Unpinned UKI measurement MUST fail closed!
+        let other_pins = crate::verify::UkiPins::from_value(&serde_json::json!({
+            "measurements": [{ "profile": "mx", "measurement": "cc".repeat(48) }]
+        }));
+        let wrong_pin_policy = OutboundSealVerifyPolicy {
+            uki_pins: Some(other_pins),
+            ..test_policy.clone()
+        };
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [{
+                    "key_id": "mta-raw-1",
+                    "xwing_public_key": xwing_pk_b64,
+                    "seal_key_sha256": raw_seal_sha,
+                    "attestation": valid_att_raw,
+                }]
+            }),
+        );
+        let err_uki = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &wrong_pin_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_uki.contains("outbound_seal_uki_measurement_not_pinned"),
+            "got: {err_uki}"
+        );
+
+        // 9. HTTP 500 on /api/emails/outbound-seal-keys MUST fail closed (never downgrade to plaintext)!
+        *response_body.write().await = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "boom" }),
+        );
+        let err_http = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_http.contains("outbound_seal_keys_unavailable"),
+            "got: {err_http}"
+        );
+
+        // 10. Compromised server stuffing external.example into unsigned hosted_domains for a ZK user
+        //     still FAILS CLOSED via e2ee_hosted_recipient_key_missing (zero plaintext)!
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [],
+                "hosted_domains": ["elektrine.com", "external.example"]
+            }),
+        );
+        let err_zk_spoof = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_zk_spoof.contains("e2ee_hosted_recipient_key_missing"),
+            "got: {err_zk_spoof}"
+        );
+
+        // 11. Wildcard hosted_domains or tampered hosted_domains_signature MUST fail closed!
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [],
+                "hosted_domains": ["*.example"]
+            }),
+        );
+        let err_wild = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            None,
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_wild.contains("outbound_seal_invalid_hosted_domain"),
+            "got: {err_wild}"
+        );
+
+        let hd_sk = SigningKey::from_bytes(&[0x88u8; 32]);
+        let hd_pk_b64 = BASE64_STANDARD.encode(hd_sk.verifying_key().to_bytes());
+        let bad_hd_sig = BASE64_STANDARD.encode([0x11u8; 64]);
+        let signed_hd_policy = OutboundSealVerifyPolicy {
+            trusted_hosted_domains_pubkeys_b64: vec![hd_pk_b64.clone()],
+            ..test_policy.clone()
+        };
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [],
+                "hosted_domains": ["elektrine.com", "customhosted.example"],
+                "hosted_domains_pubkey": hd_pk_b64,
+                "hosted_domains_signature": bad_hd_sig
+            }),
+        );
+        let err_hd_sig = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            None,
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &["bob@customhosted.example".to_string()],
+            "Subj",
+            "Body",
+            None,
+            None,
+            &signed_hd_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_hd_sig.contains("outbound_seal_hosted_domains_signature_invalid"),
+            "got: {err_hd_sig}"
+        );
+
+        // Valid signed hosted_domains classifies customhosted.example as local for StandardKms.
+        let hd_canon = "elektrine-hosted-domains-v1\ncustomhosted.example\nelektrine.com\n";
+        let good_hd_sig = BASE64_STANDARD.encode(hd_sk.sign(hd_canon.as_bytes()).to_bytes());
+        *response_body.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [],
+                "hosted_domains": ["elektrine.com", "customhosted.example"],
+                "hosted_domains_pubkey": hd_pk_b64,
+                "hosted_domains_signature": good_hd_sig
+            }),
+        );
+        let local_payload = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            None,
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &["bob@customhosted.example".to_string()],
+            "Internal Hosted Subject",
+            "Internal Hosted Body",
+            None,
+            None,
+            &signed_hd_policy,
+        )
+        .await
+        .expect("signed hosted domain should classify recipient as local");
+        assert!(local_payload.get("client_sealed_outbound").is_none());
+        assert_eq!(local_payload["subject"], "Internal Hosted Subject");
+
+        srv.abort();
+    }
 }
