@@ -813,7 +813,9 @@ async fn run_status_probe(cfg: &Config) {
         {
             println!(
                 "elektrined v{} is running at http://{addr}",
-                json["version"].as_str().unwrap_or("0.1.0")
+                json["version"]
+                    .as_str()
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
             );
             println!(
                 "  Account : {}",

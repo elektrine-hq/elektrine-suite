@@ -491,14 +491,12 @@ fn extract_raw_source_from_ghost_json(
     {
         let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         BASE64_STANDARD.decode(compact.as_bytes()).ok()?
-    } else if let Some(raw_str) = decrypted_json
-        .get("raw_source")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        raw_str.as_bytes().to_vec()
     } else {
-        return None;
+        let raw_str = decrypted_json
+            .get("raw_source")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())?;
+        raw_str.as_bytes().to_vec()
     };
 
     let raw_str = String::from_utf8_lossy(&raw_bytes).into_owned();
@@ -814,11 +812,11 @@ mod tests {
         let subkeys = v.subkeys().unwrap().clone();
         let vault: SharedVault = Arc::new(RwLock::new(v));
 
-        let mut cfg = Config::default();
-        cfg.vault_path = std::env::temp_dir().join(format!(
-            "elektrined-crit03-omr-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let cfg = Config {
+            vault_path: std::env::temp_dir()
+                .join(format!("elektrined-crit03-omr-{}", uuid::Uuid::new_v4())),
+            ..Config::default()
+        };
         let state = DaemonSyncState::new_shared(&cfg);
         state.write().await.omr_ghost_pool_enabled = true;
 

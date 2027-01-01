@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "elektrine-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "elektrined"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "kt-witness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "data-encoding",

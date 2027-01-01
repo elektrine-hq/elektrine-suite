@@ -1,6 +1,6 @@
 pub(super) const ELEKTRINE_LOGO_SVG: &str = r#"<svg width="26" height="24" viewBox="0 0 72 66" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M15.872 0V38.784L55.168 21.248V0H71.168V31.616L31.744 49.152H71.168V65.152H0V0H15.872Z" fill="currentColor"/></svg>"#;
 
-pub(super) const THEME_TOGGLE_SVG: &str = r#"<span data-theme-show="light" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/></svg></span><span data-theme-show="dark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg></span>"#;
+pub(super) const THEME_TOGGLE_SVG: &str = r#"<span data-theme-show="light" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21.752 15.002A9.72 9.72 0 0 1 18 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 0 0 3 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 0 0 9.002-5.998Z"/></svg></span><span data-theme-show="dark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v2.25m6.364.386-1.591 1.591M21 12h-2.25m-.386 6.364-1.591-1.591M12 18.75V21m-4.773-4.227-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0Z"/></svg></span>"#;
 
 pub(super) const BASE_CSS: &str = r#"
 @font-face {
@@ -497,11 +497,13 @@ p { margin: 0 0 12px; }
   min-width: 0;
   max-width: 100%;
 }
-html:not([data-theme="light"]) .section {
+html:not([data-theme="light"]) .section,
+html:not([data-theme="light"]) details.standalone {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--color-base-content) 6%, transparent);
 }
 @media (prefers-color-scheme: light) {
-  html:not([data-theme="dark"]) .section {
+  html:not([data-theme="dark"]) .section,
+  html:not([data-theme="dark"]) details.standalone {
     box-shadow: none;
   }
 }
@@ -862,7 +864,7 @@ button {
   cursor: pointer;
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  transition: background-color 0.1s ease, border-color 0.1s ease, color 0.1s ease, box-shadow 0.08s ease, transform 0.06s cubic-bezier(0.2, 0, 0, 1);
 }
 .btn:hover {
   background: var(--color-primary);
@@ -870,9 +872,19 @@ button {
   color: var(--color-primary-content);
   text-decoration: none;
 }
-.btn:active {
-  background: color-mix(in srgb, var(--color-primary) 78%, var(--color-base-100));
-  border-color: color-mix(in srgb, var(--color-primary) 78%, var(--color-base-100));
+.btn:not(:disabled):active {
+  transform: translateY(1px);
+  background: color-mix(in srgb, var(--color-primary) 74%, var(--color-base-100));
+  border-color: color-mix(in srgb, var(--color-primary) 74%, var(--color-base-100));
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.32);
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn {
+    transition: none;
+  }
+  .btn:not(:disabled):active {
+    transform: none;
+  }
 }
 [data-theme="light"] .btn:not(.btn-secondary):not(.btn-danger):not(.copy-flash) {
   background: var(--color-primary);
@@ -945,6 +957,12 @@ button {
   background: color-mix(in srgb, var(--err-fg) 20%, var(--color-base-100));
   border-color: var(--err-fg);
   color: var(--err-fg);
+}
+.btn-danger:not(:disabled):active {
+  background: color-mix(in srgb, var(--err-fg) 28%, var(--color-base-100));
+  border-color: var(--err-fg);
+  color: var(--err-fg);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.24);
 }
 .btn:disabled,
 .btn[aria-disabled="true"] {

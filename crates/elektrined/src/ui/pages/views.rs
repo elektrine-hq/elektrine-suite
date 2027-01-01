@@ -127,10 +127,15 @@ pub async fn render_browser_pairing_page(
     state: &SharedDaemonState,
 ) -> String {
     let c = config.read().await.clone();
-    let (csrf, connect_url, display_code, pk_sas, secs_left, last_err, account_theme) = {
+    let (csrf, connect_url, display_code, pk_sas, secs_left, last_err, account_theme, monarch_meta) = {
         let st = state.read().await;
         let csrf = st.csrf_token.clone();
         let account_theme = st.account_theme.clone();
+        let monarch_meta = monarch_meta_head(is_monarch_mode(
+            st.primary_domain.as_deref(),
+            st.authenticated_user.as_deref(),
+            c.username.as_deref(),
+        ));
         if let Some(p) = st.pending_pairing.as_ref() {
             let rem = p
                 .expires_at
@@ -148,12 +153,13 @@ pub async fn render_browser_pairing_page(
                 rem,
                 p.last_error.clone(),
                 account_theme,
+                monarch_meta,
             )
         } else {
             return render_layout_with_theme(
                 "Browser sign-in",
                 "login",
-                "",
+                monarch_meta,
                 account_theme.as_ref(),
                 "<div class=\"page-head\"><h1>Browser sign-in</h1></div><div class=\"section\"><p style=\"margin:0;\">No active request. <a href=\"/\">Overview</a></p></div>",
             );
@@ -228,10 +234,13 @@ pub async fn render_browser_pairing_page(
          </div>"
     );
 
+    let extra_head = format!(
+        "{monarch_meta}<noscript><meta http-equiv=\"refresh\" content=\"4\"></noscript>\n<script src=\"/assets/pairing.js\" defer></script>\n"
+    );
     render_layout_with_theme(
         "Browser sign-in",
         "login",
-        "<noscript><meta http-equiv=\"refresh\" content=\"4\"></noscript>\n<script src=\"/assets/pairing.js\" defer></script>\n",
+        &extra_head,
         account_theme.as_ref(),
         &body,
     )

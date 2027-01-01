@@ -108,9 +108,9 @@ RUN case "$(uname -m)" in \
 RUN chmod 755 /releases/elektrined-* \
  && pkg_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' /work/elektrine-suite/Cargo.toml | head -n1)" \
  && if [ -n "${ELEKTRINED_BUILD_ID}" ]; then \
-      printf '{"version":"%s","build":"%s"}\n' "${pkg_ver:-0.1.0}" "${ELEKTRINED_BUILD_ID}" > /releases/version.json; \
+      printf '{"version":"%s","build":"%s"}\n' "${pkg_ver:-0.1.1}" "${ELEKTRINED_BUILD_ID}" > /releases/version.json; \
     else \
-      printf '{"version":"%s","build":null}\n' "${pkg_ver:-0.1.0}" > /releases/version.json; \
+      printf '{"version":"%s","build":null}\n' "${pkg_ver:-0.1.1}" > /releases/version.json; \
     fi \
  && (cd /releases && sha256sum elektrined-* > SHA256SUMS && cat SHA256SUMS)
 
