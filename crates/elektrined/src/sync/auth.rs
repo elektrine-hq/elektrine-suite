@@ -243,6 +243,9 @@ pub async fn authenticate_remote_srp_bundle(
         if effective_kt_pub.is_some() {
             c.trusted_kt_pubkey_b64 = effective_kt_pub;
         }
+        if let Some(mut tok) = c.bridge_ui_setup_token.take() {
+            tok.zeroize();
+        }
     }
 
     {
@@ -789,6 +792,9 @@ pub async fn poll_and_complete_browser_pairing_opts(
         if kt_pubkey.is_some() {
             c.trusted_kt_pubkey_b64 = kt_pubkey;
         }
+        if let Some(mut tok) = c.bridge_ui_setup_token.take() {
+            tok.zeroize();
+        }
     }
 
     {
@@ -917,6 +923,9 @@ pub async fn try_restore_saved_session_with_opts(
             {
                 c.trusted_kt_origin = orig;
             }
+        }
+        if let Some(mut tok) = c.bridge_ui_setup_token.take() {
+            tok.zeroize();
         }
     }
 
@@ -1146,6 +1155,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn m01_browser_pairing_completion_consumes_and_zeroizes_bridge_ui_setup_token() {
+        let material = BrowserPairingMaterial::generate().expect("pairing material");
+        let pairing_id = material.pairing_id.clone();
+        let mdk = [0x42u8; 32];
+        let sealed = crate::crypto::pairing::seal_pairing_bundle_for_daemon(
+            &material.pairing_id,
+            &material.public_key_b64,
+            &material.code_digits,
+            Some(&mdk),
+            Some("alice"),
+        )
+        .expect("seal browser pairing bundle");
+
+        let route_path = format!("/api/auth/elektrined/pair/{pairing_id}");
+        let approved_json = serde_json::json!({
+            "token": "tok_paired_m01",
+            "user": {
+                "id": 42,
+                "username": "alice",
+                "primary_domain": "elektrine.com"
+            },
+            "sealed": {
+                "browser_pk": sealed.browser_pk,
+                "iv": sealed.iv,
+                "ciphertext": sealed.ciphertext
+            }
+        });
+
+        let app = Router::new().route(
+            &route_path,
+            get({
+                let payload = approved_json.clone();
+                move || {
+                    let payload = payload.clone();
+                    async move { Json(payload) }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("elektrined-sync-m01-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = Config {
+            server_url: base_url.clone(),
+            tor_enabled: false,
+            vault_path: dir.clone(),
+            trusted_kt_pubkey_b64: None,
+            trusted_kt_witnesses: Vec::new(),
+            kt_witness_quorum: 0,
+            bridge_ui_setup_token: Some(Zeroizing::new(
+                "0123456789abcdef0123456789abcdef".to_string(),
+            )),
+            ..Config::default()
+        };
+        let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
+        let vault = Arc::new(RwLock::new(crate::vault::VaultStore::new_locked()));
+        let state = DaemonSyncState::new_shared(&cfg);
+
+        {
+            let now = Instant::now();
+            let mut st = state.write().await;
+            st.pending_pairing = Some(PendingBrowserPairing {
+                material,
+                server_url: base_url.clone(),
+                connect_url: format!("{base_url}/account/elektrined/connect?id={pairing_id}"),
+                display_code: "123-456".to_string(),
+                kt_origin: "elektrine.com/kt/v1".to_string(),
+                kt_pubkey: None,
+                persist_to_keychain: false,
+                expires_at: now + Duration::from_secs(300),
+                next_poll_at: now,
+                rate_limited_until: None,
+                poll_count: 0,
+                in_flight: false,
+                last_error: None,
+            });
+        }
+
+        assert!(cfg_arc.read().await.bridge_ui_setup_token.is_some());
+
+        let outcome = poll_and_complete_browser_pairing_opts(&cfg_arc, &vault, &state, true)
+            .await
+            .expect("browser pairing completion should succeed");
+        assert_eq!(
+            outcome,
+            PairingCompletionOutcome::Completed("alice".to_string())
+        );
+        assert!(
+            cfg_arc.read().await.bridge_ui_setup_token.is_none(),
+            "bridge_ui_setup_token must be cleared and zeroized once browser pairing completes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
         srv.abort();
     }
 }

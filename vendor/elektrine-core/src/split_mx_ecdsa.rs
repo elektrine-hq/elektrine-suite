@@ -1983,10 +1983,10 @@ fn derive_pss_transport_aead_key_and_aad(
     recipient_pk: &[u8; 32],
     session_id: Option<&str>,
 ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), CoreError> {
-    if let Some(sid) = session_id {
-        if sid.is_empty() || sid.len() > 128 || sid.as_bytes().contains(&0) {
-            return Err(CoreError::FrostError("invalid PSS transport session_id"));
-        }
+    if let Some(sid) = session_id
+        && (sid.is_empty() || sid.len() > 128 || sid.as_bytes().contains(&0))
+    {
+        return Err(CoreError::FrostError("invalid PSS transport session_id"));
     }
     let sid_extra = session_id.map_or(0, |s| s.len() + 5);
     let mut info = Vec::with_capacity(112 + domain.len() + key_id.len() + sid_extra);

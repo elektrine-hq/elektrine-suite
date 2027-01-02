@@ -923,6 +923,7 @@ async fn handle_ui_connection(
             match poll_and_complete_browser_pairing_opts(&config, &vault, &state, force_check).await
             {
                 Ok(PairingCompletionOutcome::Completed(_)) => {
+                    consume_bridge_ui_setup_token(&config).await;
                     write_redirect(&mut socket, "/?paired=1").await?;
                 }
                 Ok(PairingCompletionOutcome::NoPendingPairing) => {
@@ -968,11 +969,14 @@ async fn handle_ui_connection(
                 let outcome =
                     poll_and_complete_browser_pairing_opts(&config, &vault, &state, false).await;
                 match outcome {
-                    Ok(PairingCompletionOutcome::Completed(_)) => serde_json::json!({
-                        "state": "completed",
-                        "seconds_left": 0,
-                        "error": serde_json::Value::Null,
-                    }),
+                    Ok(PairingCompletionOutcome::Completed(_)) => {
+                        consume_bridge_ui_setup_token(&config).await;
+                        serde_json::json!({
+                            "state": "completed",
+                            "seconds_left": 0,
+                            "error": serde_json::Value::Null,
+                        })
+                    }
                     Ok(PairingCompletionOutcome::NoPendingPairing) => {
                         let signed_in = state.read().await.authenticated_user.is_some();
                         serde_json::json!({
@@ -1622,6 +1626,7 @@ async fn handle_ui_connection(
                 return Ok(());
             }
             if try_restore_saved_session(&config, &vault, &state).await {
+                consume_bridge_ui_setup_token(&config).await;
                 let _ = sync_daemon_once(&vault, &config, &state).await;
                 write_redirect(&mut socket, "/").await?;
             } else {

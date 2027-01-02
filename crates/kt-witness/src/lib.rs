@@ -284,6 +284,15 @@ impl WitnessRuntime {
         let mut peer_seeded = false;
         let wildcard_floor = anti_rollback.min_tree_sizes.get("*").copied().unwrap_or(0);
         for (origin, log_vk) in &pinned_logs {
+            if let Some(local_entry) = initial_state.logs.get(origin)
+                && local_entry.tree_size > 0
+                && !verify_peer_log_entry_signature(origin, local_entry, log_vk)
+            {
+                return Err(format!(
+                    "refusing startup: local state file entry for origin '{origin}' at tree_size {} failed primary log signature verification",
+                    local_entry.tree_size
+                ));
+            }
             let mut static_floor = wildcard_floor;
             if let Some(&specific) = anti_rollback.min_tree_sizes.get(origin) {
                 static_floor = static_floor.max(specific);
@@ -2773,13 +2782,15 @@ overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-
         ));
         let root_a_b64 = BASE64.encode(&[0xAAu8; 32]);
         let root_b_b64 = BASE64.encode(&[0xBBu8; 32]);
+        let local_body = format!("{origin}\n10\n{root_a_b64}\n");
+        let local_sig = BASE64.encode(&log_key.sign(local_body.as_bytes()).to_bytes());
         let mut persisted = PersistedWitnessState::default();
         persisted.logs.insert(
             origin.clone(),
             LogStateEntry {
                 tree_size: 10,
                 root_hash_b64: root_a_b64.clone(),
-                log_signature_b64: None,
+                log_signature_b64: Some(local_sig),
             },
         );
         persist_state_to_path(Some(state_path.clone()), &persisted).unwrap();
@@ -2902,5 +2913,126 @@ overlay /var overlay rw,lowerdir=/ro/var,upperdir=/var-upper/upper,workdir=/var-
             responded_peers: 1,
         };
         assert!(validate_peer_floor_coverage(&pinned, &full_report, true).is_ok());
+    }
+
+    #[test]
+    fn m04_rejects_unsigned_or_forged_local_state_file_entries_on_startup() {
+        let log_key = SigningKey::from_bytes(&[0x88u8; 32]);
+        let origin = "elektrine.com/kt/m04".to_string();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(origin.clone(), log_key.verifying_key().to_bytes());
+
+        let state_path = std::env::temp_dir().join(format!(
+            "kt-witness-m04-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let peer_root = BASE64.encode(&[0x11u8; 32]);
+        let peer_body = format!("{origin}\n15\n{peer_root}\n");
+        let peer_sig = BASE64.encode(&log_key.sign(peer_body.as_bytes()).to_bytes());
+        let mut peer_floors = BTreeMap::new();
+        peer_floors.insert(
+            origin.clone(),
+            LogStateEntry {
+                tree_size: 15,
+                root_hash_b64: peer_root,
+                log_signature_b64: Some(peer_sig),
+            },
+        );
+
+        // 1. Unsigned local state file entry with higher tree_size (999 > peer 15) MUST fail closed.
+        let mut unsigned_state = PersistedWitnessState::default();
+        unsigned_state.logs.insert(
+            origin.clone(),
+            LogStateEntry {
+                tree_size: 999,
+                root_hash_b64: BASE64.encode(&[0x22u8; 32]),
+                log_signature_b64: None,
+            },
+        );
+        persist_state_to_path(Some(state_path.clone()), &unsigned_state).unwrap();
+
+        let err_unsigned = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-m04.elektrine.com".to_string(),
+                signing_seed: [0x89u8; 32],
+                pinned_logs: pinned.clone(),
+                state_file: Some(state_path.clone()),
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: BTreeMap::new(),
+                require_existing_state: false,
+                peer_floor_logs: peer_floors.clone(),
+            },
+        )
+        .err()
+        .expect("unsigned local state entry must fail startup closed");
+        assert!(
+            err_unsigned.contains("failed primary log signature verification"),
+            "got: {err_unsigned}"
+        );
+
+        // 2. Forged signature in local state file MUST fail closed.
+        let mut forged_state = PersistedWitnessState::default();
+        forged_state.logs.insert(
+            origin.clone(),
+            LogStateEntry {
+                tree_size: 20,
+                root_hash_b64: BASE64.encode(&[0x33u8; 32]),
+                log_signature_b64: Some(BASE64.encode(&[0xFFu8; 64])),
+            },
+        );
+        persist_state_to_path(Some(state_path.clone()), &forged_state).unwrap();
+
+        let err_forged = WitnessRuntime::new_with_anti_rollback(
+            WitnessConfig {
+                witness_name: "witness-m04.elektrine.com".to_string(),
+                signing_seed: [0x89u8; 32],
+                pinned_logs: pinned.clone(),
+                state_file: Some(state_path.clone()),
+            },
+            AntiRollbackPolicy {
+                min_tree_sizes: BTreeMap::new(),
+                require_existing_state: false,
+                peer_floor_logs: peer_floors,
+            },
+        )
+        .err()
+        .expect("forged local state signature must fail startup closed");
+        assert!(
+            err_forged.contains("failed primary log signature verification"),
+            "got: {err_forged}"
+        );
+
+        // 3. Validly signed local state file entry succeeds.
+        let valid_root = BASE64.encode(&[0x44u8; 32]);
+        let valid_body = format!("{origin}\n20\n{valid_root}\n");
+        let valid_sig = BASE64.encode(&log_key.sign(valid_body.as_bytes()).to_bytes());
+        let mut valid_state = PersistedWitnessState::default();
+        valid_state.logs.insert(
+            origin,
+            LogStateEntry {
+                tree_size: 20,
+                root_hash_b64: valid_root,
+                log_signature_b64: Some(valid_sig),
+            },
+        );
+        persist_state_to_path(Some(state_path.clone()), &valid_state).unwrap();
+
+        assert!(
+            WitnessRuntime::new(WitnessConfig {
+                witness_name: "witness-m04.elektrine.com".to_string(),
+                signing_seed: [0x89u8; 32],
+                pinned_logs: pinned,
+                state_file: Some(state_path.clone()),
+            })
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_file(&state_path);
     }
 }

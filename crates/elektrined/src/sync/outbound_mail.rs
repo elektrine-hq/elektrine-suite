@@ -326,7 +326,13 @@ async fn verify_outbound_seal_key_entry(
         "subject": hostname,
         "boot_id": boot_id,
         "seal_key_sha256": seal_sha256,
-        "manifest_json": serde_json::json!({ "role": role }).to_string(),
+        "manifest_json": serde_json::json!({
+            "public_key": pub_b64,
+            "hostname": hostname,
+            "role": role,
+            "boot_id": boot_id,
+            "seal_key_sha256": seal_sha256,
+        }).to_string(),
     });
     let expected_rds = crate::verify::expected_report_data_candidates(&rd_entry);
     if expected_rds.is_empty()
@@ -396,6 +402,7 @@ async fn verify_outbound_seal_key_entry(
 fn verify_and_merge_hosted_domains(
     seal_resp: &crate::client::OutboundSealKeysResponse,
     trusted_pubkeys: &[String],
+    allow_unattested_dev: bool,
     target: &mut HashSet<String>,
 ) -> Result<(), String> {
     let mut validated: Vec<String> = Vec::new();
@@ -411,7 +418,16 @@ fn verify_and_merge_hosted_domains(
         }
     }
 
-    if let Some(sig_b64) = seal_resp.hosted_domains_signature.as_deref() {
+    let sig_opt = seal_resp
+        .hosted_domains_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(sig_b64) = sig_opt {
+        if trusted_pubkeys.is_empty() {
+            return Err("outbound_seal_hosted_domains_untrusted_pubkey".to_string());
+        }
         let mut sorted = validated.clone();
         sorted.sort();
         let mut canonical = String::from("elektrine-hosted-domains-v1\n");
@@ -419,7 +435,12 @@ fn verify_and_merge_hosted_domains(
             canonical.push_str(d);
             canonical.push('\n');
         }
-        let sig_ok = if let Some(resp_pk) = seal_resp.hosted_domains_pubkey.as_deref() {
+        let sig_ok = if let Some(resp_pk) = seal_resp
+            .hosted_domains_pubkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             trusted_pubkeys.iter().any(|tp| ct_eq_str_ascii(tp, resp_pk))
                 && crate::verify::verify_ed25519_b64(resp_pk, canonical.as_bytes(), sig_b64)
         } else {
@@ -430,6 +451,11 @@ fn verify_and_merge_hosted_domains(
         if !sig_ok {
             return Err("outbound_seal_hosted_domains_signature_invalid".to_string());
         }
+    } else if !validated.is_empty() && !allow_unattested_dev {
+        return Err(
+            "outbound_seal_hosted_domains_unsigned: refusing unsigned hosted_domains list"
+                .to_string(),
+        );
     }
 
     for dom in validated {
@@ -1345,17 +1371,30 @@ pub(crate) async fn build_outbound_email_payload_with_policy(
         map.insert("body".to_string(), serde_json::Value::String(String::new()));
     } else {
         // Attempt direct client-side OutboundSeal v2 to mta-outbound's SEV-SNP-attested
-        // X-Wing keys when sending exclusively to external recipients so elektrine_app
-        // never observes plaintext subject, body, attachments, or recipients.
+        // X-Wing keys whenever there are unsealed external recipients (including mixed
+        // internal E2EE + external sends) so elektrine_app never observes plaintext
+        // subject, body, attachments, or external recipients.
         // Local vs external classification uses client-known hosted domains plus
-        // validated/signed `hosted_domains` from the server, NEVER an unauthenticated
+        // verified/signed `hosted_domains` from the server, NEVER an unauthenticated
         // `has_local_recipient: true` boolean.
         let mut known_hosted_domains = build_client_local_domains(from, api_client.base_url());
-        let mut has_local_recipient = recipients
-            .iter()
-            .any(|r| recipient_domain_in_set(r, &known_hosted_domains));
+        let collect_unsealed_external = |hosted: &HashSet<String>| -> HashSet<String> {
+            recipients
+                .iter()
+                .filter_map(|r| {
+                    let norm = extract_clean_email_token(r)
+                        .unwrap_or_else(|| r.trim().to_ascii_lowercase());
+                    if recipient_envelopes.contains_key(&norm) || recipient_domain_in_set(r, hosted) {
+                        None
+                    } else {
+                        Some(norm)
+                    }
+                })
+                .collect()
+        };
+        let mut unsealed_external_set = collect_unsealed_external(&known_hosted_domains);
 
-        let sealed_direct = if recipient_envelopes.is_empty() && !has_local_recipient {
+        let sealed_direct = if !unsealed_external_set.is_empty() {
             let seal_resp = api_client
                 .fetch_outbound_seal_keys(token, Some(&sender_domain))
                 .await
@@ -1405,28 +1444,36 @@ pub(crate) async fn build_outbound_email_payload_with_policy(
             verify_and_merge_hosted_domains(
                 &seal_resp,
                 &trusted_domain_pubkeys,
+                outbound_seal_policy.allow_unattested_dev,
                 &mut known_hosted_domains,
             )?;
 
-            has_local_recipient = recipients
-                .iter()
-                .any(|r| recipient_domain_in_set(r, &known_hosted_domains));
+            unsealed_external_set = collect_unsealed_external(&known_hosted_domains);
+            let has_unsealed_local = recipients.iter().any(|r| {
+                let norm = extract_clean_email_token(r)
+                    .unwrap_or_else(|| r.trim().to_ascii_lowercase());
+                !recipient_envelopes.contains_key(&norm)
+                    && recipient_domain_in_set(r, &known_hosted_domains)
+            });
 
-            if has_local_recipient {
-                if (email_key.is_some() || own_mailbox_pubkey.is_some()) && !allow_hosted_plaintext
-                {
-                    for rcpt in recipients {
-                        let norm = extract_clean_email_token(rcpt)
-                            .unwrap_or_else(|| rcpt.trim().to_ascii_lowercase());
-                        if !recipient_envelopes.contains_key(&norm)
-                            && recipient_domain_in_set(rcpt, &known_hosted_domains)
-                        {
-                            return Err(format!(
-                                "e2ee_hosted_recipient_key_missing: encryption key omitted for hosted recipient {norm}; refusing silent plaintext downgrade"
-                            ));
-                        }
+            if has_unsealed_local
+                && (email_key.is_some() || own_mailbox_pubkey.is_some())
+                && !allow_hosted_plaintext
+            {
+                for rcpt in recipients {
+                    let norm = extract_clean_email_token(rcpt)
+                        .unwrap_or_else(|| rcpt.trim().to_ascii_lowercase());
+                    if !recipient_envelopes.contains_key(&norm)
+                        && recipient_domain_in_set(rcpt, &known_hosted_domains)
+                    {
+                        return Err(format!(
+                            "e2ee_hosted_recipient_key_missing: encryption key omitted for hosted recipient {norm}; refusing silent plaintext downgrade"
+                        ));
                     }
                 }
+            }
+
+            if unsealed_external_set.is_empty() {
                 None
             } else {
                 if verified_keys.is_empty() {
@@ -1435,38 +1482,76 @@ pub(crate) async fn build_outbound_email_payload_with_policy(
                             .to_string(),
                     );
                 }
+                let filter_external = |list: &[String]| -> Vec<String> {
+                    list.iter()
+                        .filter(|r| {
+                            let norm = extract_clean_email_token(r)
+                                .unwrap_or_else(|| r.trim().to_ascii_lowercase());
+                            unsealed_external_set.contains(&norm)
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let ext_to = filter_external(&env_to);
+                let ext_cc = filter_external(&env_cc);
+                let ext_bcc = filter_external(&env_bcc);
+
                 let mut mta_map = serde_json::Map::new();
                 mta_map.insert("from".to_string(), serde_json::Value::String(from.to_string()));
                 mta_map.insert(
                     "to".to_string(),
                     serde_json::Value::Array(
-                        env_to
+                        ext_to
                             .iter()
                             .map(|r| serde_json::Value::String(r.clone()))
                             .collect(),
                     ),
                 );
-                if !env_cc.is_empty() {
+                if !ext_cc.is_empty() {
                     mta_map.insert(
                         "cc".to_string(),
                         serde_json::Value::Array(
-                            env_cc
+                            ext_cc
                                 .iter()
                                 .map(|r| serde_json::Value::String(r.clone()))
                                 .collect(),
                         ),
                     );
                 }
-                if !env_bcc.is_empty() {
+                if !ext_bcc.is_empty() {
                     mta_map.insert(
                         "bcc".to_string(),
                         serde_json::Value::Array(
-                            env_bcc
+                            ext_bcc
                                 .iter()
                                 .map(|r| serde_json::Value::String(r.clone()))
                                 .collect(),
                         ),
                     );
+                }
+                if !recipient_envelopes.is_empty() {
+                    if !env_to.is_empty() {
+                        mta_map.insert(
+                            "header_to".to_string(),
+                            serde_json::Value::Array(
+                                env_to
+                                    .iter()
+                                    .map(|r| serde_json::Value::String(r.clone()))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    if !env_cc.is_empty() {
+                        mta_map.insert(
+                            "header_cc".to_string(),
+                            serde_json::Value::Array(
+                                env_cc
+                                    .iter()
+                                    .map(|r| serde_json::Value::String(r.clone()))
+                                    .collect(),
+                            ),
+                        );
+                    }
                 }
                 mta_map.insert(
                     "message_id".to_string(),
@@ -1543,9 +1628,44 @@ pub(crate) async fn build_outbound_email_payload_with_policy(
         };
 
         if let Some(sealed_outbound) = sealed_direct {
-            map.remove("to");
-            map.remove("cc");
-            map.remove("bcc");
+            if recipient_envelopes.is_empty() {
+                map.remove("to");
+                map.remove("cc");
+                map.remove("bcc");
+            } else {
+                let filter_sealed = |list: &[String]| -> Vec<serde_json::Value> {
+                    list.iter()
+                        .filter(|r| {
+                            let norm = extract_clean_email_token(r)
+                                .unwrap_or_else(|| r.trim().to_ascii_lowercase());
+                            recipient_envelopes.contains_key(&norm)
+                        })
+                        .map(|r| serde_json::Value::String(r.clone()))
+                        .collect()
+                };
+                let sealed_to = filter_sealed(&env_to);
+                if sealed_to.is_empty() {
+                    map.remove("to");
+                } else {
+                    map.insert("to".to_string(), serde_json::Value::Array(sealed_to));
+                }
+                let sealed_cc = filter_sealed(&env_cc);
+                if sealed_cc.is_empty() {
+                    map.remove("cc");
+                } else {
+                    map.insert("cc".to_string(), serde_json::Value::Array(sealed_cc));
+                }
+                let sealed_bcc = filter_sealed(&env_bcc);
+                if sealed_bcc.is_empty() {
+                    map.remove("bcc");
+                } else {
+                    map.insert("bcc".to_string(), serde_json::Value::Array(sealed_bcc));
+                }
+            }
+            map.remove("html_body");
+            map.remove("raw_rfc822");
+            map.remove("in_reply_to");
+            map.remove("references");
             map.insert("client_sealed_outbound".to_string(), sealed_outbound);
             map.insert(
                 "message_id".to_string(),
@@ -1557,7 +1677,7 @@ pub(crate) async fn build_outbound_email_payload_with_policy(
             );
             map.insert("body".to_string(), serde_json::Value::String(String::new()));
         } else {
-            if recipient_envelopes.is_empty() && !has_local_recipient {
+            if !unsealed_external_set.is_empty() {
                 return Err(
                     "outbound_seal_required: refusing plaintext external outbound send"
                         .to_string(),
@@ -2406,8 +2526,8 @@ mod tests {
 
     #[tokio::test]
     async fn high07_outbound_seal_verifies_attestation_omits_recipients_query_and_fails_closed() {
-        let xwing_sk = XWingSecretKey::generate().unwrap();
-        let xwing_pk = *xwing_sk.public_key_bytes();
+        let mta_seal_key = elektrine_core::OutboundEphemeralSealKey::generate().unwrap();
+        let xwing_pk = *mta_seal_key.xwing_public_key_bytes();
         let xwing_pk_b64 = BASE64_STANDARD.encode(xwing_pk);
         let raw_seal_sha = crate::verify::sha256_hex(&xwing_pk);
 
@@ -2486,6 +2606,9 @@ mod tests {
             &raw_seal_sha,
             measurement,
         );
+        let att_pk_b64 = BASE64_STANDARD.encode(att_sk.verifying_key().to_bytes());
+        let hd1_canon = "elektrine-hosted-domains-v1\nelektrine.com\n";
+        let hd1_sig = BASE64_STANDARD.encode(att_sk.sign(hd1_canon.as_bytes()).to_bytes());
         *response_body.write().await = (
             StatusCode::OK,
             serde_json::json!({
@@ -2495,7 +2618,9 @@ mod tests {
                     "seal_key_sha256": raw_seal_sha,
                     "attestation": valid_att_raw,
                 }],
-                "hosted_domains": ["elektrine.com"]
+                "hosted_domains": ["elektrine.com"],
+                "hosted_domains_pubkey": att_pk_b64,
+                "hosted_domains_signature": hd1_sig
             }),
         );
         let test_policy = OutboundSealVerifyPolicy {
@@ -2806,8 +2931,8 @@ mod tests {
             "got: {err_http}"
         );
 
-        // 10. Compromised server stuffing external.example into unsigned hosted_domains for a ZK user
-        //     still FAILS CLOSED via e2ee_hosted_recipient_key_missing (zero plaintext)!
+        // 10. Compromised server stuffing external.example into unsigned hosted_domains
+        //     MUST FAIL CLOSED via outbound_seal_hosted_domains_unsigned (both ZK and StandardKms)!
         *response_body.write().await = (
             StatusCode::OK,
             serde_json::json!({
@@ -2832,8 +2957,29 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err_zk_spoof.contains("e2ee_hosted_recipient_key_missing"),
+            err_zk_spoof.contains("outbound_seal_hosted_domains_unsigned"),
             "got: {err_zk_spoof}"
+        );
+
+        let err_std_spoof = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            None,
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &rcpts,
+            "Subj",
+            "Body",
+            None,
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_std_spoof.contains("outbound_seal_hosted_domains_unsigned"),
+            "got: {err_std_spoof}"
         );
 
         // 11. Wildcard hosted_domains or tampered hosted_domains_signature MUST fail closed!
@@ -2932,6 +3078,326 @@ mod tests {
         .expect("signed hosted domain should classify recipient as local");
         assert!(local_payload.get("client_sealed_outbound").is_none());
         assert_eq!(local_payload["subject"], "Internal Hosted Subject");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn h04_mixed_recipients_seal_external_and_reject_unsigned_hosted_domains() {
+        // 1. Direct unit check on verify_and_merge_hosted_domains:
+        //    - unsigned non-empty hosted_domains rejected unless allow_unattested_dev = true
+        //    - signed non-empty hosted_domains rejected when trusted_pubkeys is empty
+        let hd_sk = SigningKey::from_bytes(&[0x66u8; 32]);
+        let hd_pk_b64 = BASE64_STANDARD.encode(hd_sk.verifying_key().to_bytes());
+        let hd_canon = "elektrine-hosted-domains-v1\nspoofed.example\n";
+        let hd_sig_b64 = BASE64_STANDARD.encode(hd_sk.sign(hd_canon.as_bytes()).to_bytes());
+
+        let unsigned_resp = crate::client::OutboundSealKeysResponse {
+            keys: Vec::new(),
+            hosted_domains: vec!["spoofed.example".to_string()],
+            hosted_domains_signature: None,
+            hosted_domains_pubkey: None,
+        };
+        let mut target = HashSet::new();
+        let err_unsigned = verify_and_merge_hosted_domains(
+            &unsigned_resp,
+            std::slice::from_ref(&hd_pk_b64),
+            false,
+            &mut target,
+        )
+        .unwrap_err();
+        assert!(
+            err_unsigned.contains("outbound_seal_hosted_domains_unsigned"),
+            "got: {err_unsigned}"
+        );
+        assert!(target.is_empty());
+
+        let signed_resp = crate::client::OutboundSealKeysResponse {
+            keys: Vec::new(),
+            hosted_domains: vec!["spoofed.example".to_string()],
+            hosted_domains_signature: Some(hd_sig_b64),
+            hosted_domains_pubkey: Some(hd_pk_b64.clone()),
+        };
+        let err_empty_trust =
+            verify_and_merge_hosted_domains(&signed_resp, &[], false, &mut target).unwrap_err();
+        assert!(
+            err_empty_trust.contains("outbound_seal_hosted_domains_untrusted_pubkey"),
+            "got: {err_empty_trust}"
+        );
+        assert!(target.is_empty());
+
+        // Dev override explicitly allows unsigned hosted_domains when no signature is attached.
+        verify_and_merge_hosted_domains(&unsigned_resp, &[], true, &mut target)
+            .expect("dev override allows unsigned hosted_domains");
+        assert!(target.contains("spoofed.example"));
+
+        // 2. Mixed internal E2EE + external recipients MUST seal external copy via OutboundSeal v2,
+        //    keep recipient_envelopes for internal E2EE recipients, and NEVER leak plaintext top-level fields.
+        let mta_seal_key = elektrine_core::OutboundEphemeralSealKey::generate().unwrap();
+        let mta_key_id = mta_seal_key.key_id().to_string();
+        let xwing_pk = *mta_seal_key.xwing_public_key_bytes();
+        let xwing_pk_b64 = BASE64_STANDARD.encode(xwing_pk);
+        let raw_seal_sha = crate::verify::sha256_hex(&xwing_pk);
+
+        let att_sk = SigningKey::from_bytes(&[0x45u8; 32]);
+        let measurement = [0xCDu8; 48];
+        let meas_hex = data_encoding::HEXLOWER.encode(&measurement);
+        let pins = crate::verify::UkiPins::from_value(&serde_json::json!({
+            "measurements": [{ "profile": "mx", "measurement": meas_hex }]
+        }));
+
+        // Generate a valid HybridPq recipient public key for bob@elektrine.com.
+        let bob_x25519 = [0x21u8; 32];
+        let bob_mlkem_sk = XWingSecretKey::generate().unwrap();
+        let bob_mlkem_ek = &bob_mlkem_sk.public_key_bytes()[..elektrine_core::MLKEM768_EK_LEN];
+        let bob_key_json = serde_json::json!({
+            "version": 4,
+            "epoch": 1,
+            "x25519_pub": BASE64_STANDARD.encode(bob_x25519),
+            "mlkem_ek": BASE64_STANDARD.encode(bob_mlkem_ek),
+        });
+
+        let seal_response: Arc<RwLock<(StatusCode, serde_json::Value)>> =
+            Arc::new(RwLock::new((StatusCode::OK, serde_json::json!({ "keys": [] }))));
+
+        let app = Router::new()
+            .route(
+                "/api/emails/recipient-keys",
+                post({
+                    let bob_key = bob_key_json.clone();
+                    move || {
+                        let bob_key = bob_key.clone();
+                        async move {
+                            Json(serde_json::json!({
+                                "keys": {
+                                    "bob@elektrine.com": bob_key
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/emails/outbound-seal-keys",
+                get({
+                    let body = seal_response.clone();
+                    move || {
+                        let body = body.clone();
+                        async move {
+                            let (code, val) = body.read().await.clone();
+                            (code, Json(val))
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api_client = ElektrineApiClient::new(&base_url);
+        let email_key = [0x55u8; 32];
+        let test_policy = OutboundSealVerifyPolicy {
+            allow_unattested_dev: false,
+            uki_pins: Some(pins),
+            trusted_hosted_domains_pubkeys_b64: Vec::new(),
+            skip_amd_ark_chain_for_test: true,
+        };
+
+        let valid_att = build_signed_mta_attestation(
+            &att_sk,
+            "mx.elektrine.com",
+            "primary",
+            "boot-mx-mixed",
+            &raw_seal_sha,
+            measurement,
+        );
+        *seal_response.write().await = (
+            StatusCode::OK,
+            serde_json::json!({
+                "keys": [{
+                    "key_id": mta_key_id,
+                    "xwing_public_key": xwing_pk_b64,
+                    "seal_key_sha256": raw_seal_sha,
+                    "attestation": valid_att,
+                }]
+            }),
+        );
+
+        let raw_msg = concat!(
+            "From: alice@elektrine.com\r\n",
+            "To: bob@elektrine.com, victim@external.example\r\n",
+            "Subject: Mixed Secret Subject\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"b1\"\r\n",
+            "\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Mixed Secret Plaintext Body\r\n",
+            "--b1\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>Mixed Secret HTML Body</p>\r\n",
+            "--b1--\r\n"
+        );
+        let mixed_rcpts = vec![
+            "bob@elektrine.com".to_string(),
+            "victim@external.example".to_string(),
+            "secret-bcc@remote.test".to_string(),
+        ];
+
+        let payload = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &mixed_rcpts,
+            "Mixed Secret Subject",
+            "Mixed Secret Plaintext Body",
+            Some(raw_msg.as_bytes()),
+            None,
+            &test_policy,
+        )
+        .await
+        .expect("mixed internal+external send should seal both internal and external copies");
+
+        // Internal E2EE envelope preserved for bob@elektrine.com.
+        assert!(
+            payload
+                .get("recipient_envelopes")
+                .and_then(|v| v.get("bob@elektrine.com"))
+                .is_some(),
+            "internal E2EE recipient envelope must be preserved"
+        );
+        // External copy sealed with OutboundSeal v2.
+        let sealed_obj = payload
+            .get("client_sealed_outbound")
+            .expect("mixed send must include client_sealed_outbound");
+        assert_eq!(sealed_obj["version"], 2);
+
+        // Top-level plaintext fields MUST be scrubbed/replaced.
+        assert_eq!(payload["subject"], "Encrypted message");
+        assert_eq!(payload["body"], "");
+        assert!(payload.get("html_body").is_none());
+        assert!(payload.get("raw_rfc822").is_none());
+        assert!(payload.get("bcc").is_none());
+        assert_eq!(
+            payload["to"],
+            serde_json::json!(["bob@elektrine.com"]),
+            "top-level to must only contain internal E2EE recipients, never external recipients"
+        );
+
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("Mixed Secret Subject"));
+        assert!(!serialized.contains("Mixed Secret Plaintext Body"));
+        assert!(!serialized.contains("Mixed Secret HTML Body"));
+        assert!(!serialized.contains("victim@external.example"));
+        assert!(!serialized.contains("secret-bcc@remote.test"));
+
+        // Decrypt client_sealed_outbound and confirm it is scoped strictly to external recipients.
+        let rcpt0 = &sealed_obj["recipients"][0];
+        let rcpt_bytes = elektrine_core::OutboundXWingSealedRecipientBytes {
+            key_id: rcpt0["key_id"].as_str().unwrap().to_string(),
+            ct_xwing: BASE64_STANDARD
+                .decode(rcpt0["ct_xwing"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            nonce: BASE64_STANDARD
+                .decode(rcpt0["nonce"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            ciphertext: BASE64_STANDARD
+                .decode(rcpt0["ciphertext"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            tag: BASE64_STANDARD
+                .decode(rcpt0["tag"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        };
+        let payload_nonce: [u8; 24] = BASE64_STANDARD
+            .decode(sealed_obj["payload_nonce"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let payload_ct = BASE64_STANDARD
+            .decode(sealed_obj["ciphertext"].as_str().unwrap())
+            .unwrap();
+        let payload_tag: [u8; 16] = BASE64_STANDARD
+            .decode(sealed_obj["tag"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let opened_bytes = mta_seal_key
+            .unseal_xwing_payload(&rcpt_bytes, &payload_nonce, &payload_ct, &payload_tag)
+            .expect("mta-outbound should decrypt mixed client_sealed_outbound");
+        let opened: serde_json::Value = serde_json::from_slice(&opened_bytes).unwrap();
+        assert_eq!(opened["to"], serde_json::json!(["victim@external.example"]));
+        assert_eq!(opened["bcc"], serde_json::json!(["secret-bcc@remote.test"]));
+        assert_eq!(
+            opened["header_to"],
+            serde_json::json!(["bob@elektrine.com", "victim@external.example"])
+        );
+        assert_eq!(opened["subject"], "Mixed Secret Subject");
+        assert!(opened["text_body"].as_str().unwrap().contains("Mixed Secret Plaintext Body"));
+        assert!(opened["html_body"].as_str().unwrap().contains("Mixed Secret HTML Body"));
+
+        // 3. Mixed send MUST fail closed when mta-outbound keys are unavailable (never leak plaintext).
+        *seal_response.write().await = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "down" }),
+        );
+        let err_unavail = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &mixed_rcpts,
+            "Mixed Secret Subject",
+            "Mixed Secret Plaintext Body",
+            Some(raw_msg.as_bytes()),
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_unavail.contains("outbound_seal_keys_unavailable"),
+            "got: {err_unavail}"
+        );
+
+        *seal_response.write().await = (StatusCode::OK, serde_json::json!({ "keys": [] }));
+        let err_empty = build_outbound_email_payload_with_policy(
+            &api_client,
+            "tok",
+            Some(&email_key),
+            None,
+            Some(7),
+            "alice@elektrine.com",
+            &mixed_rcpts,
+            "Mixed Secret Subject",
+            "Mixed Secret Plaintext Body",
+            Some(raw_msg.as_bytes()),
+            None,
+            &test_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_empty.contains("outbound_seal_keys_empty"),
+            "got: {err_empty}"
+        );
 
         srv.abort();
     }

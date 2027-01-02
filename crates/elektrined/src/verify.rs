@@ -45,6 +45,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 
 pub const PINNED_CANARY_MLDSA65_PUBKEY_SHA256: &str =
     "343c42e5c2ebbd654a66e5ff9ed6799bd4d5018060cf537193ef1393e1d71dfc";
@@ -192,6 +193,68 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn parse_canary_date_or_timestamp(s: &str) -> Option<u64> {
+    parse_rfc3339_unix(s).or_else(|| parse_iso_date_end_unix(s))
+}
+
+fn parse_canary_valid_until_from_markdown(markdown: &str) -> Option<(String, u64)> {
+    let mut found: Option<(String, u64)> = None;
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+        if line.len() < 12 || !line[..12].eq_ignore_ascii_case("valid until:") {
+            continue;
+        }
+        let rest = line[12..].trim();
+        let token = rest.split_whitespace().next()?;
+        let unix = parse_canary_date_or_timestamp(token)?;
+        if found.is_some() {
+            return None;
+        }
+        found = Some((token.to_string(), unix));
+    }
+    found
+}
+
+fn verify_canary_freshness(
+    canary_bytes: &[u8],
+    canaries_json: &Value,
+    now_secs: u64,
+) -> Result<u64, &'static str> {
+    let markdown = std::str::from_utf8(canary_bytes).map_err(|_| "invalid_canary_utf8")?;
+    let (_signed_raw, signed_exp) =
+        parse_canary_valid_until_from_markdown(markdown).ok_or("missing_signed_valid_until")?;
+    if signed_exp < now_secs {
+        return Err("signed_canary_expired");
+    }
+
+    let cur = canaries_json
+        .get("current")
+        .ok_or("missing_current_canary")?;
+    if cur.get("status").and_then(Value::as_str) != Some("active") {
+        return Err("canary_not_active");
+    }
+    let expected_sha = sha256_hex(canary_bytes);
+    let digest_ok = cur
+        .get("sha256")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(&expected_sha));
+    if !digest_ok {
+        return Err("canary_digest_mismatch");
+    }
+    let json_exp = cur
+        .get("valid_until")
+        .and_then(Value::as_str)
+        .and_then(parse_canary_date_or_timestamp)
+        .ok_or("missing_json_valid_until")?;
+    if json_exp < now_secs {
+        return Err("json_canary_expired");
+    }
+    if json_exp != signed_exp {
+        return Err("canary_valid_until_mismatch");
+    }
+    Ok(signed_exp)
 }
 
 fn verify_kt_manifest_leaf(leaf: &[u8], address: &str, fingerprint: &str) -> bool {
@@ -1113,36 +1176,136 @@ pub(crate) fn verify_sev_snp_chain(
     Ok(generation.to_string())
 }
 
+fn normalize_host(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn opt_trimmed_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_report_data_v1_flag(val: Option<&Value>) -> Option<bool> {
+    match val {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_u64() == Some(1)),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.eq_ignore_ascii_case("v1") || t == "1")
+            }
+        }
+        _ => Some(false),
+    }
+}
+
+fn checked_manifest_field(
+    entry: &Value,
+    manifest: &Value,
+    entry_key: &str,
+    manifest_key: &str,
+    case_insensitive: bool,
+    normalize_dot: bool,
+) -> Result<Option<String>, ()> {
+    let norm = |s: &str| -> String {
+        if normalize_dot {
+            normalize_host(s)
+        } else if case_insensitive {
+            s.trim().to_ascii_lowercase()
+        } else {
+            s.trim().to_string()
+        }
+    };
+    let m_val = opt_trimmed_str(manifest, manifest_key).map(norm);
+    let e_val = opt_trimmed_str(entry, entry_key).map(norm);
+    match (e_val, m_val) {
+        (Some(ev), Some(mv)) => {
+            if ev == mv {
+                Ok(Some(mv))
+            } else {
+                Err(())
+            }
+        }
+        (Some(_), None) => Err(()),
+        (None, mv) => Ok(mv),
+    }
+}
+
 pub(crate) fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
     let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-    let pubkey = entry.get("public_key").and_then(Value::as_str).unwrap_or("");
-    let subject = entry.get("subject").and_then(Value::as_str).unwrap_or("");
-    let boot_id = entry.get("boot_id").and_then(Value::as_str).unwrap_or("");
-    let manifest: Value = entry
+    let Some(mj) = entry
         .get("manifest_json")
         .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
-    let role = manifest.get("role").and_then(Value::as_str).unwrap_or("");
-    let is_explicit_v1 = match entry.get("sev_snp_report_data_version") {
-        Some(Value::Number(n)) => n.as_u64() == Some(1),
-        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("v1"),
-        _ => false,
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    let Ok(manifest) = serde_json::from_str::<Value>(mj) else {
+        return Vec::new();
+    };
+    if !manifest.is_object() {
+        return Vec::new();
+    }
+
+    let manifest_v1 = parse_report_data_v1_flag(manifest.get("sev_snp_report_data_version"));
+    let entry_v1 = parse_report_data_v1_flag(entry.get("sev_snp_report_data_version"));
+    if let Some(ev1) = entry_v1 {
+        match manifest_v1 {
+            Some(mv1) if mv1 == ev1 => {}
+            _ => return Vec::new(),
+        }
+    }
+    let is_explicit_v1 = manifest_v1.unwrap_or(false);
+
+    let pubkey = if kind == "maid_node" {
+        let m_pk = opt_trimmed_str(&manifest, "wg_public_key")
+            .or_else(|| opt_trimmed_str(&manifest, "public_key"));
+        let e_pk = opt_trimmed_str(entry, "public_key");
+        match (e_pk, m_pk) {
+            (Some(ep), Some(mp)) if ep == mp => mp.to_string(),
+            (None, Some(mp)) => mp.to_string(),
+            _ => return Vec::new(),
+        }
+    } else {
+        match checked_manifest_field(entry, &manifest, "public_key", "public_key", false, false) {
+            Ok(Some(pk)) => pk,
+            _ => return Vec::new(),
+        }
     };
     let v1 = sha512_bytes(pubkey.as_bytes());
 
     match kind {
         "maid_node" => {
-            let ap = entry
-                .get("attestation_pubkey")
-                .and_then(Value::as_str)
-                .or_else(|| manifest.get("attestation_pubkey").and_then(Value::as_str))
-                .unwrap_or("");
-            let bin = entry
-                .get("binary_sha256")
-                .and_then(Value::as_str)
-                .or_else(|| manifest.get("agent_sha256").and_then(Value::as_str))
-                .unwrap_or("");
+            if checked_manifest_field(entry, &manifest, "boot_id", "boot_id", false, false).is_err()
+            {
+                return Vec::new();
+            }
+            let Ok(ap_opt) = checked_manifest_field(
+                entry,
+                &manifest,
+                "attestation_pubkey",
+                "attestation_pubkey",
+                false,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let Ok(bin_opt) = checked_manifest_field(
+                entry,
+                &manifest,
+                "binary_sha256",
+                "agent_sha256",
+                true,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let ap = ap_opt.unwrap_or_default();
+            let bin = bin_opt.unwrap_or_default();
             if !ap.is_empty() && !bin.is_empty() {
                 let mut buf = Vec::new();
                 buf.extend_from_slice(b"maid-sev-snp-v2\0");
@@ -1159,74 +1322,114 @@ pub(crate) fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
             }
         }
         "mta_relay" => {
-            if !boot_id.is_empty() {
-                let mut buf = Vec::new();
-                buf.extend_from_slice(b"mta-inbound-sev-snp-v2\0");
-                buf.extend_from_slice(pubkey.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(subject.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(role.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(boot_id.as_bytes());
-                vec![sha512_bytes(&buf)]
-            } else if is_explicit_v1 {
-                vec![v1]
-            } else {
-                Vec::new()
-            }
+            let Ok(Some(host)) =
+                checked_manifest_field(entry, &manifest, "subject", "hostname", true, true)
+            else {
+                return Vec::new();
+            };
+            let Ok(Some(boot_id)) =
+                checked_manifest_field(entry, &manifest, "boot_id", "boot_id", false, false)
+            else {
+                return Vec::new();
+            };
+            let Ok(role_opt) =
+                checked_manifest_field(entry, &manifest, "role", "role", false, false)
+            else {
+                return Vec::new();
+            };
+            let role = role_opt.unwrap_or_default();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"mta-inbound-sev-snp-v2\0");
+            buf.extend_from_slice(pubkey.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(host.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(role.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(boot_id.as_bytes());
+            vec![sha512_bytes(&buf)]
         }
         "mta_outbound_relay" => {
-            if !boot_id.is_empty() {
-                let seal = entry
-                    .get("seal_key_sha256")
-                    .and_then(Value::as_str)
-                    .or_else(|| manifest.get("seal_key_sha256").and_then(Value::as_str))
-                    .unwrap_or("");
-                let mut buf = Vec::new();
-                buf.extend_from_slice(b"mta-outbound-sev-snp-v2\0");
-                buf.extend_from_slice(pubkey.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(subject.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(role.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(boot_id.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(seal.as_bytes());
-                vec![sha512_bytes(&buf)]
-            } else if is_explicit_v1 {
-                vec![v1]
-            } else {
-                Vec::new()
-            }
+            let Ok(Some(host)) =
+                checked_manifest_field(entry, &manifest, "subject", "hostname", true, true)
+            else {
+                return Vec::new();
+            };
+            let Ok(Some(boot_id)) =
+                checked_manifest_field(entry, &manifest, "boot_id", "boot_id", false, false)
+            else {
+                return Vec::new();
+            };
+            let Ok(role_opt) =
+                checked_manifest_field(entry, &manifest, "role", "role", false, false)
+            else {
+                return Vec::new();
+            };
+            let Ok(seal_opt) = checked_manifest_field(
+                entry,
+                &manifest,
+                "seal_key_sha256",
+                "seal_key_sha256",
+                true,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let role = role_opt.unwrap_or_default();
+            let seal = seal_opt.unwrap_or_default();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"mta-outbound-sev-snp-v2\0");
+            buf.extend_from_slice(pubkey.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(host.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(role.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(boot_id.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(seal.as_bytes());
+            vec![sha512_bytes(&buf)]
         }
         "edge_node" => {
             let zero = "0".repeat(64);
-            let site = manifest
-                .get("site_name")
-                .and_then(Value::as_str)
-                .unwrap_or(subject)
-                .trim()
-                .to_ascii_lowercase();
-            let ech = entry
-                .get("ech_sha256")
-                .and_then(Value::as_str)
-                .or_else(|| manifest.get("ech_sha256").and_then(Value::as_str))
-                .unwrap_or(&zero)
-                .to_ascii_lowercase();
-            let ohttp = entry
-                .get("ohttp_sha256")
-                .and_then(Value::as_str)
-                .or_else(|| manifest.get("ohttp_sha256").and_then(Value::as_str))
-                .unwrap_or(&zero)
-                .to_ascii_lowercase();
-            let tls = entry
-                .get("tls_spki_sha256")
-                .and_then(Value::as_str)
-                .or_else(|| manifest.get("tls_spki_sha256").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let Ok(Some(site)) =
+                checked_manifest_field(entry, &manifest, "subject", "site_name", true, true)
+            else {
+                return Vec::new();
+            };
+            let Ok(Some(boot_id)) =
+                checked_manifest_field(entry, &manifest, "boot_id", "boot_id", false, false)
+            else {
+                return Vec::new();
+            };
+            let Ok(ech_opt) =
+                checked_manifest_field(entry, &manifest, "ech_sha256", "ech_sha256", true, false)
+            else {
+                return Vec::new();
+            };
+            let Ok(ohttp_opt) = checked_manifest_field(
+                entry,
+                &manifest,
+                "ohttp_sha256",
+                "ohttp_sha256",
+                true,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let Ok(tls_opt) = checked_manifest_field(
+                entry,
+                &manifest,
+                "tls_spki_sha256",
+                "tls_spki_sha256",
+                true,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let ech = ech_opt.unwrap_or_else(|| zero.clone());
+            let ohttp = ohttp_opt.unwrap_or_else(|| zero.clone());
+            let tls = tls_opt.unwrap_or_default();
             if !tls.is_empty() {
                 let mut v3 = Vec::new();
                 v3.extend_from_slice(b"elektrine-edge-sev-snp-v3\0");
@@ -1242,7 +1445,7 @@ pub(crate) fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 v3.push(0);
                 v3.extend_from_slice(tls.as_bytes());
                 vec![sha512_bytes(&v3)]
-            } else if !boot_id.is_empty() || ech != zero || ohttp != zero {
+            } else {
                 let mut v2 = Vec::new();
                 v2.extend_from_slice(b"elektrine-edge-sev-snp-v2\0");
                 v2.extend_from_slice(pubkey.as_bytes());
@@ -1255,28 +1458,66 @@ pub(crate) fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 v2.push(0);
                 v2.extend_from_slice(ohttp.as_bytes());
                 vec![sha512_bytes(&v2)]
-            } else if is_explicit_v1 {
-                vec![v1]
-            } else {
-                Vec::new()
             }
         }
         "dedicated_node" => {
-            let host = manifest
-                .get("hostname")
-                .and_then(Value::as_str)
-                .unwrap_or(subject)
-                .trim()
-                .to_ascii_lowercase();
-            let role_mask = entry
-                .get("role_mask_digest")
-                .and_then(Value::as_str)
-                .or_else(|| manifest.get("role_mask_digest").and_then(Value::as_str))
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if !host.is_empty() && !boot_id.is_empty() && !role_mask.is_empty() {
-                let mut buf = Vec::new();
+            let Ok(Some(host)) =
+                checked_manifest_field(entry, &manifest, "subject", "hostname", true, true)
+            else {
+                return Vec::new();
+            };
+            let Ok(Some(boot_id)) =
+                checked_manifest_field(entry, &manifest, "boot_id", "boot_id", false, false)
+            else {
+                return Vec::new();
+            };
+            let Ok(Some(role_mask)) = checked_manifest_field(
+                entry,
+                &manifest,
+                "role_mask_digest",
+                "role_mask_digest",
+                true,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let Ok(iso_opt) = checked_manifest_field(
+                entry,
+                &manifest,
+                "isolation_level",
+                "isolation_level",
+                true,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let Ok(admin_opt) = checked_manifest_field(
+                entry,
+                &manifest,
+                "control_plane_admin_mode",
+                "control_plane_admin_mode",
+                true,
+                false,
+            ) else {
+                return Vec::new();
+            };
+            let isolation_level = iso_opt.unwrap_or_default();
+            let admin_mode = admin_opt.unwrap_or_default();
+            let mut buf = Vec::new();
+            if !isolation_level.is_empty() || !admin_mode.is_empty() {
+                buf.extend_from_slice(b"elektrine-dedicated-node-sev-snp-v2\0");
+                buf.extend_from_slice(pubkey.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(host.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(boot_id.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(role_mask.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(isolation_level.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(admin_mode.as_bytes());
+            } else {
                 buf.extend_from_slice(b"elektrine-dedicated-node-sev-snp-v1\0");
                 buf.extend_from_slice(pubkey.as_bytes());
                 buf.push(0);
@@ -1285,22 +1526,176 @@ pub(crate) fn expected_report_data_candidates(entry: &Value) -> Vec<[u8; 64]> {
                 buf.extend_from_slice(boot_id.as_bytes());
                 buf.push(0);
                 buf.extend_from_slice(role_mask.as_bytes());
-                vec![sha512_bytes(&buf)]
-            } else if is_explicit_v1 {
-                vec![v1]
-            } else {
-                Vec::new()
             }
+            vec![sha512_bytes(&buf)]
         }
         _ => Vec::new(),
     }
 }
 
 fn is_dedicated_node_host(name: &str) -> bool {
-    let lower = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let lower = normalize_host(name);
     lower.ends_with(".nodes.elektrine.com")
         || lower.ends_with(".nodes.elektrine.net")
         || lower.ends_with(".nodes.elektrine.org")
+}
+
+fn is_fleet_attestation_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "mta_relay" | "mta_outbound_relay" | "edge_node" | "maid_node" | "kt_witness"
+    )
+}
+
+fn allows_unpinned_dedicated_warn(kind: &str, subject: &str) -> bool {
+    kind == "dedicated_node" && is_dedicated_node_host(subject)
+}
+
+fn verify_canonical_kt_address(
+    kind: &str,
+    subject: &str,
+    manifest: &Value,
+    kt_address: &str,
+) -> bool {
+    let addr = kt_address.trim().to_ascii_lowercase();
+    let subj = normalize_host(subject);
+    match kind {
+        "mta_relay" => !subj.is_empty() && addr == format!("_mta-relay-{subj}@elektrine.internal"),
+        "mta_outbound_relay" => {
+            !subj.is_empty() && addr == format!("_mta-outbound-{subj}@elektrine.internal")
+        }
+        "edge_node" => !subj.is_empty() && addr == format!("_edge-{subj}@elektrine.internal"),
+        "maid_node" => {
+            let Some(server_id) = manifest
+                .get("server_id")
+                .and_then(Value::as_u64)
+                .filter(|&id| id > 0)
+            else {
+                return false;
+            };
+            if let Some(rest) = subj.strip_prefix("node-")
+                && let Ok(subj_id) = rest.parse::<u64>()
+                && subj_id != server_id
+            {
+                return false;
+            }
+            addr == format!("_maid-node-{server_id}@elektrine.internal")
+        }
+        "dedicated_node" => {
+            let Some(pid) = manifest
+                .get("public_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+            else {
+                return false;
+            };
+            addr == format!("_node-{}@elektrine.internal", pid.to_ascii_lowercase())
+        }
+        "host" => !subj.is_empty() && addr == format!("_host-{subj}@elektrine.internal"),
+        _ => false,
+    }
+}
+
+fn verify_kt_witness_against_trusted(
+    name: &str,
+    pub_b64: &str,
+    trusted_witnesses: &[crate::config::TrustedWitnessConfig],
+) -> Result<(), &'static str> {
+    if trusted_witnesses.is_empty() {
+        return Err("untrusted_witness");
+    }
+    let Some(trusted) = trusted_witnesses
+        .iter()
+        .find(|w| w.name.trim().eq_ignore_ascii_case(name.trim()))
+    else {
+        return Err("untrusted_witness_name");
+    };
+    let got_bytes = decode_b64_loose(pub_b64.trim()).ok_or("invalid_witness_pubkey")?;
+    if got_bytes.len() != 32 {
+        return Err("invalid_witness_pubkey");
+    }
+    let expected_bytes =
+        decode_b64_loose(trusted.pubkey_b64.trim()).ok_or("invalid_trusted_witness_pubkey")?;
+    if expected_bytes.len() != 32 {
+        return Err("invalid_trusted_witness_pubkey");
+    }
+    if !bool::from(got_bytes.as_slice().ct_eq(expected_bytes.as_slice())) {
+        return Err("witness_pubkey_mismatch");
+    }
+    Ok(())
+}
+
+fn verify_attestation_manifest_fields(
+    entry: &Value,
+    kind: &str,
+    subject: &str,
+    parsed_rep: &ParsedSevSnpReport,
+) -> Option<Value> {
+    let mj = entry
+        .get("manifest_json")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let fp = entry.get("manifest_fingerprint").and_then(Value::as_str)?;
+    let expected_fp = format!("manifest:{}", sha256_hex(mj.as_bytes()));
+    if !fp.trim().eq_ignore_ascii_case(&expected_fp) {
+        return None;
+    }
+    let m = serde_json::from_str::<Value>(mj).ok()?;
+    if !m.is_object() {
+        return None;
+    }
+
+    let m_pub = if kind == "maid_node" {
+        opt_trimmed_str(&m, "wg_public_key").or_else(|| opt_trimmed_str(&m, "public_key"))
+    } else {
+        opt_trimmed_str(&m, "public_key")
+    };
+    let e_pub = opt_trimmed_str(entry, "public_key");
+    let pub_ok = matches!((m_pub, e_pub), (Some(mp), Some(ep)) if mp == ep);
+
+    let subj_norm = normalize_host(subject);
+    let host_ok = match kind {
+        "mta_relay" | "mta_outbound_relay" | "dedicated_node" => {
+            opt_trimmed_str(&m, "hostname")
+                .is_some_and(|mh| !subj_norm.is_empty() && normalize_host(mh) == subj_norm)
+        }
+        "edge_node" => opt_trimmed_str(&m, "site_name")
+            .is_some_and(|ms| !subj_norm.is_empty() && normalize_host(ms) == subj_norm),
+        "maid_node" => {
+            let sid_ok = m
+                .get("server_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|id| id > 0);
+            let opt_host_ok = opt_trimmed_str(&m, "hostname")
+                .is_none_or(|mh| !subj_norm.is_empty() && normalize_host(mh) == subj_norm);
+            sid_ok && opt_host_ok
+        }
+        _ => false,
+    };
+
+    let m_meas_ok = opt_trimmed_str(&m, "sev_snp_measurement")
+        .is_some_and(|mm| mm.eq_ignore_ascii_case(&parsed_rep.measurement_hex));
+    let e_meas_ok = opt_trimmed_str(entry, "sev_snp_measurement")
+        .is_none_or(|em| em.eq_ignore_ascii_case(&parsed_rep.measurement_hex));
+
+    let boot_ok = match (
+        opt_trimmed_str(entry, "boot_id"),
+        opt_trimmed_str(&m, "boot_id"),
+    ) {
+        (Some(eb), Some(mb)) => eb == mb,
+        _ => false,
+    };
+
+    if pub_ok && host_ok && m_meas_ok && e_meas_ok && boot_ok {
+        Some(m)
+    } else {
+        None
+    }
 }
 
 fn verify_kt_head_sig(head: &Value) -> bool {
@@ -1567,24 +1962,14 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
             && canary_pq_pub
                 .as_deref()
                 .is_some_and(|pk| verify_mldsa65_raw(&canary_bytes, &pq_bytes, pk));
-        let mut active_ok = false;
-        if log_code == 200
-            && let Ok(parsed) = serde_json::from_slice::<Value>(&log_bytes)
-            && let Some(cur) = parsed.get("current")
-        {
-            let status_ok = cur.get("status").and_then(Value::as_str) == Some("active");
-            let digest_ok = cur
-                .get("sha256")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case(&sha256_hex(&canary_bytes)));
-            let now_secs = now_unix_secs();
-            let unexpired = cur
-                .get("valid_until")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_date_end_unix)
-                .is_some_and(|exp| exp >= now_secs);
-            active_ok = status_ok && digest_ok && unexpired;
-        }
+        let freshness_res = if log_code != 200 {
+            Err("canaries_feed_http_error")
+        } else if let Ok(parsed) = serde_json::from_slice::<Value>(&log_bytes) {
+            verify_canary_freshness(&canary_bytes, &parsed, now_unix_secs())
+        } else {
+            Err("invalid_canaries_json")
+        };
+        let active_ok = freshness_res.is_ok();
         add(
             "canary",
             "Warrant Canary (ML-DSA-65 + Freshness)",
@@ -1594,9 +1979,15 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 CheckStatus::Fail
             },
             if pq_ok && active_ok {
-                format!("ML-DSA-65 verified & active (SHA-256 {}…)", &sha256_hex(&canary_bytes)[..16])
+                format!(
+                    "ML-DSA-65 verified & active (SHA-256 {}...)",
+                    &sha256_hex(&canary_bytes)[..16]
+                )
             } else {
-                format!("Failed (mldsa65={pq_ok}, active={active_ok})")
+                format!(
+                    "Failed (mldsa65={pq_ok}, active={active_ok}, reason={})",
+                    freshness_res.err().unwrap_or("sig_failed")
+                )
             },
         );
     } else {
@@ -1843,7 +2234,23 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
         for w in list {
             let name = w.get("name").and_then(Value::as_str).unwrap_or("witness");
             let pub_b64 = w.get("public_key").and_then(Value::as_str).unwrap_or("");
-            if let Some(report_b64) = w.get("sev_snp_report").and_then(Value::as_str) {
+            if let Err(trust_err) =
+                verify_kt_witness_against_trusted(name, pub_b64, &cfg.trusted_kt_witnesses)
+            {
+                add(
+                    &format!("kt-witness-{name}"),
+                    &format!("KT Witness · {name}"),
+                    CheckStatus::Fail,
+                    format!("Untrusted or mismatched witness key ({trust_err})"),
+                );
+                continue;
+            }
+            if let Some(report_b64) = w
+                .get("sev_snp_report")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 match parse_sev_snp_report(report_b64) {
                     Ok(rep) => {
                         let expected_rd =
@@ -1858,17 +2265,12 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                             },
                             _ => Err("certs_fetch_failed"),
                         };
-                        // Only treat `*.nodes.elektrine.*` as per-VM dedicated Compute hosts,
-                        // and downgrade unpinned dedicated hosts to Warn instead of blind Pass.
-                        let is_dedicated_witness = is_dedicated_node_host(name);
                         let in_static_pins = uki_pins
                             .as_ref()
                             .is_some_and(|pins| pins.is_pinned_for_kind("kt_witness", &rep.measurement_hex));
                         let hw_ok = rd_ok && chain_res.is_ok();
                         let status = if hw_ok && in_static_pins {
                             CheckStatus::Pass
-                        } else if hw_ok && is_dedicated_witness {
-                            CheckStatus::Warn
                         } else {
                             CheckStatus::Fail
                         };
@@ -1880,18 +2282,11 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                                 CheckStatus::Pass => {
                                     let cpu_gen = chain_res.as_deref().unwrap_or("AMD");
                                     format!(
-                                        "AMD {cpu_gen} ARK→VCEK P-384 + REPORT_DATA + pinned UKI ({}…)",
+                                        "AMD {cpu_gen} ARK->VCEK P-384 + REPORT_DATA + pinned UKI ({}...)",
                                         &rep.measurement_hex[..16]
                                     )
                                 }
-                                CheckStatus::Warn => {
-                                    let cpu_gen = chain_res.as_deref().unwrap_or("AMD");
-                                    format!(
-                                        "AMD {cpu_gen} ARK→VCEK P-384 + REPORT_DATA · per-VM dedicated Compute measurement unpinned ({}…)",
-                                        &rep.measurement_hex[..16]
-                                    )
-                                }
-                                CheckStatus::Fail => format!(
+                                _ => format!(
                                     "Failed (report_data={rd_ok}, chain={}, uki_pin={in_static_pins})",
                                     chain_res.err().unwrap_or("ok")
                                 ),
@@ -1906,20 +2301,11 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                     ),
                 }
             } else {
-                let reachable = w.get("reachable").and_then(Value::as_bool).unwrap_or(false);
                 add(
                     &format!("kt-witness-{name}"),
                     &format!("KT Witness · {name}"),
-                    if reachable {
-                        CheckStatus::Warn
-                    } else {
-                        CheckStatus::Fail
-                    },
-                    if reachable {
-                        "Reachable standard Linux witness (no SEV-SNP hardware)".into()
-                    } else {
-                        "Witness unreachable".into()
-                    },
+                    CheckStatus::Fail,
+                    "KT witness omitted required AMD SEV-SNP hardware report".into(),
                 );
             }
         }
@@ -1932,6 +2318,14 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
         if let Ok(parsed) = serde_json::from_slice::<Value>(&log_bytes)
             && let Some(entries) = parsed.get("entries").and_then(Value::as_array)
         {
+            if entries.is_empty() {
+                add(
+                    "attestation-log",
+                    "Attestation Log",
+                    CheckStatus::Fail,
+                    "Attestation log returned zero entries".into(),
+                );
+            }
             let mut seen = HashSet::new();
             for entry in entries {
                 let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("node");
@@ -1941,21 +2335,29 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                 }
                 let title = format!("Hardware · {kind} ({subject})");
                 let kt_pos = entry.get("kt_position").and_then(Value::as_u64);
-                let Some(report_b64) = entry.get("sev_snp_report").and_then(Value::as_str) else {
+                let Some(report_b64) = entry
+                    .get("sev_snp_report")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     let claims_sev = entry
                         .get("amd_sev_snp")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let fleet_requires_sev = is_fleet_attestation_kind(kind);
                     add(
                         &format!("hw-{kind}-{subject}"),
                         &title,
-                        if claims_sev {
+                        if claims_sev || fleet_requires_sev {
                             CheckStatus::Fail
                         } else {
                             CheckStatus::Warn
                         },
                         if claims_sev {
                             "Claims AMD SEV-SNP but raw report is missing".into()
+                        } else if fleet_requires_sev {
+                            "Fleet node omitted required AMD SEV-SNP hardware report".into()
                         } else {
                             "RAM-only self-attested (No SEV-SNP)".into()
                         },
@@ -1989,61 +2391,33 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                     }
                     None => Err("missing_kt_position"),
                 };
-                // Only treat `*.nodes.elektrine.*` as per-VM dedicated Compute hosts,
-                // downgrading unpinned dedicated hosts to Warn rather than blind Pass.
-                // Fleet nodes must match a profile-compatible ML-DSA-65 signed UKI pin.
-                let is_dedicated_entry = is_dedicated_node_host(subject);
+                // Restrict unpinned dedicated-node Warn downgrade strictly to
+                // kind == "dedicated_node" && is_dedicated_node_host(subject).
+                // Fleet nodes must ALWAYS match a profile-compatible ML-DSA-65 signed UKI pin.
+                let is_dedicated_entry = allows_unpinned_dedicated_warn(kind, subject);
                 let in_static_pins = uki_pins
                     .as_ref()
                     .is_some_and(|pins| pins.is_pinned_for_kind(kind, &parsed_rep.measurement_hex));
 
-                let manifest_hash_ok = match (
-                    entry.get("manifest_json").and_then(Value::as_str),
-                    entry.get("manifest_fingerprint").and_then(Value::as_str),
-                ) {
-                    (Some(mj), Some(fp)) if !mj.is_empty() => {
-                        let expected_fp = format!("manifest:{}", sha256_hex(mj.as_bytes()));
-                        let fp_ok = fp.trim().eq_ignore_ascii_case(&expected_fp);
-                        let fields_ok = serde_json::from_str::<Value>(mj).ok().is_some_and(|m| {
-                            let m_pub = m
-                                .get("wg_public_key")
-                                .or_else(|| m.get("public_key"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let e_pub = entry.get("public_key").and_then(Value::as_str).unwrap_or("");
-                            let pub_ok = e_pub.is_empty() || m_pub == e_pub;
-                            let m_host = m
-                                .get("site_name")
-                                .or_else(|| m.get("hostname"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim()
-                                .to_ascii_lowercase();
-                            let host_ok = m_host.is_empty() || m_host == subject.trim().to_ascii_lowercase();
-                            let meas_ok = m
-                                .get("sev_snp_measurement")
-                                .and_then(Value::as_str)
-                                .is_none_or(|mm| mm.trim().eq_ignore_ascii_case(&parsed_rep.measurement_hex));
-                            let boot_ok = match (
-                                entry.get("boot_id").and_then(Value::as_str),
-                                m.get("boot_id").and_then(Value::as_str),
-                            ) {
-                                (Some(eb), Some(mb)) if !eb.is_empty() && !mb.is_empty() => eb == mb,
-                                _ => true,
-                            };
-                            pub_ok && host_ok && meas_ok && boot_ok
-                        });
-                        fp_ok && fields_ok
-                    }
-                    _ => false,
-                };
+                let verified_manifest =
+                    verify_attestation_manifest_fields(entry, kind, subject, &parsed_rep);
+                let manifest_hash_ok = verified_manifest.is_some();
 
                 let mut kt_ok = false;
-                if let (Some((tree_size, root_b64)), Some(addr), Some(fp)) = (
+                if let (
+                    Some((tree_size, root_b64)),
+                    Some(expected_pos),
+                    Some(addr),
+                    Some(fp),
+                    Some(ref manifest_val),
+                ) = (
                     witnessed_kt_anchor.as_ref(),
+                    kt_pos,
                     entry.get("kt_address").and_then(Value::as_str),
                     entry.get("manifest_fingerprint").and_then(Value::as_str),
-                ) {
+                    verified_manifest,
+                ) && verify_canonical_kt_address(kind, subject, manifest_val, addr)
+                {
                     let proof_path = format!(
                         "/api/kt/proof?address={}&fingerprint={}&size={tree_size}",
                         urlencoding_simple(addr),
@@ -2058,6 +2432,9 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                                     return None;
                                 }
                                 let pos = pv.get("position")?.as_u64()?;
+                                if pos != expected_pos {
+                                    return None;
+                                }
                                 let path: Vec<String> = pv
                                     .get("path")?
                                     .as_array()?
@@ -2078,7 +2455,7 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                         &title,
                         CheckStatus::Pass,
                         format!(
-                            "AMD {cpu_gen} ARK→VCEK P-384 + REPORT_DATA + UKI pin + KT #{}",
+                            "AMD {cpu_gen} ARK->VCEK P-384 + REPORT_DATA + UKI pin + KT #{}",
                             kt_pos.unwrap_or(0)
                         ),
                     ),
@@ -2087,7 +2464,7 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                         &title,
                         CheckStatus::Warn,
                         format!(
-                            "AMD {cpu_gen} ARK→VCEK P-384 + REPORT_DATA + KT #{} · per-VM dedicated Compute measurement unpinned",
+                            "AMD {cpu_gen} ARK->VCEK P-384 + REPORT_DATA + KT #{} · per-VM dedicated Compute measurement unpinned",
                             kt_pos.unwrap_or(0)
                         ),
                     ),
@@ -2107,6 +2484,13 @@ pub async fn run_transparency_audit(cfg: &Config) -> Result<AuditReport, String>
                     ),
                 }
             }
+        } else {
+            add(
+                "attestation-log",
+                "Attestation Log",
+                CheckStatus::Fail,
+                "Invalid /api/attestations/log payload".into(),
+            );
         }
     } else {
         add(
@@ -2525,7 +2909,7 @@ mod tests {
             "subject": "a24ab0477d6f.nodes.elektrine.com",
             "public_key": "pub_b64_val",
             "boot_id": "boot-123",
-            "manifest_json": "{\"hostname\":\"a24ab0477d6f.nodes.elektrine.com\",\"role_mask_digest\":\"abcdef0123456789\"}"
+            "manifest_json": "{\"public_key\":\"pub_b64_val\",\"boot_id\":\"boot-123\",\"hostname\":\"a24ab0477d6f.nodes.elektrine.com\",\"role_mask_digest\":\"abcdef0123456789\"}"
         });
         let cands = expected_report_data_candidates(&entry);
         let expected = sha512_bytes(
@@ -2535,6 +2919,37 @@ mod tests {
         assert_eq!(cands[0], expected);
         assert!(is_dedicated_node_host("a24ab0477d6f.nodes.elektrine.com"));
         assert!(!is_dedicated_node_host("mx.elektrine.com"));
+
+        // v2 REPORT_DATA when isolation_level or control_plane_admin_mode is present
+        let v2_entry = serde_json::json!({
+            "kind": "dedicated_node",
+            "subject": "a24ab0477d6f.nodes.elektrine.com.",
+            "public_key": "pub_b64_val",
+            "boot_id": "boot-123",
+            "manifest_json": "{\"public_key\":\"pub_b64_val\",\"boot_id\":\"boot-123\",\"hostname\":\"A24AB0477D6F.nodes.elektrine.com.\",\"role_mask_digest\":\"ABCDEF0123456789\",\"isolation_level\":\"Hardware_Isolated\",\"control_plane_admin_mode\":\"Disabled\"}"
+        });
+        let v2_cands = expected_report_data_candidates(&v2_entry);
+        let expected_v2 = sha512_bytes(
+            b"elektrine-dedicated-node-sev-snp-v2\0pub_b64_val\0a24ab0477d6f.nodes.elektrine.com\0boot-123\0abcdef0123456789\0hardware_isolated\0disabled",
+        );
+        assert_eq!(v2_cands.len(), 1);
+        assert_eq!(v2_cands[0], expected_v2);
+        assert_ne!(v2_cands[0], expected);
+
+        // v2 with only isolation_level set keeps empty admin field after trailing null byte
+        let v2_iso_only = serde_json::json!({
+            "kind": "dedicated_node",
+            "subject": "a24ab0477d6f.nodes.elektrine.com",
+            "public_key": "pub_b64_val",
+            "boot_id": "boot-123",
+            "manifest_json": "{\"public_key\":\"pub_b64_val\",\"boot_id\":\"boot-123\",\"hostname\":\"a24ab0477d6f.nodes.elektrine.com\",\"role_mask_digest\":\"abcdef0123456789\",\"isolation_level\":\"operator_managed_tee\"}"
+        });
+        let v2_iso_cands = expected_report_data_candidates(&v2_iso_only);
+        let expected_v2_iso = sha512_bytes(
+            b"elektrine-dedicated-node-sev-snp-v2\0pub_b64_val\0a24ab0477d6f.nodes.elektrine.com\0boot-123\0abcdef0123456789\0operator_managed_tee\0",
+        );
+        assert_eq!(v2_iso_cands.len(), 1);
+        assert_eq!(v2_iso_cands[0], expected_v2_iso);
     }
 
     #[test]
@@ -2573,6 +2988,15 @@ mod tests {
 
     #[test]
     fn edge_node_report_data_rejects_v2_or_v1_downgrade_when_tls_present() {
+        let manifest = serde_json::json!({
+            "site_name": "edge-fra",
+            "public_key": "pk",
+            "boot_id": "boot-1",
+            "ech_sha256": "1".repeat(64),
+            "ohttp_sha256": "2".repeat(64),
+            "tls_spki_sha256": "3".repeat(64)
+        })
+        .to_string();
         let entry = serde_json::json!({
             "kind": "edge_node",
             "subject": "edge-fra",
@@ -2580,7 +3004,8 @@ mod tests {
             "boot_id": "boot-1",
             "ech_sha256": "1".repeat(64),
             "ohttp_sha256": "2".repeat(64),
-            "tls_spki_sha256": "3".repeat(64)
+            "tls_spki_sha256": "3".repeat(64),
+            "manifest_json": manifest
         });
         let cands = expected_report_data_candidates(&entry);
         assert_eq!(cands.len(), 1);
@@ -2803,6 +3228,359 @@ mod tests {
         assert!(
             !verify_ed25519_b64(&pk_b64, msg, &BASE64_STANDARD.encode(small_r_sig)),
             "small-order R signature must be rejected"
+        );
+    }
+
+    #[test]
+    fn h09_canary_freshness_rejects_expired_or_missing_signed_valid_until_despite_forged_json() {
+        let now_secs = parse_iso_date_end_unix("2027-02-01").unwrap();
+
+        // 1. Expired signed canary markdown paired with forged future /api/transparency/canaries JSON MUST fail closed!
+        let expired_md = b"# Elektrine Transparency Canary\n\nPublished: 2026-12-29\nValid until: 2027-01-29\n";
+        let forged_future_json = serde_json::json!({
+            "current": {
+                "status": "active",
+                "sha256": sha256_hex(expired_md),
+                "valid_until": "2099-12-31"
+            }
+        });
+        assert_eq!(
+            verify_canary_freshness(expired_md, &forged_future_json, now_secs),
+            Err("signed_canary_expired")
+        );
+
+        // 2. Signed canary missing Valid until line with forged future JSON MUST fail closed!
+        let missing_date_md = b"# Elektrine Transparency Canary\n\nPublished: 2027-01-01\nNo expiry line.\n";
+        let forged_missing_json = serde_json::json!({
+            "current": {
+                "status": "active",
+                "sha256": sha256_hex(missing_date_md),
+                "valid_until": "2099-12-31"
+            }
+        });
+        assert_eq!(
+            verify_canary_freshness(missing_date_md, &forged_missing_json, now_secs),
+            Err("missing_signed_valid_until")
+        );
+
+        // 3. Unexpired signed canary whose Valid until disagrees with /api/transparency/canaries JSON MUST fail closed!
+        let valid_md = b"# Elektrine Transparency Canary\n\nPublished: 2027-02-01\nValid until: 2027-03-01  \n";
+        let mismatched_json = serde_json::json!({
+            "current": {
+                "status": "active",
+                "sha256": sha256_hex(valid_md),
+                "valid_until": "2099-12-31"
+            }
+        });
+        assert_eq!(
+            verify_canary_freshness(valid_md, &mismatched_json, now_secs),
+            Err("canary_valid_until_mismatch")
+        );
+
+        // 4. Matching unexpired YYYY-MM-DD and RFC3339 timestamps succeed.
+        let matching_json = serde_json::json!({
+            "current": {
+                "status": "active",
+                "sha256": sha256_hex(valid_md),
+                "valid_until": "2027-03-01"
+            }
+        });
+        assert!(verify_canary_freshness(valid_md, &matching_json, now_secs).is_ok());
+
+        let rfc3339_md = b"# Elektrine Transparency Canary\nValid until: 2027-03-01T12:00:00Z\n";
+        let rfc3339_json = serde_json::json!({
+            "current": {
+                "status": "active",
+                "sha256": sha256_hex(rfc3339_md),
+                "valid_until": "2027-03-01T12:00:00Z"
+            }
+        });
+        assert!(verify_canary_freshness(rfc3339_md, &rfc3339_json, now_secs).is_ok());
+    }
+
+    #[test]
+    fn h10_manifest_report_data_binding_dedicated_warn_restriction_kt_address_and_witness_pins() {
+        // 1. expected_report_data_candidates MUST derive strictly from manifest_json and reject
+        //    top-level disagreements or missing required fields.
+        let valid_manifest = serde_json::json!({
+            "hostname": "mx.elektrine.com.",
+            "public_key": "pk-mta-1",
+            "boot_id": "boot-mta-1",
+            "role": "primary",
+            "seal_key_sha256": "a".repeat(64),
+            "sev_snp_measurement": "b".repeat(96)
+        })
+        .to_string();
+        let valid_entry = serde_json::json!({
+            "kind": "mta_outbound_relay",
+            "subject": "MX.elektrine.com",
+            "public_key": "pk-mta-1",
+            "boot_id": "boot-mta-1",
+            "seal_key_sha256": "A".repeat(64),
+            "manifest_json": valid_manifest,
+            "manifest_fingerprint": format!("manifest:{}", sha256_hex(valid_manifest.as_bytes()))
+        });
+        assert_eq!(expected_report_data_candidates(&valid_entry).len(), 1);
+
+        // Trailing dot normalized consistently in verify_attestation_manifest_fields too.
+        let mut raw_rep = vec![0u8; 1184];
+        raw_rep[0..4].copy_from_slice(&2u32.to_le_bytes());
+        raw_rep[52..56].copy_from_slice(&1u32.to_le_bytes());
+        raw_rep[144..192].fill(0xbb);
+        raw_rep[0x1a0..0x1e0].fill(0x11);
+        let parsed_rep = parse_sev_snp_report(&BASE64_STANDARD.encode(&raw_rep)).unwrap();
+        assert!(verify_attestation_manifest_fields(
+            &valid_entry,
+            "mta_outbound_relay",
+            "MX.elektrine.com",
+            &parsed_rep
+        )
+        .is_some());
+
+        // Top-level seal_key_sha256 disagreeing with manifest_json MUST fail closed!
+        let mut tampered_seal = valid_entry.clone();
+        tampered_seal["seal_key_sha256"] = serde_json::Value::String("c".repeat(64));
+        assert!(expected_report_data_candidates(&tampered_seal).is_empty());
+
+        // Top-level boot_id disagreeing with manifest_json MUST fail closed!
+        let mut tampered_boot = valid_entry.clone();
+        tampered_boot["boot_id"] = serde_json::Value::String("other-boot".to_string());
+        assert!(expected_report_data_candidates(&tampered_boot).is_empty());
+
+        // Missing hostname or boot_id inside manifest_json MUST fail closed!
+        let missing_boot_manifest = serde_json::json!({
+            "hostname": "mx.elektrine.com",
+            "public_key": "pk-mta-1",
+            "role": "primary",
+            "sev_snp_measurement": "b".repeat(96)
+        })
+        .to_string();
+        let missing_boot_entry = serde_json::json!({
+            "kind": "mta_relay",
+            "subject": "mx.elektrine.com",
+            "public_key": "pk-mta-1",
+            "boot_id": "boot-uncommitted",
+            "manifest_json": missing_boot_manifest,
+            "manifest_fingerprint": format!("manifest:{}", sha256_hex(missing_boot_manifest.as_bytes()))
+        });
+        assert!(expected_report_data_candidates(&missing_boot_entry).is_empty());
+        assert!(verify_attestation_manifest_fields(
+            &missing_boot_entry,
+            "mta_relay",
+            "mx.elektrine.com",
+            &parsed_rep
+        )
+        .is_none());
+
+        // 2. Unpinned dedicated-node Warn downgrade strictly restricted to kind == "dedicated_node"
+        //    AND is_dedicated_node_host(subject). NEVER applies to fleet kinds!
+        assert!(allows_unpinned_dedicated_warn(
+            "dedicated_node",
+            "abc123.nodes.elektrine.com"
+        ));
+        assert!(!allows_unpinned_dedicated_warn(
+            "dedicated_node",
+            "mx.elektrine.com"
+        ));
+        for fleet_kind in [
+            "mta_relay",
+            "mta_outbound_relay",
+            "edge_node",
+            "maid_node",
+            "kt_witness",
+        ] {
+            assert!(
+                !allows_unpinned_dedicated_warn(fleet_kind, "spoof.nodes.elektrine.com"),
+                "fleet kind {fleet_kind} must NEVER get dedicated-node Warn downgrade"
+            );
+        }
+
+        // 3. Canonical kt_address binding for every attestation kind.
+        let empty_obj = serde_json::json!({});
+        assert!(verify_canonical_kt_address(
+            "mta_relay",
+            "mx.elektrine.com.",
+            &empty_obj,
+            "_mta-relay-mx.elektrine.com@elektrine.internal"
+        ));
+        assert!(!verify_canonical_kt_address(
+            "mta_relay",
+            "mx.elektrine.com",
+            &empty_obj,
+            "_mta-relay-other.elektrine.com@elektrine.internal"
+        ));
+        assert!(verify_canonical_kt_address(
+            "mta_outbound_relay",
+            "mx.elektrine.com",
+            &empty_obj,
+            "_mta-outbound-mx.elektrine.com@elektrine.internal"
+        ));
+        assert!(verify_canonical_kt_address(
+            "edge_node",
+            "edge-fra",
+            &empty_obj,
+            "_edge-edge-fra@elektrine.internal"
+        ));
+        assert!(!verify_canonical_kt_address(
+            "edge_node",
+            "edge-fra",
+            &empty_obj,
+            "_mta-relay-edge-fra@elektrine.internal"
+        ));
+        let maid_manifest = serde_json::json!({ "server_id": 20 });
+        assert!(verify_canonical_kt_address(
+            "maid_node",
+            "node-20",
+            &maid_manifest,
+            "_maid-node-20@elektrine.internal"
+        ));
+        assert!(!verify_canonical_kt_address(
+            "maid_node",
+            "node-20",
+            &maid_manifest,
+            "_maid-node-99@elektrine.internal"
+        ));
+        let ded_manifest = serde_json::json!({ "public_id": "nod_abc123" });
+        assert!(verify_canonical_kt_address(
+            "dedicated_node",
+            "abc123.nodes.elektrine.com",
+            &ded_manifest,
+            "_node-nod_abc123@elektrine.internal"
+        ));
+        assert!(!verify_canonical_kt_address(
+            "dedicated_node",
+            "abc123.nodes.elektrine.com",
+            &ded_manifest,
+            "_node-other@elektrine.internal"
+        ));
+
+        // 4. KT witness cross-check against cfg.trusted_kt_witnesses.
+        let good_pk = BASE64_STANDARD.encode([0x11u8; 32]);
+        let wrong_pk = BASE64_STANDARD.encode([0x22u8; 32]);
+        let trusted = vec![crate::config::TrustedWitnessConfig {
+            name: "witness-bg.elektrine.com".to_string(),
+            pubkey_b64: good_pk.clone(),
+        }];
+        assert!(verify_kt_witness_against_trusted("witness-bg.elektrine.com", &good_pk, &trusted).is_ok());
+        assert_eq!(
+            verify_kt_witness_against_trusted("witness-bg.elektrine.com", &wrong_pk, &trusted),
+            Err("witness_pubkey_mismatch")
+        );
+        assert_eq!(
+            verify_kt_witness_against_trusted("rogue-witness.example", &good_pk, &trusted),
+            Err("untrusted_witness_name")
+        );
+        assert_eq!(
+            verify_kt_witness_against_trusted("witness-bg.elektrine.com", &good_pk, &[]),
+            Err("untrusted_witness")
+        );
+    }
+
+    #[tokio::test]
+    async fn h10_audit_fails_closed_on_empty_attestation_log_omitted_fleet_sev_and_untrusted_witness() {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let trusted_pk = BASE64_STANDARD.encode([0x33u8; 32]);
+        let rogue_pk = BASE64_STANDARD.encode([0x44u8; 32]);
+
+        // Case A: empty entries array in /api/attestations/log + mismatched witness key in /api/kt/witnesses.
+        let app_empty = Router::new()
+            .route(
+                "/api/kt/witnesses",
+                get({
+                    let rogue = rogue_pk.clone();
+                    move || {
+                        let rogue = rogue.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "witnesses": [{
+                                    "name": "witness-bg.elektrine.com",
+                                    "public_key": rogue,
+                                    "reachable": true
+                                }]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/attestations/log",
+                get(|| async { axum::Json(serde_json::json!({ "entries": [] })) }),
+            );
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_empty).await;
+        });
+
+        let cfg_a = Config {
+            server_url: format!("http://{addr_a}"),
+            tor_enabled: false,
+            trusted_kt_witnesses: vec![crate::config::TrustedWitnessConfig {
+                name: "witness-bg.elektrine.com".to_string(),
+                pubkey_b64: trusted_pk.clone(),
+            }],
+            kt_witness_quorum: 1,
+            ..Config::default()
+        };
+        let report_a = run_transparency_audit(&cfg_a).await.unwrap();
+        srv_a.abort();
+
+        let att_check = report_a
+            .checks
+            .iter()
+            .find(|c| c.id == "attestation-log")
+            .expect("empty attestation log must emit check");
+        assert_eq!(att_check.status, CheckStatus::Fail);
+        assert!(att_check.summary.contains("zero entries"));
+
+        let wit_check = report_a
+            .checks
+            .iter()
+            .find(|c| c.id == "kt-witness-witness-bg.elektrine.com")
+            .expect("witness check present");
+        assert_eq!(wit_check.status, CheckStatus::Fail);
+        assert!(wit_check.summary.contains("witness_pubkey_mismatch"));
+
+        // Case B: fleet node omitting sev_snp_report (even with amd_sev_snp: false) MUST Fail (never Warn!).
+        let app_omit = Router::new().route(
+            "/api/attestations/log",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "entries": [{
+                        "kind": "mta_relay",
+                        "subject": "mx.elektrine.com",
+                        "amd_sev_snp": false,
+                        "kt_position": 5
+                    }]
+                }))
+            }),
+        );
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_omit).await;
+        });
+        let cfg_b = Config {
+            server_url: format!("http://{addr_b}"),
+            tor_enabled: false,
+            trusted_kt_witnesses: Vec::new(),
+            kt_witness_quorum: 0,
+            ..Config::default()
+        };
+        let report_b = run_transparency_audit(&cfg_b).await.unwrap();
+        srv_b.abort();
+
+        let fleet_check = report_b
+            .checks
+            .iter()
+            .find(|c| c.id == "hw-mta_relay-mx.elektrine.com")
+            .expect("fleet check present");
+        assert_eq!(
+            fleet_check.status,
+            CheckStatus::Fail,
+            "fleet node omitting sev_snp_report must Fail, not Warn"
         );
     }
 }

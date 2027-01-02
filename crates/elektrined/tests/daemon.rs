@@ -4244,20 +4244,24 @@ async fn outbound_smtp_partitions_to_cc_bcc_and_isolates_bcc_envelopes() {
 
     let (sender_pub, sender_sk) = make_kp();
     let (to_pub, to_sk) = make_kp();
+    let (cc_pub, cc_sk) = make_kp();
     let (bcc_pub, bcc_sk) = make_kp();
 
     let to_pub_val = to_pub.clone();
+    let cc_pub_val = cc_pub.clone();
     let bcc_pub_val = bcc_pub.clone();
 
     let app = Router::new().route(
         "/api/emails/recipient-keys",
         post(move |Json(_body): Json<serde_json::Value>| {
             let t_pk = to_pub_val.clone();
+            let c_pk = cc_pub_val.clone();
             let b_pk = bcc_pub_val.clone();
             async move {
                 Json(json!({
                     "keys": {
                         "antifield@elektrine.com": { "pqkem_public_key": t_pk.to_string() },
+                        "cc@elektrine.com": { "pqkem_public_key": c_pk.to_string() },
                         "secret@elektrine.com": { "pqkem_public_key": b_pk.to_string() }
                     }
                 }))
@@ -4275,7 +4279,7 @@ async fn outbound_smtp_partitions_to_cc_bcc_and_isolates_bcc_envelopes() {
     let raw_rfc822 = concat!(
         "From: alice@elektrine.com\r\n",
         "To: antifield@elektrine.com\r\n",
-        "Cc: alice@example.net\r\n",
+        "Cc: cc@elektrine.com\r\n",
         "Subject: Mixed CC and BCC\r\n",
         "MIME-Version: 1.0\r\n",
         "Content-Type: text/plain; charset=utf-8\r\n\r\n",
@@ -4284,7 +4288,7 @@ async fn outbound_smtp_partitions_to_cc_bcc_and_isolates_bcc_envelopes() {
 
     let recipients = vec![
         "antifield@elektrine.com".to_string(),
-        "alice@example.net".to_string(),
+        "cc@elektrine.com".to_string(),
         "secret@elektrine.com".to_string(),
     ];
 
@@ -4304,9 +4308,10 @@ async fn outbound_smtp_partitions_to_cc_bcc_and_isolates_bcc_envelopes() {
     .unwrap();
 
     assert_eq!(payload["to"], json!(["antifield@elektrine.com"]));
-    assert_eq!(payload["cc"], json!(["alice@example.net"]));
+    assert_eq!(payload["cc"], json!(["cc@elektrine.com"]));
     assert_eq!(payload["bcc"], json!(["secret@elektrine.com"]));
-    assert_eq!(payload["body"], json!("Body for mixed recipients"));
+    assert_eq!(payload["subject"], json!("Encrypted message"));
+    assert_eq!(payload["body"], json!(""));
 
     let unseal_env = |env: &serde_json::Value, sk: &elektrine_core::HybridSecretKeyBundle| {
         let blob = BASE64_STANDARD
@@ -4318,24 +4323,39 @@ async fn outbound_smtp_partitions_to_cc_bcc_and_isolates_bcc_envelopes() {
 
     let sender_msg = unseal_env(&payload["client_encrypted_payload"], &sender_sk);
     assert_eq!(sender_msg["to"], json!("antifield@elektrine.com"));
-    assert_eq!(sender_msg["cc"], json!("alice@example.net"));
+    assert_eq!(sender_msg["cc"], json!("cc@elektrine.com"));
     assert_eq!(sender_msg["bcc"], json!("secret@elektrine.com"));
     let wire_mid = payload["message_id"]
         .as_str()
         .expect("wire message_id must always be set");
     assert!(wire_mid.starts_with('<') && wire_mid.ends_with("@elektrine.com>"));
-    assert_eq!(sender_msg["message_id"].as_str(), Some(wire_mid));
+    let inner_mid = sender_msg["message_id"]
+        .as_str()
+        .expect("inner message_id must always be set");
+    assert!(inner_mid.starts_with('<') && inner_mid.ends_with("@elektrine.com>"));
 
     let to_msg = unseal_env(
         &payload["recipient_envelopes"]["antifield@elektrine.com"],
         &to_sk,
     );
     assert_eq!(to_msg["to"], json!("antifield@elektrine.com"));
-    assert_eq!(to_msg["cc"], json!("alice@example.net"));
-    assert_eq!(to_msg["message_id"].as_str(), Some(wire_mid));
+    assert_eq!(to_msg["cc"], json!("cc@elektrine.com"));
+    assert_eq!(to_msg["message_id"].as_str(), Some(inner_mid));
     assert!(
         to_msg.get("bcc").is_none(),
         "To recipient envelope must never leak BCC addresses"
+    );
+
+    let cc_msg = unseal_env(
+        &payload["recipient_envelopes"]["cc@elektrine.com"],
+        &cc_sk,
+    );
+    assert_eq!(cc_msg["to"], json!("antifield@elektrine.com"));
+    assert_eq!(cc_msg["cc"], json!("cc@elektrine.com"));
+    assert_eq!(cc_msg["message_id"].as_str(), Some(inner_mid));
+    assert!(
+        cc_msg.get("bcc").is_none(),
+        "Cc recipient envelope must never leak BCC addresses"
     );
 
     let bcc_msg = unseal_env(
@@ -4343,9 +4363,44 @@ async fn outbound_smtp_partitions_to_cc_bcc_and_isolates_bcc_envelopes() {
         &bcc_sk,
     );
     assert_eq!(bcc_msg["to"], json!("antifield@elektrine.com"));
-    assert_eq!(bcc_msg["cc"], json!("alice@example.net"));
+    assert_eq!(bcc_msg["cc"], json!("cc@elektrine.com"));
     assert_eq!(bcc_msg["bcc"], json!("secret@elektrine.com"));
-    assert_eq!(bcc_msg["message_id"].as_str(), Some(wire_mid));
+    assert_eq!(bcc_msg["message_id"].as_str(), Some(inner_mid));
+
+    // H04: Mixed internal E2EE + unsealed external recipient MUST fail closed when
+    // mta-outbound seal keys are unavailable instead of downgrading to plaintext.
+    let mixed_external_raw = concat!(
+        "From: alice@elektrine.com\r\n",
+        "To: antifield@elektrine.com\r\n",
+        "Cc: alice@example.net\r\n",
+        "Subject: Mixed External\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Body for mixed external\r\n"
+    );
+    let mixed_external_rcpts = vec![
+        "antifield@elektrine.com".to_string(),
+        "alice@example.net".to_string(),
+        "secret@elektrine.com".to_string(),
+    ];
+    let err = build_outbound_email_payload_with_mailbox_key(
+        &api_client,
+        "test-token",
+        None,
+        Some(&sender_pub),
+        Some(42),
+        "alice@elektrine.com",
+        &mixed_external_rcpts,
+        "Mixed External",
+        "Body for mixed external",
+        Some(mixed_external_raw.as_bytes()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("outbound_seal_keys_unavailable"),
+        "expected fail-closed outbound seal error, got: {err}"
+    );
 }
 
 #[tokio::test]

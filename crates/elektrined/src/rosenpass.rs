@@ -475,12 +475,22 @@ pub fn verify_server_xwing_key_with_pin(
         }
     }
 
+    // Never upgrade an existing TOFU pin from attestation_ed25519_pubkey: None to
+    // Some(resp_pk) based on an unauthenticated API response. Only persist an
+    // attestation key when explicitly configured via CLI/env or observed during
+    // initial TOFU pin creation.
+    let updated_att_pk = if explicit_att_pk.is_some() || persisted_pin.is_none() {
+        verified_att_pk
+    } else {
+        persisted_att_pk.map(str::to_string)
+    };
+
     Ok(VerifiedRosenpassServerKey {
         xwing_sha256: actual_sha256.clone(),
         updated_pin: RosenpassServerPin {
             server_wg_public_key: server_wg_trimmed.to_string(),
             xwing_public_key_sha256: actual_sha256,
-            attestation_ed25519_pubkey: verified_att_pk,
+            attestation_ed25519_pubkey: updated_att_pk,
         },
         authenticated_by_pinned_attestation,
         authenticated_by_explicit_pin,
@@ -1264,5 +1274,144 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         srv.abort();
+    }
+
+    #[test]
+    fn h11_blocks_two_step_tofu_pin_hijack_via_unauthenticated_attestation_upgrade() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let sk1 = XWingSecretKey::generate().unwrap();
+        let pk1 = sk1.public_key_bytes();
+        let sha1 = HEXLOWER.encode(&Sha256::digest(pk1));
+        let sk2 = XWingSecretKey::generate().unwrap();
+        let pk2 = sk2.public_key_bytes();
+        let sha2 = HEXLOWER.encode(&Sha256::digest(pk2));
+
+        let wg1 = BASE64_STANDARD.encode([0x11u8; 32]);
+        let wg2 = BASE64_STANDARD.encode([0x22u8; 32]);
+
+        let attacker_sk = SigningKey::from_bytes(&[0x99u8; 32]);
+        let attacker_pk_b64 = BASE64_STANDARD.encode(attacker_sk.verifying_key().to_bytes());
+        let legit_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let legit_pk_b64 = BASE64_STANDARD.encode(legit_sk.verifying_key().to_bytes());
+
+        let sign_bind = |sk: &SigningKey, wg: &str, sha: &str| -> String {
+            let msg = format!("elektrine:rosenpass:xwing:v1:key-bind|42|{wg}|{sha}");
+            BASE64_STANDARD.encode(sk.sign(msg.as_bytes()).to_bytes())
+        };
+
+        // Initial TOFU pin established without attestation key.
+        let initial_info = RosenpassServerInfo {
+            protocol: ROSENPASS_PROTOCOL_ID.to_string(),
+            server_id: 42,
+            server_wg_public_key: wg1.clone(),
+            server_xwing_public_key: BASE64_STANDARD.encode(pk1),
+            server_xwing_public_key_sha256: Some(sha1.clone()),
+            server_xwing_public_key_signature: None,
+            attestation_ed25519_pubkey: None,
+            rekey_interval_secs: 120,
+        };
+        let initial_verified =
+            verify_server_xwing_key_with_pin(&initial_info, 42, pk1, None, None, None, None)
+                .expect("initial TOFU pin succeeds");
+        assert!(initial_verified.updated_pin.attestation_ed25519_pubkey.is_none());
+
+        // Step 1 of 2-step hijack: attacker echoes same (wg1, pk1) but attaches self-signed attacker_pk.
+        let step1_info = RosenpassServerInfo {
+            attestation_ed25519_pubkey: Some(attacker_pk_b64.clone()),
+            server_xwing_public_key_signature: Some(sign_bind(&attacker_sk, &wg1, &sha1)),
+            ..initial_info.clone()
+        };
+        let step1_res = verify_server_xwing_key_with_pin(
+            &step1_info,
+            42,
+            pk1,
+            None,
+            None,
+            None,
+            Some(&initial_verified.updated_pin),
+        )
+        .expect("same pinned key still verifies");
+        assert!(
+            step1_res.updated_pin.attestation_ed25519_pubkey.is_none(),
+            "existing TOFU pin must NEVER be upgraded to an unauthenticated API attestation key"
+        );
+
+        // Step 2 of 2-step hijack: attacker rotates X-Wing key signed by attacker_pk -> MUST FAIL CLOSED!
+        let step2_xwing_rotate = RosenpassServerInfo {
+            protocol: ROSENPASS_PROTOCOL_ID.to_string(),
+            server_id: 42,
+            server_wg_public_key: wg1.clone(),
+            server_xwing_public_key: BASE64_STANDARD.encode(pk2),
+            server_xwing_public_key_sha256: Some(sha2.clone()),
+            attestation_ed25519_pubkey: Some(attacker_pk_b64.clone()),
+            server_xwing_public_key_signature: Some(sign_bind(&attacker_sk, &wg1, &sha2)),
+            rekey_interval_secs: 120,
+        };
+        let err_xwing = verify_server_xwing_key_with_pin(
+            &step2_xwing_rotate,
+            42,
+            pk2,
+            None,
+            None,
+            None,
+            Some(&step1_res.updated_pin),
+        )
+        .unwrap_err();
+        assert!(
+            err_xwing.contains("rosenpass_unauthenticated_key_rotation"),
+            "got: {err_xwing}"
+        );
+
+        // Step 2 variant: attacker rotates WireGuard server pubkey signed by attacker_pk -> MUST FAIL CLOSED!
+        let step2_wg_rotate = RosenpassServerInfo {
+            server_wg_public_key: wg2.clone(),
+            server_xwing_public_key_signature: Some(sign_bind(&attacker_sk, &wg2, &sha1)),
+            ..step1_info.clone()
+        };
+        let err_wg = verify_server_xwing_key_with_pin(
+            &step2_wg_rotate,
+            42,
+            pk1,
+            None,
+            None,
+            None,
+            Some(&step1_res.updated_pin),
+        )
+        .unwrap_err();
+        assert!(
+            err_wg.contains("rosenpass_unauthenticated_wg_key_rotation"),
+            "got: {err_wg}"
+        );
+
+        // Explicit CLI/env --attestation-pubkey IS allowed to upgrade an existing TOFU pin.
+        let legit_info = RosenpassServerInfo {
+            attestation_ed25519_pubkey: Some(legit_pk_b64.clone()),
+            server_xwing_public_key_signature: Some(sign_bind(&legit_sk, &wg1, &sha1)),
+            ..initial_info
+        };
+        let explicit_upgrade = verify_server_xwing_key_with_pin(
+            &legit_info,
+            42,
+            pk1,
+            None,
+            Some(&legit_pk_b64),
+            None,
+            Some(&initial_verified.updated_pin),
+        )
+        .expect("explicit attestation pin upgrade succeeds");
+        assert_eq!(
+            explicit_upgrade.updated_pin.attestation_ed25519_pubkey.as_deref(),
+            Some(legit_pk_b64.as_str())
+        );
+
+        // Initial pin creation (persisted_pin == None) with valid attestation key persists it.
+        let initial_attested =
+            verify_server_xwing_key_with_pin(&legit_info, 42, pk1, None, None, None, None)
+                .expect("initial attested TOFU pin succeeds");
+        assert_eq!(
+            initial_attested.updated_pin.attestation_ed25519_pubkey.as_deref(),
+            Some(legit_pk_b64.as_str())
+        );
     }
 }

@@ -1021,7 +1021,7 @@ pub(super) fn has_valid_ui_credentials(
 }
 
 /// Invalidates and zeroizes the single-use WireGuard bridge setup token once
-/// initial onboarding (remote SRP login or vault unlock) succeeds.
+/// initial onboarding (remote SRP login, browser/passkey pairing, or vault unlock) succeeds.
 pub(super) async fn consume_bridge_ui_setup_token(config: &SharedConfig) {
     let mut cfg_guard = config.write().await;
     if let Some(mut tok) = cfg_guard.bridge_ui_setup_token.take() {
